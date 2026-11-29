@@ -1,0 +1,72 @@
+name: baseline-hygiene
+description: Cryptography that is weak or deprecated regardless of quantum computers.
+basis: >-
+  Widely shared deprecations (for example RFC 8996 for TLS 1.0 and 1.1, RFC
+  7465 for RC4, RFC 9142 for SSH key exchange). It is a starting point, not
+  an implementation of any one compliance standard.
+rules:
+  - id: tls-obsolete-version
+    title: Obsolete TLS or SSL version
+    severity: high
+    match: {kind: handshake, protocol: tls, version: ["TLSv1.1", "TLSv1.0", "SSLv3"]}
+  - id: tls-broken-cipher
+    title: Broken or export-grade cipher suite
+    severity: critical
+    match: {kind: handshake, protocol: tls, cipher: ["*RC4*", "*DES-CBC-*", "DES-CBC3-*", "*3DES*", "*NULL*", "*EXPORT*", "*EXP-*", "*MD5*"]}
+  - id: tls-no-forward-secrecy
+    title: TLS key exchange without forward secrecy
+    severity: high
+    advice: Static RSA key exchange lets anyone who later obtains the server key decrypt recorded traffic.
+    match: {kind: handshake, protocol: tls, forward_secrecy: "false"}
+  - id: tls-cbc-cipher
+    title: CBC-mode cipher suite
+    severity: low
+    advice: Prefer AEAD suites (GCM, ChaCha20-Poly1305).
+    match: {kind: handshake, protocol: tls, cipher: ["*-SHA", "*-SHA256", "*-SHA384"]}
+    not: {cipher: ["*GCM*", "*CHACHA20*", "*CCM*", "TLS_*"]}
+  - id: tls-small-rsa-key
+    title: Server certificate RSA key under 2048 bits
+    severity: high
+    match: {kind: handshake, auth_key: RSA}
+    below: {auth_bits: 2048}
+  - id: tls-sha1-certificate
+    title: Server certificate signed with SHA-1 or MD5
+    severity: high
+    match: {kind: handshake, cert_sig: ["SHA1*", "MD5*", "MD2*", "DSA-SHA1", "ECDSA-SHA1"]}
+  - id: tls-sha1-key-exchange-signature
+    title: Key exchange signed with SHA-1
+    severity: medium
+    match: {kind: handshake, kex_sig: ["*sha1"]}
+  - id: ssh-weak-kex
+    title: Weak SSH key exchange
+    severity: high
+    match: {kind: handshake, protocol: ssh, kex: ["diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1", "diffie-hellman-group-exchange-sha1", "rsa1024-sha1"]}
+  - id: ssh-weak-host-key
+    title: SSH host key algorithm relies on SHA-1 or DSA
+    severity: high
+    match: {kind: handshake, protocol: ssh, host_key: ["ssh-rsa", "ssh-dss", "ssh-rsa-cert-v01@openssh.com", "ssh-dss-cert-v01@openssh.com"]}
+  - id: ssh-weak-cipher
+    title: Weak SSH cipher
+    severity: high
+    match: {kind: handshake, protocol: ssh, cipher: ["3des-cbc", "arcfour*", "blowfish-cbc", "cast128-cbc", "des-cbc*"]}
+  - id: ssh-cbc-cipher
+    title: CBC-mode SSH cipher
+    severity: low
+    match: {kind: handshake, protocol: ssh, cipher: ["aes*-cbc", "rijndael-cbc*"]}
+  - id: ssh-weak-mac
+    title: Weak SSH MAC
+    severity: medium
+    match: {kind: handshake, protocol: ssh, mac: ["hmac-md5*", "hmac-sha1*", "umac-64*", "hmac-ripemd160*"]}
+  - id: disk-luks1
+    title: Disk encrypted with the LUKS1 format
+    severity: low
+    advice: LUKS1 only supports PBKDF2; LUKS2 with Argon2id resists offline passphrase guessing much better.
+    match: {kind: kernel, subsystem: dm-crypt, format: LUKS1, use: cipher}
+  - id: disk-weak-cipher-mode
+    title: Disk encrypted with a CBC or ECB mode
+    severity: medium
+    match: {kind: kernel, subsystem: dm-crypt, use: cipher, algorithm: ["*-cbc-*", "*-ecb*"]}
+  - id: kernel-broken-algorithm
+    title: Kernel is using a broken algorithm
+    severity: medium
+    match: {kind: kernel, subsystem: [crypto-api, ipsec], algorithm: ["*md5*", "*md4*", "*sha1*", "*des*", "*rc4*", "*arc4*"]}

@@ -4,11 +4,12 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: milestone 3 of 5.** Ariadne inventories TLS and SSH handshakes seen
+**Status: milestone 4 of 5.** Ariadne inventories TLS and SSH handshakes seen
 on the wire, cryptography in use inside the kernel, which crypto libraries
 running processes have loaded, and, for workloads you opt in, public-key
-operations inside OpenSSL. Policies, `verify` and CBOM export are not built
-yet.
+operations inside OpenSSL. It checks a capture against policy profiles and
+exports a CycloneDX CBOM. Packaging, a persistent store and wider platform
+testing are not done.
 
 ## What it does today
 
@@ -61,6 +62,23 @@ Remote addresses are hashed by default (`--peers full|hashed|none`).
 sudo bin/ariadne run --openssl-probe unit:nginx.service --duration 10m
 ```
 
+Check a capture, and export it:
+
+```
+bin/ariadne report --policy pqc-readiness capture.jsonl
+bin/ariadne report --format cbom capture.jsonl > cbom.json
+
+bin/ariadne verify --policy baseline-hygiene --fail-on high capture.jsonl
+bin/ariadne verify capture.jsonl \
+    --expect 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service'
+```
+
+`verify` exits 0 on pass, 1 on fail and 2 if it could not check, so it can
+gate a rollout. A failed expectation lists who did not meet it. Built-in
+profiles are `pqc-readiness`, `baseline-hygiene` and `cnsa-2.0`; pass a file
+path to use your own, and `ariadne verify --fields` lists what rules can
+match on.
+
 OpenSSL probes are off unless you select workloads, because they are not
 free: about 30 µs per probed call on a cloud VM. Ariadne measures that cost at
 startup and removes its probes from any process where they exceed
@@ -71,6 +89,9 @@ Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 
 ## Limits you should know
 
+- The built-in profiles are the author's reading of the guidance they name.
+  They have not been reviewed by a compliance owner and a PASS is not an
+  attestation. A pass also covers only what was observed in the window.
 - TLS 1.3 encrypts the certificate, so the authentication algorithm is not
   visible on the wire.
 - QUIC, STARTTLS-style upgrades and connections opened before the capture

@@ -1,0 +1,151 @@
+package policy
+
+import (
+	"net"
+	"strconv"
+	"strings"
+
+	"github.com/mikecb/ariadne/internal/inventory"
+)
+
+// Fact is one observation flattened into named fields, so rules and
+// expectations can be written without knowing the record types.
+type Fact struct {
+	Fields map[string]string
+	// Weight is how many real-world events the fact stands for: 1 for a
+	// handshake or a kernel object, the operation count for a library record.
+	Weight uint64
+	// Subject says who and what, for listing under a finding.
+	Subject string
+}
+
+// FieldDocs documents every fact field, per kind. It is the reference for
+// people writing profiles and is printed by `ariadne verify --fields`.
+var FieldDocs = map[string][][2]string{
+	"handshake": {
+		{"protocol", "tls or ssh"},
+		{"role", "client or server (this host's side)"},
+		{"workload", "systemd service, container or executable"},
+		{"endpoint", "server name or address and port (client), or :port (server)"},
+		{"version", "TLSv1.3, TLSv1.2, ...; 2.0 for SSH"},
+		{"kex", "TLS group or SSH key exchange method; empty if not observed"},
+		{"kex_quantum", "pq-hybrid, vulnerable or unknown"},
+		{"cipher", "TLS cipher suite, or SSH client-to-server cipher"},
+		{"forward_secrecy", "true, false or unknown (TLS)"},
+		{"client_offers_pq", "true if the client offered any post-quantum key exchange"},
+		{"resumed", "true for a resumed TLS session"},
+		{"auth_key", "server certificate key type (TLS 1.2 and earlier): RSA, ECDSA, Ed25519"},
+		{"auth_bits", "server certificate key size in bits"},
+		{"cert_sig", "server certificate signature algorithm, e.g. SHA256-RSA"},
+		{"kex_sig", "signature scheme on the TLS 1.2 key exchange"},
+		{"host_key", "SSH host key algorithm"},
+		{"mac", "SSH client-to-server MAC"},
+	},
+	"kernel": {
+		{"subsystem", "crypto-api, ipsec, wireguard, dm-crypt, ktls, af-alg"},
+		{"object", "interface, mapped device or SA"},
+		{"use", "cipher, aead, hash, kdf, key-agreement, signature, ..."},
+		{"algorithm", "kernel algorithm name"},
+		{"key_bits", "key size in bits, when known"},
+		{"quantum", "vulnerable or pq for public-key algorithms"},
+		{"format", "LUKS1 or LUKS2 for dm-crypt"},
+	},
+	"library-op": {
+		{"workload", "systemd service, container or executable"},
+		{"library", "openssl"},
+		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac"},
+		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768"},
+		{"quantum", "vulnerable, pq-hybrid or pq"},
+	},
+}
+
+// FromHandshake flattens a handshake.
+func FromHandshake(h inventory.Handshake) Fact {
+	f := map[string]string{
+		"kind": "handshake", "protocol": h.Protocol, "role": h.Role, "workload": h.Workload.Name(),
+		"kex_quantum": h.KexQuantum, "client_offers_pq": strconv.FormatBool(h.ClientOffersPQ),
+	}
+	endpoint := h.Remote
+	if h.Role == "server" {
+		if _, port, err := net.SplitHostPort(h.Local); err == nil {
+			endpoint = ":" + port
+		}
+	}
+	switch {
+	case h.TLS != nil:
+		t := h.TLS
+		f["version"], f["kex"], f["cipher"] = t.Version, t.Group, t.CipherSuite
+		f["resumed"] = strconv.FormatBool(t.Resumed)
+		if h.Role == "client" && t.SNI != "" {
+			if _, port, err := net.SplitHostPort(h.Remote); err == nil {
+				endpoint = net.JoinHostPort(t.SNI, port)
+			}
+		}
+		if c := t.ServerCert; c != nil {
+			f["auth_key"], f["cert_sig"] = c.KeyAlg, c.SigAlg
+			if c.KeyBits > 0 {
+				f["auth_bits"] = strconv.Itoa(c.KeyBits)
+			}
+		}
+		if t.KexSigAlg != "" {
+			f["kex_sig"] = t.KexSigAlg
+		}
+		f["forward_secrecy"] = forwardSecrecy(t)
+	case h.SSH != nil:
+		s := h.SSH
+		f["version"], f["kex"], f["cipher"], f["host_key"], f["mac"] = "2.0", s.Kex, s.CipherC2S, s.HostKey, s.MACC2S
+	}
+	f["endpoint"] = endpoint
+	return Fact{Fields: f, Weight: 1, Subject: f["workload"] + " " + h.Role + " " + endpoint}
+}
+
+func forwardSecrecy(t *inventory.TLS) string {
+	switch {
+	case t.Version == "":
+		return "unknown"
+	case t.Version == "TLSv1.3", t.Group != "":
+		return "true"
+	case strings.Contains(t.CipherSuite, "DHE"):
+		return "true"
+	case t.ServerCert != nil:
+		// A full handshake with no ephemeral exchange: static RSA.
+		return "false"
+	}
+	return "unknown" // resumed, or partially observed
+}
+
+// FromKernel flattens a kernel record into one fact per algorithm, or a
+// single fact if it lists none.
+func FromKernel(k inventory.KernelUse) []Fact {
+	base := map[string]string{"kind": "kernel", "subsystem": k.Subsystem, "object": k.Object}
+	if k.Subsystem == "dm-crypt" && strings.HasPrefix(k.Note, "LUKS") {
+		base["format"] = strings.TrimSuffix(strings.Fields(k.Note)[0], ";")
+	}
+	subject := strings.TrimSpace("kernel " + k.Subsystem + " " + k.Object)
+	if len(k.Algorithms) == 0 {
+		return []Fact{{Fields: base, Weight: 1, Subject: subject}}
+	}
+	out := make([]Fact, 0, len(k.Algorithms))
+	for _, a := range k.Algorithms {
+		f := map[string]string{"use": a.Use, "algorithm": a.Name, "quantum": a.Quantum}
+		for key, v := range base {
+			f[key] = v
+		}
+		if a.KeyBits > 0 {
+			f["key_bits"] = strconv.Itoa(a.KeyBits)
+		}
+		out = append(out, Fact{Fields: f, Weight: 1, Subject: subject + " " + a.Use + " " + a.Name})
+	}
+	return out
+}
+
+// FromLibraryOp flattens a library operation record.
+func FromLibraryOp(o inventory.LibraryOp) Fact {
+	w := o.Workload.Name()
+	return Fact{
+		Fields: map[string]string{"kind": "library-op", "workload": w, "library": o.Library, "op": o.Op,
+			"algorithm": o.Algorithm, "quantum": o.Quantum},
+		Weight:  o.Count,
+		Subject: w + " " + o.Library + " " + o.Op + " " + o.Algorithm,
+	}
+}

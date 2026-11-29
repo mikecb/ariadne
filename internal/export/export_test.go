@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/policy"
 )
 
 func TestJSONLRoundTrip(t *testing.T) {
@@ -54,6 +55,33 @@ func TestJSONLRoundTrip(t *testing.T) {
 	}
 	if len(ls) != 1 || ls[0].Processes != 2 || ls[0].Workload.Comm != "java" {
 		t.Errorf("libraries %+v", ls)
+	}
+}
+
+func TestFindingsAndMeta(t *testing.T) {
+	var buf bytes.Buffer
+	NewJSONL(&buf).Meta(inventory.Meta{Host: "web-1", Sources: []string{"wire"}})
+	var got inventory.Meta
+	if _, err := ReadJSONL(&buf, Handlers{Meta: func(m inventory.Meta) { got = m }}); err != nil || got.Host != "web-1" {
+		t.Errorf("meta round trip: %+v %v", got, err)
+	}
+
+	var b strings.Builder
+	Findings(&b, nil)
+	if b.String() != "No findings.\n" {
+		t.Errorf("empty findings: %q", b.String())
+	}
+	b.Reset()
+	subjects := []policy.Subject{{Name: "/a/very/long/path/that/goes/on/and/on/bin/server server :443", Count: 9}}
+	for i := 0; i < 6; i++ {
+		subjects = append(subjects, policy.Subject{Name: "x", Count: 1})
+	}
+	Findings(&b, []policy.Finding{{Profile: "p", Count: 15, Subjects: subjects,
+		Rule: policy.Rule{ID: "r1", Title: "Something weak", Severity: "high", Deadline: "2035-12-31", Advice: "Fix it."}}})
+	for _, want := range []string{"[HIGH] Something weak (p/r1): 15 observed, due 2035-12-31", ".../bin/server server :443", "... and 2 more", "Fix it."} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, b.String())
+		}
 	}
 }
 

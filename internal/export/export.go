@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/policy"
 )
 
 // Record types in a JSONL capture.
@@ -18,6 +19,7 @@ const (
 	TypeKernel    = "kernel"
 	TypeLibrary   = "library"
 	TypeLibraryOp = "library-op"
+	TypeMeta      = "meta"
 )
 
 // JSONL writes one record per line, each tagged with a "type".
@@ -52,6 +54,14 @@ func (j *JSONL) Library(l inventory.Library) error {
 	}{TypeLibrary, l})
 }
 
+// Meta writes the capture description.
+func (j *JSONL) Meta(m inventory.Meta) error {
+	return j.enc.Encode(struct {
+		Type string `json:"type"`
+		inventory.Meta
+	}{TypeMeta, m})
+}
+
 // LibraryOp writes a library operation record.
 func (j *JSONL) LibraryOp(o inventory.LibraryOp) error {
 	return j.enc.Encode(struct {
@@ -66,6 +76,7 @@ type Handlers struct {
 	Kernel    func(inventory.KernelUse)
 	Library   func(inventory.Library)
 	LibraryOp func(inventory.LibraryOp)
+	Meta      func(inventory.Meta)
 }
 
 // ReadJSONL feeds every record in r to the matching handler. Lines that
@@ -106,6 +117,11 @@ func ReadJSONL(r io.Reader, h Handlers) (skipped int, err error) {
 			if decErr = json.Unmarshal(line, &v); decErr == nil && h.LibraryOp != nil {
 				h.LibraryOp(v)
 			}
+		case head.Type == TypeMeta:
+			var v inventory.Meta
+			if decErr = json.Unmarshal(line, &v); decErr == nil && h.Meta != nil {
+				h.Meta(v)
+			}
 		default:
 			skipped++
 		}
@@ -127,6 +143,39 @@ type Report struct {
 	Window     string // human-readable observation window
 	// Gaps are things this capture could not see, stated on every report.
 	Gaps []string
+}
+
+// Findings writes policy findings, most severe first, with the most frequent
+// subjects under each.
+func Findings(w io.Writer, findings []policy.Finding) {
+	if len(findings) == 0 {
+		fmt.Fprintln(w, "No findings.")
+		return
+	}
+	for _, f := range findings {
+		r := f.Rule
+		fmt.Fprintf(w, "[%s] %s (%s/%s): %d observed", strings.ToUpper(r.Severity), r.Title, f.Profile, r.ID, f.Count)
+		if r.Deadline != "" {
+			fmt.Fprintf(w, ", due %s", r.Deadline)
+		}
+		fmt.Fprintln(w)
+		const show = 5
+		for i, s := range f.Subjects {
+			if i == show {
+				fmt.Fprintf(w, "    ... and %d more\n", len(f.Subjects)-show)
+				break
+			}
+			// A subject starts with the workload, which may be a long path.
+			name := s.Name
+			if wl, rest, ok := strings.Cut(name, " "); ok {
+				name = shorten(wl) + " " + rest
+			}
+			fmt.Fprintf(w, "    %6d  %s\n", s.Count, name)
+		}
+		if r.Advice != "" {
+			fmt.Fprintf(w, "    %s\n", r.Advice)
+		}
+	}
 }
 
 // Table writes the report as aligned text tables.

@@ -1,0 +1,62 @@
+name: pqc-readiness
+description: Where quantum-vulnerable public-key cryptography is in use, and what stands in the way of replacing it.
+basis: >-
+  Follows the direction of NIST IR 8547 (quantum-vulnerable public-key
+  algorithms deprecated after 2030 and disallowed after 2035). Severities are
+  Ariadne's own prioritisation, with key establishment ranked above
+  signatures because recorded traffic can be decrypted later. Check dates and
+  scope against the published guidance that applies to you.
+rules:
+  - id: tls-kex-classical
+    title: TLS key exchange is quantum-vulnerable
+    severity: high
+    deadline: "2035-12-31"
+    advice: Enable a hybrid group such as X25519MLKEM768 on both ends. Requires TLS 1.3.
+    match: {kind: handshake, protocol: tls, kex_quantum: vulnerable}
+  - id: ssh-kex-classical
+    title: SSH key exchange is quantum-vulnerable
+    severity: high
+    deadline: "2035-12-31"
+    advice: Prefer mlkem768x25519-sha256 or sntrup761x25519-sha512 (OpenSSH 9.9 or later for the former).
+    match: {kind: handshake, protocol: ssh, kex_quantum: vulnerable}
+  - id: tls-version-blocks-pq
+    title: TLS version too old for post-quantum key exchange
+    severity: high
+    advice: Post-quantum groups are only defined for TLS 1.3; this endpoint must move to it first.
+    match: {kind: handshake, protocol: tls, version: ["TLSv1.2", "TLSv1.1", "TLSv1.0", "SSLv3"]}
+  - id: peer-does-not-offer-pq
+    title: Client did not offer any post-quantum key exchange
+    severity: info
+    advice: These clients cannot negotiate PQ yet; classical key exchange cannot be turned off for them.
+    match: {kind: handshake, role: server, client_offers_pq: "false"}
+  - id: wireguard-classical
+    title: WireGuard tunnel uses a classical key agreement
+    severity: medium
+    advice: Configure a pre-shared key for post-quantum resistance. Ariadne cannot see whether one is already set.
+    match: {kind: kernel, subsystem: wireguard, quantum: vulnerable}
+  - id: kernel-public-key-classical
+    title: Kernel uses a quantum-vulnerable public-key algorithm
+    severity: low
+    match: {kind: kernel, subsystem: crypto-api, quantum: vulnerable}
+  - id: library-key-establishment-classical
+    title: Classical key establishment inside a crypto library
+    severity: high
+    deadline: "2035-12-31"
+    match: {kind: library-op, quantum: vulnerable, op: [key-agreement, encapsulate, decapsulate, encrypt, decrypt]}
+  - id: library-signature-classical
+    title: Classical signatures inside a crypto library
+    severity: medium
+    deadline: "2035-12-31"
+    advice: Signatures are not exposed to harvest-now-decrypt-later, so they follow key establishment in priority.
+    match: {kind: library-op, quantum: vulnerable, op: [sign, verify]}
+  - id: tls-auth-classical
+    title: TLS server certificate uses a classical key
+    severity: medium
+    deadline: "2035-12-31"
+    advice: Only visible for TLS 1.2 and earlier; for TLS 1.3 use the library probes.
+    match: {kind: handshake, protocol: tls, auth_key: [RSA, ECDSA, Ed25519, DSA]}
+  - id: ssh-host-key-classical
+    title: SSH host key is classical
+    severity: low
+    advice: No post-quantum host key algorithm is standardised for SSH yet; tracked for completeness.
+    match: {kind: handshake, protocol: ssh, host_key: ["?*"]}

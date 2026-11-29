@@ -15,17 +15,20 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mikecb/ariadne/internal/attribution"
+	"github.com/mikecb/ariadne/internal/cbom"
 	"github.com/mikecb/ariadne/internal/export"
 	"github.com/mikecb/ariadne/internal/inventory"
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
 	"github.com/mikecb/ariadne/internal/ossl"
+	"github.com/mikecb/ariadne/internal/policy"
 	"github.com/mikecb/ariadne/internal/wire"
 )
 
@@ -34,7 +37,10 @@ const usage = `ariadne observes the cryptography actually used on this host.
 Usage:
   ariadne run [flags] [-- command [args...]]   capture until interrupted, for a duration,
                                                or while a command runs
-  ariadne report FILE.jsonl                    summarise a capture written by "run --jsonl"
+  ariadne report [flags] FILE.jsonl            summarise a capture written by "run --jsonl",
+                                               as a table or a CycloneDX CBOM
+  ariadne verify [flags] FILE.jsonl            check a capture against policy profiles and
+                                               expectations; exits 1 if it does not pass
 
 Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
 and CAP_NET_ADMIN) and a cgroup v2 mount.
@@ -60,6 +66,15 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "report":
 		err = cmdReport(os.Args[2:])
+	case "verify":
+		passed, verr := cmdVerify(os.Args[2:])
+		if verr != nil {
+			fmt.Fprintln(os.Stderr, "ariadne:", verr)
+			os.Exit(2) // could not check, as opposed to checked and failed
+		}
+		if !passed {
+			os.Exit(1)
+		}
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -319,6 +334,21 @@ func cmdRun(args []string) error {
 
 	var reg metrics.Registry
 	col := newCollector(red, out, &reg)
+	if out != nil {
+		meta := inventory.Meta{Time: time.Now(), Sources: []string{"wire"}}
+		meta.Host, _ = os.Hostname()
+		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			meta.Kernel = strings.TrimSpace(string(b))
+		}
+		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
+			"libraries": *libs, "openssl-probes": len(selectors) > 0} {
+			if on {
+				meta.Sources = append(meta.Sources, name)
+			}
+		}
+		sort.Strings(meta.Sources)
+		col.write(out.Meta(meta))
+	}
 
 	var res attribution.Resolver
 	scanner := libscan.Scanner{Resolve: res.Lookup}
@@ -505,18 +535,24 @@ func cmdRun(args []string) error {
 	return nil
 }
 
-func cmdReport(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: ariadne report FILE.jsonl")
-	}
-	f, err := os.Open(args[0])
+// capture is a JSONL file read back into memory.
+type capture struct {
+	col        *collector
+	meta       inventory.Meta
+	handshakes []inventory.Handshake
+	window     string
+	gaps       []string
+}
+
+func loadCapture(path string) (*capture, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // the file is already redacted
 	var reg metrics.Registry
-	col := newCollector(red, nil, &reg)
+	c := &capture{col: newCollector(red, nil, &reg)}
 	var first, last time.Time
 	span := func(t time.Time) {
 		if first.IsZero() || t.Before(first) {
@@ -526,36 +562,198 @@ func cmdReport(args []string) error {
 			last = t
 		}
 	}
-	// A capture holds several versions of a kernel or library record as it
-	// grows; the collector keeps the fullest of each.
+	// A capture holds several versions of a kernel, library or operation
+	// record as it grows; the collector keeps the fullest of each.
 	skipped, err := export.ReadJSONL(f, export.Handlers{
-		Handshake: func(h inventory.Handshake) { span(h.Time); col.handshake(h) },
+		Meta: func(m inventory.Meta) { c.meta = m },
+		Handshake: func(h inventory.Handshake) {
+			span(h.Time)
+			c.handshakes = append(c.handshakes, h)
+			c.col.handshake(h)
+		},
 		Kernel: func(k inventory.KernelUse) {
 			span(k.Time)
-			col.mu.Lock()
-			if prev, ok := col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
-				col.kernel[kcrypto.Key(k)] = k
+			if prev, ok := c.col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
+				c.col.kernel[kcrypto.Key(k)] = k
 			}
-			col.mu.Unlock()
 		},
-		Library: func(l inventory.Library) { span(l.Time); col.libraries([]inventory.Library{l}, false) },
+		Library: func(l inventory.Library) { span(l.Time); c.col.libraries([]inventory.Library{l}, false) },
 		LibraryOp: func(o inventory.LibraryOp) {
 			span(o.Time)
-			col.libraryOps([]inventory.LibraryOp{o})
+			c.col.probes = true
+			c.col.libraryOps([]inventory.LibraryOp{o})
 		},
 	})
 	if err != nil {
+		return nil, err
+	}
+	if !first.IsZero() {
+		c.window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
+	}
+	c.gaps = coverageGaps
+	if skipped > 0 {
+		c.gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, path)}, c.gaps...)
+	}
+	return c, nil
+}
+
+// evaluate runs every observation in the capture through the profiles.
+func (c *capture) evaluate(profiles []*policy.Profile) *policy.Evaluator {
+	e := policy.NewEvaluator(profiles...)
+	for _, h := range c.handshakes {
+		e.Add(policy.FromHandshake(h))
+	}
+	r := c.col.report("", nil)
+	for _, k := range r.Kernel {
+		for _, f := range policy.FromKernel(k) {
+			e.Add(f)
+		}
+	}
+	for _, o := range r.LibraryOps {
+		e.Add(policy.FromLibraryOp(o))
+	}
+	return e
+}
+
+func loadProfiles(names []string) ([]*policy.Profile, error) {
+	var out []*policy.Profile
+	for _, n := range names {
+		p, err := policy.Load(n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+func cmdReport(args []string) error {
+	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	format := fs.String("format", "table", "output format: table or cbom (CycloneDX 1.6 JSON)")
+	var policies listFlag
+	fs.Var(&policies, "policy", "also list findings for this profile: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("usage: ariadne report [--format table|cbom] [--policy NAME] FILE.jsonl")
+	}
+	profiles, err := loadProfiles(policies)
+	if err != nil {
 		return err
 	}
-	var window string
-	if !first.IsZero() {
-		window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
+	c, err := loadCapture(fs.Arg(0))
+	if err != nil {
+		return err
 	}
-	gaps := coverageGaps
-	if skipped > 0 {
-		gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, args[0])}, gaps...)
+	r := c.col.report(c.window, c.gaps)
+	switch *format {
+	case "cbom":
+		return cbom.Write(os.Stdout, cbom.Input{Meta: c.meta, Usages: r.Usages, Kernel: r.Kernel, Libraries: r.Libraries,
+			LibraryOps: r.LibraryOps, Window: c.window, Gaps: c.gaps})
+	case "table":
+		if err := export.Table(os.Stdout, r); err != nil {
+			return err
+		}
+		if len(profiles) > 0 {
+			fmt.Println("\nPOLICY FINDINGS")
+			export.Findings(os.Stdout, c.evaluate(profiles).Findings())
+		}
+		return nil
 	}
-	return export.Table(os.Stdout, col.report(window, gaps))
+	return fmt.Errorf("unknown format %q (want table or cbom)", *format)
+}
+
+// cmdVerify reports whether the capture passes. An error means it could not
+// be checked at all.
+func cmdVerify(args []string) (passed bool, err error) {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	var policies, expects listFlag
+	fs.Var(&policies, "policy", "profile to evaluate: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
+	fs.Var(&expects, "expect", "expectation, e.g. 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service' (repeatable)")
+	failOn := fs.String("fail-on", "high", "fail when a finding has this severity or worse: info, low, medium, high, critical")
+	fields := fs.Bool("fields", false, "list the fields rules and expectations can use, then exit")
+	fs.Parse(args)
+	if *fields {
+		for _, kind := range []string{"handshake", "kernel", "library-op"} {
+			fmt.Printf("kind=%s\n", kind)
+			for _, f := range policy.FieldDocs[kind] {
+				fmt.Printf("  %-18s %s\n", f[0], f[1])
+			}
+		}
+		return true, nil
+	}
+	if fs.NArg() != 1 || len(policies)+len(expects) == 0 {
+		return false, errors.New("usage: ariadne verify [--policy NAME]... [--expect EXPR]... [--fail-on SEVERITY] FILE.jsonl (at least one --policy or --expect)")
+	}
+	threshold := policy.SeverityRank(*failOn)
+	if threshold < 0 {
+		return false, fmt.Errorf("unknown severity %q", *failOn)
+	}
+	profiles, err := loadProfiles(policies)
+	if err != nil {
+		return false, err
+	}
+	var exps []*policy.Expectation
+	for _, s := range expects {
+		e, err := policy.ParseExpectation(s)
+		if err != nil {
+			return false, err
+		}
+		exps = append(exps, e)
+	}
+	c, err := loadCapture(fs.Arg(0))
+	if err != nil {
+		return false, err
+	}
+	ev := c.evaluate(profiles)
+	passed = true
+
+	if len(profiles) > 0 {
+		findings := ev.Findings()
+		export.Findings(os.Stdout, findings)
+		failing := 0
+		for _, f := range findings {
+			if policy.SeverityRank(f.Rule.Severity) >= threshold {
+				failing++
+			}
+		}
+		if failing > 0 {
+			passed = false
+			fmt.Printf("FAIL  %d finding(s) at severity %s or above\n", failing, *failOn)
+		} else {
+			fmt.Printf("PASS  no findings at severity %s or above\n", *failOn)
+		}
+	}
+	for _, e := range exps {
+		o := e.Check(ev.Facts())
+		switch {
+		case o.Selected == 0:
+			passed = false
+			fmt.Printf("FAIL  %s\n      nothing in the capture matches the where clause, so this could not be checked\n", e.Source)
+		case o.OK:
+			fmt.Printf("PASS  %s\n      %.2f%% (%d of %d)\n", e.Source, o.Percent, o.Meeting, o.Selected)
+		default:
+			passed = false
+			fmt.Printf("FAIL  %s\n      %.2f%% (%d of %d)\n", e.Source, o.Percent, o.Meeting, o.Selected)
+		}
+		if !o.OK || o.Meeting < o.Selected {
+			for i, s := range o.Residual {
+				if i == 10 {
+					fmt.Printf("      ... and %d more\n", len(o.Residual)-10)
+					break
+				}
+				fmt.Printf("      %6d  %s\n", s.Count, s.Name)
+			}
+		}
+	}
+	if c.window != "" {
+		fmt.Printf("Observation window: %s. A pass covers only what was observed in it.\n", c.window)
+	}
+	return passed, nil
 }
 
 // loadSalt returns a persistent random salt so hashed addresses stay

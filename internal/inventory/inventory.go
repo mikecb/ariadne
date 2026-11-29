@@ -181,3 +181,14 @@ type LibraryOp struct {
 	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
 	Log2NS []uint64 `json:"log2_ns,omitempty"`
 }
+
+// Meta describes the capture a file came from. It is written once at the
+// start of every capture.
+type Meta struct {
+	Time   time.Time `json:"time"`
+	Host   string    `json:"host"`
+	Kernel string    `json:"kernel,omitempty"`
+	// Sources lists what was switched on, so a reader knows what an absence
+	// means: wire, kernel, ipsec, libraries, openssl-probes, kernel-events.
+	Sources []string `json:"sources,omitempty"`
+}

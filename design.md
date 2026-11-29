@@ -1,9 +1,9 @@
 # Ariadne — Design
 
-Status: draft v0.5 (2026-11-29). M0 to M3 are done: spike, wire TLS/SSH
-inventory, kernel crypto with library detection and Prometheus, and opt-in
-OpenSSL probes. M0 changed several decisions; see `spike/RESULTS.md`. §5 and
-§6 describe what was built.
+Status: draft v0.6 (2026-11-29). M0 to M4 are done: spike, wire TLS/SSH
+inventory, kernel crypto with library detection and Prometheus, opt-in OpenSSL
+probes, and policy profiles with `verify` and CBOM export. M0 changed several
+decisions; see `spike/RESULTS.md`. §5, §6, §8 and §9 describe what was built.
 
 ## 1. Goal
 
@@ -315,41 +315,85 @@ observed during the window", not "not used".
 
 ## 8. Policy and verification
 
-Policies are YAML profiles evaluated against usage records. Shipped profiles:
-`pqc-readiness` (IR 8547-aligned), `cnsa-2.0`, `fips-approved`, and
-`baseline-hygiene` (TLS < 1.2, SHA-1 signatures, RSA < 2048, 3DES, RC4, MD5).
-Rules match on registry attributes and record fields and produce findings with
-severity and an optional deadline date.
+As built in M4 (`internal/policy`).
+
+**Facts.** Every observation is flattened into named fields (`kind`,
+`protocol`, `role`, `workload`, `endpoint`, `version`, `kex`, `kex_quantum`,
+`cipher`, `forward_secrecy`, `auth_key`, `auth_bits`, `algorithm`, `op`, ...).
+`ariadne verify --fields` prints the full list. A handshake or kernel object
+weighs 1; a library record weighs its operation count.
+
+**Profiles** are YAML files of rules. A rule has an ID, title, severity
+(`info` to `critical`), optional deadline and advice, and conditions:
+`match` (field equals any of the patterns), `not` (field equals none of them)
+and `below` (numeric field under a limit). Patterns are case-insensitive with
+`*` and `?`. Unknown keys and unknown fields are errors, so a typo cannot
+quietly produce a rule that matches everything or nothing.
+
+Shipped profiles:
+
+| Profile | Covers |
+|---|---|
+| `pqc-readiness` | Quantum-vulnerable key exchange in TLS and SSH, TLS versions that cannot do PQ, clients that did not offer PQ, classical library operations, WireGuard, classical certificates |
+| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, LUKS1 and weak disk cipher modes |
+| `cnsa-2.0` | Anything other than ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 where Ariadne can see it |
+
+Each profile states its basis and limits. Severities are Ariadne's own
+prioritisation. The 2035 deadline in `pqc-readiness` follows NIST IR 8547;
+`cnsa-2.0` carries no dates. **None of the profiles has been reviewed against
+the primary documents by anyone but the author, and none is a compliance
+assessment.** A `fips-approved` profile was planned and is not shipped: the
+approved list is too easy to get subtly wrong.
+
+**Verification.**
 
 ```
-ariadne verify --policy pqc-readiness --window 7d \
-    --expect 'tls.group in pq_hybrid >= 99% where unit=nginx.service'
+ariadne verify --policy pqc-readiness --fail-on high \
+    --expect 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service' \
+    capture.jsonl
 ```
 
-`verify` exits non-zero on violation so it can gate a rollout or run from cron.
-For migration verification the output lists the residual: which peers still
-negotiated a classical group and whether they offered a PQ one.
+- Exit 0 if every expectation holds and no finding is at or above
+  `--fail-on`; 1 if not; 2 if the check could not be run.
+- An expectation is a share: facts meeting the left-hand conditions, out of
+  those selected by `where`. A failing or imperfect one lists the residual —
+  who did not meet it, and with what value.
+- An expectation whose `where` selects nothing fails. Not having observed the
+  service is not evidence that it migrated.
+- It reads a capture file, so capture and verification can be separate steps.
 
 ## 9. Interfaces
 
-- `ariadne run` — daemon. `ariadne scan --duration 10m` — one-shot.
-- `ariadne report` — table summary; `--format cbom` (CycloneDX 1.7 JSON),
-  `--format jsonl`.
-- `ariadne verify` — policy evaluation (§8). `ariadne doctor` — kernel
-  feature, privilege and coverage check.
+- `ariadne run` — capture until interrupted, for `--duration`, or while a
+  command runs. Prints the report; `--jsonl` writes the capture.
+- `ariadne report FILE` — the same report from a capture; `--policy` adds
+  findings; `--format cbom` writes a CBOM.
+- `ariadne verify FILE` — policy evaluation (§8).
 - Prometheus endpoint (`--metrics-addr`, off by default):
   `ariadne_handshakes_total`, `ariadne_tls_hello_latency_seconds`,
   `ariadne_tls_client_hello_bytes`, `ariadne_kernel_crypto_users`,
-  `ariadne_crypto_library_processes`, and wire-source counters. Labels never
-  include peer addresses or server names, and each metric is capped at 2000
-  series.
-- State: SQLite (pure-Go driver, keeps the binary static) under
-  `/var/lib/ariadne`. Retention defaults to 7 days and is configurable.
+  `ariadne_crypto_library_processes`, `ariadne_library_ops_total`, and
+  wire-source counters. Labels never include peer addresses or server names,
+  and each metric is capped at 2000 series.
+- Capture file: JSON lines, each tagged with a `type` (`meta`, `handshake`,
+  `kernel`, `library`, `library-op`). Cumulative records are rewritten as
+  they grow; readers keep the fullest.
 
-CBOM mapping: algorithms and protocols become `cryptographic-asset`
-components; workloads become components that depend on them; runtime evidence
-(counts, first/last seen, window) goes in evidence/properties under an
-`ariadne:` namespace.
+**CBOM** (`internal/cbom`): CycloneDX 1.6 JSON. Workloads are application
+components; each distinct algorithm and protocol is a `cryptographic-asset`;
+dependencies link a workload to what it was observed using. Algorithms carry
+a primitive and, for public-key algorithms, a NIST quantum security level (0
+for classical, the category for ML-KEM and ML-DSA; none is asserted for
+symmetric algorithms). Counts, roles, endpoints, first and last seen, the
+observation window and the coverage gaps go into `ariadne:` properties,
+because CycloneDX has no fields for runtime evidence. Output from a real
+capture validates against the official 1.6 schema
+(`scripts/validate-cbom.py`). 1.6 rather than 1.7 because that is the schema
+it was validated against.
+
+Not built: `ariadne doctor`, the SQLite store and 7-day retention (state is
+the capture file), and a single overridable algorithm registry
+(classification lives with each source, plus a table in the CBOM exporter).
 
 ## 10. Safety, privacy and overhead
 
@@ -394,8 +438,8 @@ components; workloads become components that depend on them; runtime evidence
 | M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
 | M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
-| M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
-| M5 | Hardening: circuit breaker, kernel/OpenSSL CI matrix, packaging (deb/rpm, systemd unit) |
+| M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
+| M5 | Hardening: persistent store and retention, `doctor`, kernel/OpenSSL CI matrix, more distro builds and ARM64, packaging (deb/rpm, systemd unit) |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
@@ -431,9 +475,9 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    (ML-DSA and RSA signing) and for large relative changes, not as
    measurements. The overhead estimate is itself approximate: return probes
    are assumed to cost the same as entry probes.
-5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
-   the final IR 8547, CNSA 2.0 and current OMB guidance.
-## References
+5. **Policy accuracy.** The shipped profiles encode the author's reading of
+   IR 8547, CNSA 2.0 and common deprecations. They need review by someone
+   who owns compliance before anyone relies on a PASS.
 
 - CycloneDX 1.7 release: https://cyclonedx.org/news/cyclonedx-v1.7-released
 - ECMA-424: https://ecma-international.org/publications-and-standards/standards/ecma-424/
