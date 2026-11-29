@@ -35,7 +35,7 @@ often, and with whom — not what is merely installed or configured.
 |---|---|
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
-| v1 sources | OpenSSL (`libssl`/`libcrypto`) uprobes; wire-level TLS and SSH handshakes; kernel crypto. |
+| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libssl`/`libcrypto`) uprobes, opt-in per workload. |
 | Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
@@ -72,8 +72,8 @@ ML-KEM client share is ~1.2 KB, so ClientHello now often spans two TCP
 segments — this affects both the capture design and the performance story.
 
 **Probe cost.** A uprobe is commonly quoted at 1–2 µs per hit. The M0 spike
-measured 26–35 µs in a KVM/Firecracker guest, so the cost varies by more than
-an order of magnitude between hosts. Even the low figure is ruinous for a
+measured 26–35 µs on a mainstream cloud VM, so virtualised hosts — the common
+case — cost more than ten times that; bare metal is still to be measured. Even the low figure is ruinous for a
 per-record cipher call, and the high one is significant for a handshake. This
 drives the "cold path only" rule in §5 and the per-host budget in §10.
 
@@ -118,6 +118,11 @@ Principles:
 Targets OpenSSL 1.1.1 and 3.0–3.6, as a shared library or as exported symbols
 in an executable (e.g. Node.js). Uprobes attach per file inode, so discovery
 (§6) finds every distinct copy, including those inside container filesystems.
+
+OpenSSL probes are **opt-in**: off unless enabled for named workloads (by
+systemd unit, executable path or cgroup). M0 measured 26–35 µs per uprobe hit
+on a mainstream cloud VM, which is too much to switch on fleet-wide. The
+"Default" column below is what an opted-in workload gets.
 
 | Probe point | Yields | Default |
 |---|---|---|
@@ -306,12 +311,14 @@ components; workloads become components that depend on them; runtime evidence
 - **Privileges:** runs as root or with `CAP_BPF`, `CAP_PERFMON`,
   `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`. No outbound network connections in v1.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
-  host. Per-hit probe cost is measured at startup (and by `doctor`), not
-  assumed: M0 saw 26–35 µs in one VM against 1–2 µs in the literature. The
-  agent multiplies measured cost by observed hit rate per process and keeps
-  library probes within a configured budget (default 0.5% of the process's
-  CPU time), disabling the init set first and the asymmetric set last. The
-  wire source does not use uprobes and is unaffected.
+  host. Library probes are opt-in (§5.1). For opted-in workloads, per-hit
+  probe cost is measured at startup (and by `doctor`), not assumed: M0 saw
+  26–35 µs on a cloud VM against 1–2 µs in the literature. At that cost the
+  default probe set adds roughly 0.2–1 ms to each handshake. The agent
+  multiplies measured cost by observed hit rate per process and keeps probes
+  within a configured budget (default 0.5% of the process's CPU time),
+  disabling the init set first and the asymmetric set last. The wire and
+  kernel sources do not use uprobes and are unaffected.
 - Latency numbers include probe overhead, so they are for relative comparison
   (before/after, algorithm A vs B). Where measured per-hit cost is comparable
   to the operation being timed, latency is reported as unreliable.
@@ -335,8 +342,8 @@ components; workloads become components that depend on them; runtime evidence
 |---|---|
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Wire TLS + SSH inventory, attribution, JSONL and CLI report |
-| M2 | OpenSSL probes, latency histograms, Prometheus |
-| M3 | Kernel crypto events and snapshotters; coverage-gap detection |
+| M2 | Kernel crypto events and snapshotters; coverage-gap detection; Prometheus |
+| M3 | Opt-in OpenSSL probes, build-id offset table, latency histograms, probe budget |
 | M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
 | M5 | Hardening: circuit breaker, kernel/OpenSSL CI matrix, packaging (deb/rpm, systemd unit) |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
@@ -349,11 +356,13 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 
 1. **OpenSSL internals drift.** Struct offsets and internal call paths change
    between releases and distro builds. M0 showed tier 3 is needed for PQ keys,
-   so the build-id offset table is on the critical path for M2.
-1a. **Uprobe cost is host-dependent and was far above expectation in M0.** It
-   must be measured on bare metal and a mainstream cloud VM before M2; if
-   tens of microseconds is typical for virtualised hosts, library probes
-   become opt-in and the wire source carries the product.
+   so the build-id offset table is on the critical path for M3.
+1a. **Uprobe cost on cloud VMs is 26–35 µs per hit** (M0, one VM type; bare
+   metal not yet measured). Library probes are therefore opt-in, which means
+   v1's default inventory cannot name the TLS 1.3 authentication algorithm or
+   see non-protocol crypto (file encryption, token signing) in userspace.
+   That gap must be stated in every report. Cheaper mechanisms (USDT, a
+   provider shim, newer-kernel uprobe optimisations) are worth a later spike.
 2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record

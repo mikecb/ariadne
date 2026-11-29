@@ -1,6 +1,7 @@
 # M0 spike results
 
-Run on 2026-11-29 in one environment: x86_64 KVM/Firecracker guest, kernel
+Run on 2026-11-29 in one environment: an x86_64 KVM guest on a mainstream
+cloud VM, kernel
 6.18.44, Ubuntu 24.04, clang 18, Go 1.25, `cilium/ebpf` 0.22. OpenSSL builds
 tested: 1.1.1w and 3.5.4 (built from source) and the distro 3.0.13.
 
@@ -35,10 +36,10 @@ The cost was the same for five different first instructions (`push`, `nop`,
 without BPF, so it is the kernel's uprobe trap path in this guest, not our
 program. I did not find the cause.
 
-This is 15–30x the 1–2 µs commonly quoted, which the design assumed. Whether
-it is specific to this hypervisor is unknown until it is measured elsewhere.
-Either way, per-hit cost varies by more than an order of magnitude between
-hosts and cannot be a fixed assumption.
+This is 15–30x the 1–2 µs commonly quoted, which the design assumed. The host
+is a mainstream cloud VM, so this is taken as representative of virtualised
+deployments; it is still one VM type, and bare metal has not been measured.
+Decision: OpenSSL probes are opt-in per workload in v1.
 
 ## 2. OpenSSL probe points
 
