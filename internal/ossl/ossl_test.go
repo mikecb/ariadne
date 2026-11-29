@@ -96,26 +96,51 @@ func TestQuantile(t *testing.T) {
 // build describes one OpenSSL to test against.
 type build struct {
 	name, bin, libdir string
-	layout            string
+	version, layout   string
 	mlkem             bool
 }
 
-// builds returns the system OpenSSL plus any found under $ARIADNE_OPENSSL_DIR
-// (as <dir>/<version>/{bin,lib}, the layout spike/run-openssl.sh uses).
-func builds() []build {
+// builds returns the system OpenSSL plus every build found under
+// $ARIADNE_OPENSSL_DIR, laid out as <dir>/<name>/{bin,lib}. Builds that
+// cannot run on this host (for example, built for a newer C library) are
+// left out.
+func builds(t *testing.T) []build {
 	var out []build
 	if p, err := exec.LookPath("openssl"); err == nil {
-		out = append(out, build{name: "system", bin: p, layout: "3"})
+		out = append(out, build{name: "system", bin: p})
 	}
 	if dir := os.Getenv("ARIADNE_OPENSSL_DIR"); dir != "" {
-		for _, b := range []build{{name: "1.1.1", layout: "1.1"}, {name: "3.5", layout: "3", mlkem: true}} {
-			b.bin, b.libdir = filepath.Join(dir, b.name, "bin/openssl"), filepath.Join(dir, b.name, "lib")
-			if _, err := os.Stat(b.bin); err == nil {
-				out = append(out, b)
-			}
+		bins, _ := filepath.Glob(filepath.Join(dir, "*", "bin", "openssl"))
+		for _, bin := range bins {
+			root := filepath.Dir(filepath.Dir(bin))
+			out = append(out, build{name: filepath.Base(root), bin: bin, libdir: filepath.Join(root, "lib")})
 		}
 	}
-	return out
+	var usable []build
+	for _, b := range out {
+		v, err := b.cmd("version").Output()
+		if err != nil {
+			t.Logf("%s: cannot run on this host, skipped: %v", b.name, err)
+			continue
+		}
+		// "OpenSSL 3.5.4 30 Sep 2025 ..."
+		if f := strings.Fields(string(v)); len(f) >= 2 {
+			b.version = f[1]
+		}
+		lib := "/usr/lib/x86_64-linux-gnu/libcrypto.so.3"
+		if b.libdir != "" {
+			libs, _ := filepath.Glob(filepath.Join(b.libdir, "libcrypto.so.*"))
+			if len(libs) > 0 {
+				lib = libs[0]
+			}
+		}
+		b.layout = Layout(lib)
+		var major, minor int
+		fmt.Sscanf(b.version, "%d.%d", &major, &minor)
+		b.mlkem = major == 3 && minor >= 5
+		usable = append(usable, b)
+	}
+	return usable
 }
 
 func (b build) cmd(args ...string) *exec.Cmd {
@@ -202,12 +227,16 @@ func TestProbes(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	bs := builds()
+	bs := builds(t)
 	if len(bs) == 0 {
 		t.Skip("no openssl binary available")
 	}
 	for _, b := range bs {
 		t.Run(b.name, func(t *testing.T) {
+			t.Logf("OpenSSL %s, layout %q", b.version, b.layout)
+			if b.layout == "" {
+				t.Fatalf("OpenSSL %s is not recognised, so its probes would be refused", b.version)
+			}
 			srv, port := startServer(t, b, t.TempDir())
 			sel, _ := ParseSelector(fmt.Sprintf("pid:%d", srv.Process.Pid))
 			m, err := Open(Options{Selectors: []Selector{sel}, Budget: 1})
@@ -269,8 +298,10 @@ func TestProbes(t *testing.T) {
 			if sign == nil || sign.Count != wantSigns || sign.Quantum != "vulnerable" {
 				t.Errorf("RSA signing: %+v, want %d", sign, wantSigns)
 			}
-			if findOp(ops, "kdf", "HKDF") == nil && findOp(ops, "kdf", "TLS13-KDF") == nil && b.layout == "1.1" {
-				t.Errorf("OpenSSL 1.1 HKDF calls were not separated from key agreement")
+			// OpenSSL 1.1 runs its KDF through the key-agreement entry point:
+			// HKDF for TLS 1.3, TLS1-PRF before that.
+			if b.layout == "1.1" && findOp(ops, "kdf", "HKDF") == nil && findOp(ops, "kdf", "TLS1-PRF") == nil {
+				t.Errorf("OpenSSL 1.1 KDF calls were not separated from key agreement")
 			}
 			if b.mlkem {
 				o := findOp(ops, "encapsulate", "X25519MLKEM768")
@@ -294,7 +325,7 @@ func TestBudget(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	bs := builds()
+	bs := builds(t)
 	if len(bs) == 0 {
 		t.Skip("no openssl binary available")
 	}

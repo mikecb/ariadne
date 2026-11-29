@@ -1,9 +1,10 @@
 # Ariadne — Design
 
-Status: draft v0.6 (2026-11-29). M0 to M4 are done: spike, wire TLS/SSH
-inventory, kernel crypto with library detection and Prometheus, opt-in OpenSSL
-probes, and policy profiles with `verify` and CBOM export. M0 changed several
-decisions; see `spike/RESULTS.md`. §5, §6, §8 and §9 describe what was built.
+Status: draft v0.7 (2026-11-29). M0 to M4 are done. M5 is partly done: the
+store, `doctor`, packaging and ARM64 builds exist; testing on other kernels,
+other distributions' OpenSSL builds and real ARM64 hardware does not. M0
+changed several decisions; see `spike/RESULTS.md`. §5, §6 and §8 to §11
+describe what was built.
 
 ## 1. Goal
 
@@ -95,7 +96,7 @@ drives the "cold path only" rule in §5 and the per-host budget in §10.
             │  attribution ─ pid → exe, build-id, systemd unit, container    │
             │  aggregator ── usage records, first/last seen, counts          │
             │  classifier ── algorithm registry + policy profiles            │
-            │  store (SQLite) → exporters: CBOM, JSONL, Prometheus, CLI      │
+            │  store (daily files) → exporters: CBOM, JSONL, Prometheus, CLI │
             └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -391,9 +392,23 @@ capture validates against the official 1.6 schema
 (`scripts/validate-cbom.py`). 1.6 rather than 1.7 because that is the schema
 it was validated against.
 
-Not built: `ariadne doctor`, the SQLite store and 7-day retention (state is
-the capture file), and a single overridable algorithm registry
-(classification lives with each source, plus a table in the CBOM exporter).
+**Store** (`internal/store`, `--store DIR`): one capture file per UTC day,
+deleted after `--retention` (default seven days). It replaces the SQLite
+database this design first proposed: a day file is an ordinary capture, so
+`report` and `verify` read a store directory exactly as they read a file
+(with `--since` to limit the period), and retention is deleting whole files.
+Each day's file starts with the capture description and the current
+cumulative records, so it can be read after older days are gone. Library
+operation counts are totals per agent run; readers add runs together. A
+`--since` report therefore still shows operation totals since each agent
+start, and says so.
+
+**`ariadne doctor`** reports whether capture works, whether kernel events
+and OpenSSL probes are available, what a probe hit costs on this host, and
+which libcrypto builds the probes recognise.
+
+Not built: a single overridable algorithm registry (classification lives
+with each source, plus a table in the CBOM exporter).
 
 ## 10. Safety, privacy and overhead
 
@@ -402,8 +417,13 @@ the capture file), and a single overridable algorithm registry
   application data. This is enforced in BPF, not only in userspace.
 - **Peer metadata** (remote address, SNI, certificate subject) is sensitive.
   Modes: `full`, `hashed`, `none`; default `hashed` for addresses, SNI kept.
-- **Privileges:** runs as root or with `CAP_BPF`, `CAP_PERFMON`,
-  `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`. No outbound network connections in v1.
+- **Privileges**, measured by dropping capabilities on the development
+  host: handshake capture needs `CAP_BPF`, `CAP_NET_ADMIN` and
+  `CAP_PERFMON`; attribution needs `CAP_SYS_PTRACE` and
+  `CAP_DAC_READ_SEARCH`; OpenSSL probes additionally need `CAP_SYS_ADMIN`
+  (on kernel 6.18; not checked elsewhere). The packaged service runs with
+  the first five only, so enabling probes means granting one more. The
+  agent makes no outbound network connections.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
   host. Library probes are opt-in (§5.1). For opted-in workloads, per-hit
   probe cost is measured at startup (and by `doctor`), not assumed: M0 saw
@@ -416,19 +436,39 @@ the capture file), and a single overridable algorithm registry
 - Latency numbers include probe overhead, so they are for relative comparison
   (before/after, algorithm A vs B). Where measured per-hit cost is comparable
   to the operation being timed, latency is reported as unreliable.
-- **Circuit breaker:** if ring-buffer drops or agent CPU exceed thresholds,
-  switch count-only probes to sampling, then detach the hottest probes, and
-  record the degradation in the inventory.
+- **Degradation:** OpenSSL probes are removed from a process that exceeds
+  the probe budget (§5.1). Ring-buffer drops in the wire source are counted,
+  exported as a metric and stated on the report; nothing sheds load
+  automatically there, and the agent does not limit its own CPU use.
 - Maps are bounded (LRU); all BPF programs are detached on exit.
 
-## 11. Platform requirements
+## 11. Platform, build and packaging
 
-- Linux x86_64 and arm64, kernel 5.15+ with BTF (RHEL 9, Ubuntu 22.04,
-  Debian 12 and later). fentry where available, kprobe fallback.
-- cgroup v2 for the preferred wire attach point; TC fallback.
-- Build: clang/LLVM for BPF objects, `bpf2go`, Go toolchain. CI runs the BPF
-  programs against a kernel matrix in VMs and against a matrix of OpenSSL
-  versions in containers.
+- **Tested:** x86_64, kernel 6.18, Ubuntu 24.04, in one cloud VM. That is
+  the whole list.
+- **Builds, never run:** ARM64. The wire and kernel programs are
+  architecture-independent. The OpenSSL probe program is built per
+  architecture and its ARM64 object reads the right argument registers, but
+  it has not executed on ARM64, and the OpenSSL struct offsets are unchecked
+  there; the agent says so when probes are enabled on ARM64.
+- **Requires:** BTF and a cgroup v2 mount. There is no TC fallback and no
+  kprobe fallback for kernel events. The minimum kernel version is unknown;
+  the features used suggest 5.8 or later for capture.
+- **OpenSSL builds checked:** 1.1.1w and 3.5.4 built from source, and
+  Ubuntu 24.04's 3.0.13. Libraries are recognised by soname
+  (`libcrypto.so.3`, `libcrypto.so.1.1`); anything else, including a future
+  `libcrypto.so.4`, is refused rather than assumed compatible. The probe
+  test runs against every build under `ARIADNE_OPENSSL_DIR`.
+- **Build:** Go only. Generated BPF objects are committed; `make generate`
+  needs clang and is only for changing `bpf/*.c`.
+- **Packaging:** `make deb` builds amd64 and arm64 packages with a static
+  binary, a systemd unit and `/etc/ariadne/ariadne.env`. The service is not
+  enabled on install. The package was installed and purged cleanly and the
+  unit passes `systemd-analyze verify`, but the service has never been
+  started under systemd. There is no RPM.
+- **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
+  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner. It has never run.
+  When it does, it is the first test on a second kernel and on ARM64.
 
 ## 12. Milestones
 
@@ -439,7 +479,7 @@ the capture file), and a single overridable algorithm registry
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
 | M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
-| M5 | Hardening: persistent store and retention, `doctor`, kernel/OpenSSL CI matrix, more distro builds and ARM64, packaging (deb/rpm, systemd unit) |
+| M5 | Partly done. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI workflow. Outstanding: running that CI, other distributions' OpenSSL builds, real ARM64, RPM |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,

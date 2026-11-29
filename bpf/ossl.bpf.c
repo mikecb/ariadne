@@ -15,7 +15,7 @@
 // numeric ID (OpenSSL 1.1), found through the context pointer.
 #include <linux/bpf.h>
 #include <linux/types.h>
-#include <asm/ptrace.h>
+#include "ptregs.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 

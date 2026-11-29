@@ -453,6 +453,9 @@ func cmdRun(args []string) error {
 		}
 		defer probes.Close()
 		col.probes = true
+		if !probes.LayoutsChecked {
+			col.notice("OpenSSL probe results on this architecture are unverified: the struct layouts they depend on were only checked on amd64")
+		}
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}

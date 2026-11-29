@@ -4,12 +4,13 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: milestone 4 of 5.** Ariadne inventories TLS and SSH handshakes seen
+**Status: all five milestones built; tested on one machine.** Ariadne inventories TLS and SSH handshakes seen
 on the wire, cryptography in use inside the kernel, which crypto libraries
 running processes have loaded, and, for workloads you opt in, public-key
 operations inside OpenSSL. It checks a capture against policy profiles and
-exports a CycloneDX CBOM. Packaging, a persistent store and wider platform
-testing are not done.
+exports a CycloneDX CBOM. Everything has been developed and tested on a
+single x86_64 VM (kernel 6.18, Ubuntu 24.04); other kernels, other
+distributions and ARM64 are untested.
 
 ## What it does today
 
@@ -47,7 +48,8 @@ records only, and pass every packet through untouched.
 ## Build and run
 
 ```
-go build -o bin/ariadne ./cmd/ariadne
+make build                                        # or: go build -o bin/ariadne ./cmd/ariadne
+sudo bin/ariadne doctor                           # what this host supports, and what probes cost
 
 sudo bin/ariadne run --duration 10m               # table on exit
 sudo bin/ariadne run --jsonl capture.jsonl        # until Ctrl-C
@@ -84,8 +86,28 @@ free: about 30 µs per probed call on a cloud VM. Ariadne measures that cost at
 startup and removes its probes from any process where they exceed
 `--probe-budget` (default 0.5% of one CPU).
 
-Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
-+ `CAP_NET_ADMIN`. Developed and tested only on x86_64, kernel 6.18.
+Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
+`CAP_NET_ADMIN` and `CAP_PERFMON`; attributing connections to other users'
+processes needs `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`; OpenSSL probes
+also need `CAP_SYS_ADMIN`. Root has all of them.
+
+## Running as a service
+
+```
+make deb                                  # dist/ariadne_<version>_{amd64,arm64}.deb
+sudo dpkg -i dist/ariadne_0.1.0_amd64.deb
+sudo ariadne doctor
+sudo systemctl enable --now ariadne       # not started automatically
+sudo ariadne report --since 24h /var/lib/ariadne/captures
+```
+
+The service keeps one capture file per day in `/var/lib/ariadne/captures`
+and deletes them after seven days (`--retention`). Options go in
+`/etc/ariadne/ariadne.env`. `report` and `verify` take that directory
+wherever they take a file. The service runs with the five capture
+capabilities only; the env file explains how to grant the sixth if you turn
+on OpenSSL probes. The package installs and removes cleanly, but the service
+itself has not yet been run under systemd.
 
 ## Limits you should know
 

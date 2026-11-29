@@ -1,0 +1,11 @@
+Ariadne
+
+The Go code in this repository is licensed under the Apache License 2.0 (see
+LICENSE).
+
+The eBPF programs in bpf/*.bpf.c and the spike programs are dual-licensed
+GPL-2.0-only OR BSD-2-Clause, as their SPDX headers say; the kernel requires
+a GPL-compatible licence for the helpers they use.
+
+bpf/headers/bpf/ contains header files from libbpf
+(https://github.com/libbpf/libbpf), licensed LGPL-2.1 OR BSD-2-Clause.

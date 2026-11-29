@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +90,9 @@ type Manager struct {
 	// then says why.
 	Calibrated     bool
 	CalibrationErr error
+	// LayoutsChecked is false on architectures where the struct offsets the
+	// probes rely on have never been tested.
+	LayoutsChecked bool
 
 	procs    map[int]*proc
 	known    map[int]inventory.Workload // every pid ever probed, for records that outlive it
@@ -119,7 +123,7 @@ func Open(opts Options) (*Manager, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
-	m := &Manager{opts: opts, procs: map[int]*proc{}, known: map[int]inventory.Workload{},
+	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64", procs: map[int]*proc{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}}
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
 		return nil, fmt.Errorf("load BPF programs: %w", err)
@@ -375,9 +379,23 @@ func detectFlavor(path string) int {
 			}
 		}
 	}
-	switch {
-	case !defined["EVP_PKEY_derive"], defined["BORINGSSL_self_test"], defined["AWSLC_version_string"], defined["awslc_version_string"]:
+	if !defined["EVP_PKEY_derive"] || defined["BORINGSSL_self_test"] || defined["AWSLC_version_string"] || defined["awslc_version_string"] {
 		return 0
+	}
+	// A shared library says which ABI it is. Only the two families whose
+	// layouts were checked are accepted; a future libcrypto.so.4 is refused
+	// rather than assumed to look like 3.
+	if sonames, _ := f.DynString(elf.DT_SONAME); len(sonames) > 0 {
+		switch sonames[0] {
+		case "libcrypto.so.3":
+			return 3
+		case "libcrypto.so.1.1":
+			return 1
+		}
+		return 0
+	}
+	// No soname: OpenSSL linked into an executable. Go by its symbols.
+	switch {
 	case defined["EVP_PKEY_CTX_new_from_name"]:
 		return 3
 	case defined["OPENSSL_init_crypto"]:

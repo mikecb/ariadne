@@ -1,0 +1,26 @@
+[Unit]
+Description=Ariadne cryptographic usage inventory
+Documentation=https://github.com/mikecb/ariadne
+After=network.target
+
+[Service]
+EnvironmentFile=-/etc/ariadne/ariadne.env
+ExecStart=/usr/bin/ariadne run --quiet --store /var/lib/ariadne/captures --state-dir /var/lib/ariadne $ARIADNE_OPTS
+Restart=on-failure
+RestartSec=10
+
+# Creates /var/lib/ariadne, readable by root only: captures name every
+# service this host talks to.
+StateDirectory=ariadne
+StateDirectoryMode=0700
+
+# Runs as root with only the capabilities it needs:
+#   CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN   load and attach the capture programs
+#   CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH   read other processes' /proc entries
+# --openssl-probe additionally needs CAP_SYS_ADMIN; see /etc/ariadne/ariadne.env.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

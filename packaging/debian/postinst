@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+	if [ -z "$2" ]; then
+		# First install: not started automatically, because it observes
+		# every connection on the host. That should be a decision.
+		echo "ariadne: run 'ariadne doctor', then 'systemctl enable --now ariadne' to start capturing."
+	else
+		systemctl try-restart ariadne.service || true
+	fi
+fi

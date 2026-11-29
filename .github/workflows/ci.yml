@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Different kernels, and one ARM64 runner: the eBPF programs and the
+    # OpenSSL struct offsets have so far only run on one x86_64 kernel.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: uname -a
+      - run: go vet ./...
+      - name: Unit tests
+        run: go test ./...
+      - name: Build
+        run: make build
+      - name: What this runner supports
+        run: sudo bin/ariadne doctor
+      - name: Tests that load eBPF programs (root)
+        run: sudo env "PATH=$PATH" go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make deb
+      - run: dpkg-deb --info dist/ariadne_*_amd64.deb && dpkg-deb --contents dist/ariadne_*_amd64.deb

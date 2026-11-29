@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ func cmdDoctor(args []string) bool {
 	}
 	line("info", "system", fmt.Sprintf("ariadne %s, Linux %s, %s", version, kernel, runtime.GOARCH))
 
-	// Capabilities: root is not required, these are.
+	// Capabilities: being root is not enough if they have been dropped.
 	need := map[string]int{"CAP_NET_ADMIN": 12, "CAP_SYS_PTRACE": 19, "CAP_PERFMON": 38, "CAP_BPF": 39}
 	var eff uint64
 	for _, l := range strings.Split(readText("/proc/self/status"), "\n") {
@@ -46,6 +47,7 @@ func cmdDoctor(args []string) bool {
 			missing = append(missing, name)
 		}
 	}
+	sort.Strings(missing)
 	if len(missing) == 0 {
 		line("ok", "privileges", "has CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE")
 	} else {
@@ -94,6 +96,8 @@ func cmdDoctor(args []string) bool {
 		detail := fmt.Sprintf("one probe hit costs about %s here; a TLS handshake has roughly 7 to 30, so about %s to %s each",
 			cost.Round(time.Microsecond), (7 * cost).Round(10*time.Microsecond), (30 * cost).Round(10*time.Microsecond))
 		switch {
+		case !calibrated && ossl.IsPermission(m.CalibrationErr):
+			line("warn", "OpenSSL probes", "not permitted to attach uprobes; --openssl-probe needs CAP_SYS_ADMIN as well")
 		case !calibrated:
 			line("warn", "OpenSSL probes", "load, but the cost of a hit could not be measured ("+fmt.Sprint(m.CalibrationErr)+")")
 		case cost > 5*time.Microsecond:
