@@ -12,7 +12,14 @@ import (
 	"github.com/mikecb/ariadne/internal/inventory"
 )
 
-// JSONL writes one handshake per line.
+// Record types in a JSONL capture.
+const (
+	TypeHandshake = "handshake"
+	TypeKernel    = "kernel"
+	TypeLibrary   = "library"
+)
+
+// JSONL writes one record per line, each tagged with a "type".
 type JSONL struct {
 	enc *json.Encoder
 }
@@ -20,41 +27,100 @@ type JSONL struct {
 // NewJSONL returns a writer that emits one JSON object per line.
 func NewJSONL(w io.Writer) *JSONL { return &JSONL{json.NewEncoder(w)} }
 
-// Write emits one handshake.
-func (j *JSONL) Write(h inventory.Handshake) error { return j.enc.Encode(h) }
+// Handshake writes a handshake record.
+func (j *JSONL) Handshake(h inventory.Handshake) error {
+	return j.enc.Encode(struct {
+		Type string `json:"type"`
+		inventory.Handshake
+	}{TypeHandshake, h})
+}
 
-// ReadJSONL feeds every handshake in r to fn. Lines that are not valid
-// handshakes are counted and skipped.
-func ReadJSONL(r io.Reader, fn func(inventory.Handshake)) (skipped int, err error) {
+// Kernel writes a kernel crypto record.
+func (j *JSONL) Kernel(k inventory.KernelUse) error {
+	return j.enc.Encode(struct {
+		Type string `json:"type"`
+		inventory.KernelUse
+	}{TypeKernel, k})
+}
+
+// Library writes a loaded-library record.
+func (j *JSONL) Library(l inventory.Library) error {
+	return j.enc.Encode(struct {
+		Type string `json:"type"`
+		inventory.Library
+	}{TypeLibrary, l})
+}
+
+// Handlers receive the records of a capture as it is read back.
+type Handlers struct {
+	Handshake func(inventory.Handshake)
+	Kernel    func(inventory.KernelUse)
+	Library   func(inventory.Library)
+}
+
+// ReadJSONL feeds every record in r to the matching handler. Lines that
+// cannot be understood are counted and skipped. Untyped lines with a
+// protocol are handshakes, as written by the first release.
+func ReadJSONL(r io.Reader, h Handlers) (skipped int, err error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
-		var h inventory.Handshake
-		if json.Unmarshal(sc.Bytes(), &h) != nil || h.Protocol == "" {
+		var head struct {
+			Type     string `json:"type"`
+			Protocol string `json:"protocol"`
+		}
+		line := sc.Bytes()
+		if json.Unmarshal(line, &head) != nil {
 			skipped++
 			continue
 		}
-		fn(h)
+		var decErr error
+		switch {
+		case head.Type == TypeHandshake || (head.Type == "" && head.Protocol != ""):
+			var v inventory.Handshake
+			if decErr = json.Unmarshal(line, &v); decErr == nil && h.Handshake != nil {
+				h.Handshake(v)
+			}
+		case head.Type == TypeKernel:
+			var v inventory.KernelUse
+			if decErr = json.Unmarshal(line, &v); decErr == nil && h.Kernel != nil {
+				h.Kernel(v)
+			}
+		case head.Type == TypeLibrary:
+			var v inventory.Library
+			if decErr = json.Unmarshal(line, &v); decErr == nil && h.Library != nil {
+				h.Library(v)
+			}
+		default:
+			skipped++
+		}
+		if decErr != nil {
+			skipped++
+		}
 	}
 	return skipped, sc.Err()
 }
 
-// Summary describes the capture a table was built from.
-type Summary struct {
-	Handshakes int
-	Window     string // human-readable observation window
-	Gaps       []string
+// Report is everything a text report is built from.
+type Report struct {
+	Usages    []inventory.Usage
+	Kernel    []inventory.KernelUse
+	Libraries []inventory.Library
+	Window    string // human-readable observation window
+	// Gaps are things this capture could not see, stated on every report.
+	Gaps []string
 }
 
-// Table writes usage records as an aligned text table followed by totals.
-func Table(w io.Writer, usages []inventory.Usage, s Summary) error {
-	if len(usages) == 0 {
-		fmt.Fprintln(w, "No TLS or SSH handshakes observed.")
+// Table writes the report as aligned text tables.
+func Table(w io.Writer, r Report) error {
+	fmt.Fprintln(w, "TLS AND SSH HANDSHAKES")
+	if len(r.Usages) == 0 {
+		fmt.Fprintln(w, "None observed.")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "WORKLOAD\tROLE\tENDPOINT\tPROTOCOL\tKEY EXCHANGE\tQUANTUM\tCIPHER\tAUTH\tCOUNT")
 		var total, hybrid, vulnerable, unknown, partial int
-		for _, u := range usages {
+		for _, u := range r.Usages {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
 				shorten(u.Workload), u.Role, u.Endpoint, proto(u), dash(u.Kex), u.KexQuantum, dash(u.Cipher), dash(u.Auth), u.Count)
 			total += u.Count
@@ -71,20 +137,83 @@ func Table(w io.Writer, usages []inventory.Usage, s Summary) error {
 		if err := tw.Flush(); err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "\n%d handshakes: %d post-quantum hybrid, %d quantum-vulnerable, %d unknown key exchange",
+		fmt.Fprintf(w, "%d handshakes: %d post-quantum hybrid, %d quantum-vulnerable, %d unknown key exchange",
 			total, hybrid, vulnerable, unknown)
 		if partial > 0 {
 			fmt.Fprintf(w, "; %d partially observed", partial)
 		}
 		fmt.Fprintln(w)
 	}
-	if s.Window != "" {
-		fmt.Fprintf(w, "Observation window: %s. Anything not listed was not observed in this window, which does not mean it is not used.\n", s.Window)
+
+	fmt.Fprintln(w, "\nKERNEL CRYPTO")
+	var fips string
+	var kernel []inventory.KernelUse
+	for _, k := range r.Kernel {
+		if k.Subsystem == "fips-mode" {
+			fips = k.Object
+			continue
+		}
+		kernel = append(kernel, k)
 	}
-	for _, g := range s.Gaps {
+	if len(kernel) == 0 {
+		fmt.Fprintln(w, "Nothing in use was found.")
+	} else {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "SUBSYSTEM\tOBJECT\tALGORITHMS\tTASK\tUSERS\tNOTE")
+		for _, k := range kernel {
+			users := "-"
+			if k.Count > 0 {
+				users = fmt.Sprint(k.Count)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", k.Subsystem, dash(k.Object), algs(k.Algorithms), dash(k.Comm), users, k.Note)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	if fips != "" {
+		fmt.Fprintf(w, "Kernel FIPS mode: %s\n", fips)
+	}
+
+	fmt.Fprintln(w, "\nCRYPTO LIBRARIES LOADED (calls inside them are not observed)")
+	if len(r.Libraries) == 0 {
+		fmt.Fprintln(w, "None found.")
+	} else {
+		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "WORKLOAD\tPROCESSES\tLIBRARIES")
+		for _, l := range r.Libraries {
+			fmt.Fprintf(tw, "%s\t%d\t%s\n", shorten(l.Workload.Name()), l.Processes, strings.Join(l.Libraries, ", "))
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+
+	fmt.Fprintln(w)
+	if r.Window != "" {
+		fmt.Fprintf(w, "Observation window: %s. Anything not listed was not observed in this window, which does not mean it is not used.\n", r.Window)
+	}
+	for _, g := range r.Gaps {
 		fmt.Fprintln(w, "Not covered:", g)
 	}
 	return nil
+}
+
+func algs(as []inventory.KernelAlg) string {
+	if len(as) == 0 {
+		return "-"
+	}
+	parts := make([]string, len(as))
+	for i, a := range as {
+		parts[i] = a.Use + " " + a.Name
+		if a.KeyBits > 0 {
+			parts[i] += fmt.Sprintf(" (%d-bit key)", a.KeyBits)
+		}
+		if a.Quantum != "" {
+			parts[i] += " [" + a.Quantum + "]"
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // shorten keeps the last two components of a long executable path. The full

@@ -111,3 +111,43 @@ type SSH struct {
 
 	OfferedKex []string `json:"offered_kex,omitempty"`
 }
+
+// KernelUse is one use of cryptography inside the kernel: a transform
+// allocated through the crypto API, or a configured object such as an IPsec
+// security association or an encrypted block device.
+type KernelUse struct {
+	Time      time.Time `json:"time"`
+	Subsystem string    `json:"subsystem"` // crypto-api, ipsec, wireguard, dm-crypt, ktls, af-alg
+	// Object identifies the configured thing, when there is one: an SA, an
+	// interface, a mapped device.
+	Object     string      `json:"object,omitempty"`
+	Algorithms []KernelAlg `json:"algorithms,omitempty"`
+	// Comm is the task that was running when the kernel allocated the
+	// transform. It is often the requesting process, but can be a kernel
+	// worker.
+	Comm   string `json:"comm,omitempty"`
+	Count  uint64 `json:"count,omitempty"`
+	Source string `json:"source"` // "event" or "snapshot"
+	Note   string `json:"note,omitempty"`
+}
+
+// KernelAlg is one algorithm in a KernelUse.
+type KernelAlg struct {
+	Use     string `json:"use"` // cipher, aead, hash, signature, key-agreement, ...
+	Name    string `json:"name"`
+	KeyBits int    `json:"key_bits,omitempty"`
+	// Quantum is "vulnerable" for classical public-key algorithms, "pq" for
+	// post-quantum ones, and empty for symmetric algorithms.
+	Quantum string `json:"quantum,omitempty"`
+}
+
+// Library records that a workload has a cryptographic implementation loaded
+// which Ariadne does not observe from the inside. Its protocol handshakes are
+// still seen on the wire.
+type Library struct {
+	Time      time.Time `json:"time"`
+	Workload  Workload  `json:"workload"`
+	Processes int       `json:"processes"`
+	// Libraries are short names: openssl, gnutls, nss, go, jvm, ...
+	Libraries []string `json:"libraries"`
+}

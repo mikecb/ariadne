@@ -8,16 +8,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mikecb/ariadne/internal/attribution"
 	"github.com/mikecb/ariadne/internal/export"
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/kcrypto"
+	"github.com/mikecb/ariadne/internal/libscan"
+	"github.com/mikecb/ariadne/internal/metrics"
 	"github.com/mikecb/ariadne/internal/wire"
 )
 
@@ -32,12 +39,13 @@ Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
 and CAP_NET_ADMIN) and a cgroup v2 mount.
 `
 
-// v1 sources not built yet, stated on every report so the inventory is not
-// mistaken for complete.
+// Things no current source can see, stated on every report so the inventory
+// is not mistaken for complete.
 var coverageGaps = []string{
-	"cryptography outside TLS and SSH handshakes (library calls, kernel crypto, files at rest)",
+	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
 	"QUIC, STARTTLS-style upgrades, and connections established before the capture started",
+	"IPsec key exchange (done by a userspace IKE daemon), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
 }
 
 func main() {
@@ -63,15 +71,179 @@ func main() {
 	}
 }
 
+// collector merges observations from all sources. Sources run on their own
+// goroutines, so every method locks.
+type collector struct {
+	mu       sync.Mutex
+	red      *inventory.Redactor
+	out      *export.JSONL
+	writeErr error
+
+	agg     inventory.Aggregator
+	kernel  map[string]inventory.KernelUse
+	libs    map[string]inventory.Library
+	notices map[string]bool // problems worth stating on the report, deduplicated
+
+	mHandshakes, mLatency, mHelloBytes, mKernel, mLibs *metrics.Metric
+}
+
+func newCollector(red *inventory.Redactor, out *export.JSONL, reg *metrics.Registry) *collector {
+	return &collector{
+		red: red, out: out,
+		kernel: map[string]inventory.KernelUse{}, libs: map[string]inventory.Library{}, notices: map[string]bool{},
+		mHandshakes: reg.Counter("ariadne_handshakes_total", "TLS and SSH handshakes observed on the wire.",
+			"workload", "protocol", "role", "version", "kex", "kex_quantum", "cipher"),
+		mLatency: reg.Histogram("ariadne_tls_hello_latency_seconds", "Time from first ClientHello byte to first ServerHello byte.",
+			[]float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5}, "workload", "role", "kex"),
+		mHelloBytes: reg.Histogram("ariadne_tls_client_hello_bytes", "ClientHello message size.",
+			[]float64{256, 512, 768, 1024, 1536, 2048, 4096, 8192}, "role", "client_offers_pq"),
+		mKernel: reg.Gauge("ariadne_kernel_crypto_users", "Live users of an algorithm or object inside the kernel at the last poll.",
+			"subsystem", "object", "use", "algorithm"),
+		mLibs: reg.Gauge("ariadne_crypto_library_processes", "Processes of a workload with a crypto library loaded at the last scan.",
+			"workload", "library"),
+	}
+}
+
+func (c *collector) write(err error) {
+	if err != nil && c.writeErr == nil {
+		c.writeErr = err
+	}
+}
+
+func (c *collector) notice(format string, a ...any) {
+	c.mu.Lock()
+	c.notices[fmt.Sprintf(format, a...)] = true
+	c.mu.Unlock()
+}
+
+func (c *collector) handshake(h inventory.Handshake) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.red.Apply(&h)
+	c.agg.Add(h)
+	if c.out != nil {
+		c.write(c.out.Handshake(h))
+	}
+	w := h.Workload.Name()
+	switch {
+	case h.TLS != nil:
+		t := h.TLS
+		c.mHandshakes.Add(1, w, h.Protocol, h.Role, t.Version, t.Group, h.KexQuantum, t.CipherSuite)
+		if t.HelloLatencyMS > 0 {
+			c.mLatency.Observe(t.HelloLatencyMS/1000, w, h.Role, t.Group)
+		}
+		if t.ClientHelloBytes > 0 {
+			c.mHelloBytes.Observe(float64(t.ClientHelloBytes), h.Role, fmt.Sprint(h.ClientOffersPQ))
+		}
+	case h.SSH != nil:
+		c.mHandshakes.Add(1, w, h.Protocol, h.Role, "2.0", h.SSH.Kex, h.KexQuantum, h.SSH.CipherC2S)
+	}
+}
+
+// kernelPoll takes one complete view of kernel crypto. A record is written
+// when it is new or has more users than ever seen before, so the capture file
+// keeps the high-water mark without repeating itself.
+func (c *collector) kernelPoll(uses []inventory.KernelUse) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mKernel.Reset()
+	for _, u := range uses {
+		k := kcrypto.Key(u)
+		prev, seen := c.kernel[k]
+		if !seen || u.Count > prev.Count {
+			if seen {
+				u.Time = prev.Time // keep first-seen
+			}
+			c.kernel[k] = u
+			if c.out != nil {
+				c.write(c.out.Kernel(u))
+			}
+		}
+		if u.Subsystem == "fips-mode" {
+			continue
+		}
+		users := float64(max(u.Count, 1))
+		if len(u.Algorithms) == 0 {
+			c.mKernel.Set(users, u.Subsystem, u.Object, "", "")
+		}
+		for _, a := range u.Algorithms {
+			c.mKernel.Set(users, u.Subsystem, u.Object, a.Use, a.Name)
+		}
+	}
+}
+
+// libraries merges library records. A full scan (fullScan) also replaces the
+// gauge; single-process records seen in between only add to the inventory.
+func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fullScan {
+		c.mLibs.Reset()
+	}
+	for _, l := range libs {
+		name := l.Workload.Name()
+		for _, lib := range l.Libraries {
+			if fullScan {
+				c.mLibs.Set(float64(l.Processes), name, lib)
+			}
+		}
+		prev, seen := c.libs[name]
+		merged := l
+		if seen {
+			set := map[string]bool{}
+			for _, x := range append(prev.Libraries, l.Libraries...) {
+				set[x] = true
+			}
+			merged.Libraries = merged.Libraries[:0:0]
+			for x := range set {
+				merged.Libraries = append(merged.Libraries, x)
+			}
+			sort.Strings(merged.Libraries)
+			merged.Processes, merged.Time = max(prev.Processes, l.Processes), prev.Time
+		}
+		if !seen || len(merged.Libraries) > len(prev.Libraries) {
+			if c.out != nil {
+				c.write(c.out.Library(merged))
+			}
+		}
+		c.libs[name] = merged
+	}
+}
+
+func (c *collector) report(window string, gaps []string) export.Report {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := export.Report{Usages: c.agg.Usages(), Window: window}
+	for _, k := range c.kernel {
+		r.Kernel = append(r.Kernel, k)
+	}
+	sort.Slice(r.Kernel, func(i, j int) bool { return kcrypto.Key(r.Kernel[i]) < kcrypto.Key(r.Kernel[j]) })
+	for _, l := range c.libs {
+		r.Libraries = append(r.Libraries, l)
+	}
+	sort.Slice(r.Libraries, func(i, j int) bool { return r.Libraries[i].Workload.Name() < r.Libraries[j].Workload.Name() })
+	for n := range c.notices {
+		r.Gaps = append(r.Gaps, n)
+	}
+	sort.Strings(r.Gaps)
+	r.Gaps = append(r.Gaps, gaps...)
+	return r
+}
+
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	duration := fs.Duration("duration", 0, "stop after this long (default: until interrupted or the command exits)")
-	jsonl := fs.String("jsonl", "", "write one JSON object per handshake to this file (\"-\" for stdout)")
+	jsonl := fs.String("jsonl", "", "write one JSON object per observation to this file (\"-\" for stdout)")
 	peers := fs.String("peers", inventory.PeersHashed, "remote addresses: full, hashed or none")
 	stateDir := fs.String("state-dir", "/var/lib/ariadne", "directory for the address-hashing salt")
 	cgroup := fs.String("cgroup", "", "cgroup v2 directory to attach to (default: the cgroup v2 mount)")
 	idle := fs.Duration("idle", 3*time.Second, "how long to wait for the rest of a handshake")
-	quiet := fs.Bool("quiet", false, "do not print the summary table")
+	quiet := fs.Bool("quiet", false, "do not print the report")
+	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, IPsec, WireGuard, dm-crypt)")
+	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental, not yet validated on a live kernel)")
+	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
+	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
+	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
 	fs.Parse(args)
 
 	red, err := inventory.NewRedactor(*peers, nil)
@@ -97,12 +269,59 @@ func cmdRun(args []string) error {
 		out = export.NewJSONL(f)
 	}
 
+	var reg metrics.Registry
+	col := newCollector(red, out, &reg)
+
 	var res attribution.Resolver
-	src, err := wire.Open(wire.Options{CgroupPath: *cgroup, Idle: *idle, Resolve: res.Lookup})
+	scanner := libscan.Scanner{Resolve: res.Lookup}
+	// A process is inspected the moment its first handshake bytes are seen:
+	// clients are often gone before the next periodic scan.
+	resolve := func(pid int, comm string) inventory.Workload {
+		w := res.Lookup(pid, comm)
+		if *libs {
+			if l, ok := scanner.Process(pid, w, time.Now()); ok {
+				col.libraries([]inventory.Library{l}, false)
+			}
+		}
+		return w
+	}
+	src, err := wire.Open(wire.Options{CgroupPath: *cgroup, Idle: *idle, Resolve: resolve})
 	if err != nil {
 		return err
 	}
 	defer src.Close()
+	wireStat := reg.Counter("ariadne_wire_kernel_total", "Kernel-side counters of the wire source.", "counter")
+	reg.OnScrape(func() {
+		if st, err := src.Stats(); err == nil {
+			wireStat.Set(float64(st.Packets), "tcp_packets_seen")
+			wireStat.Set(float64(st.TrackedFlows), "flow_directions_tracked")
+			wireStat.Set(float64(st.Events), "events_sent")
+			wireStat.Set(float64(st.Drops), "events_dropped")
+		}
+	})
+
+	var events *kcrypto.Events
+	if *kernel && *kernelEvents {
+		events, err = kcrypto.OpenEvents()
+		if err != nil {
+			col.notice("kernel crypto allocation events: %v", err)
+		} else {
+			defer events.Close()
+		}
+	}
+
+	if *metricsAddr != "" {
+		ln, err := net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			return fmt.Errorf("metrics: %w", err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", &reg)
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go srv.Serve(ln)
+		defer srv.Close()
+		fmt.Fprintf(os.Stderr, "ariadne: metrics on http://%s/metrics\n", ln.Addr())
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -125,33 +344,67 @@ func cmdRun(args []string) error {
 		}()
 	}
 
+	// Kernel and library state is polled: once now, on every tick, and once
+	// more at the end so short captures still see what changed.
+	var snap kcrypto.Snapshotter
+	poll := func() {
+		now := time.Now()
+		if *kernel {
+			uses, errs := snap.Snapshot(now)
+			for _, e := range errs {
+				col.notice("kernel %v", e)
+			}
+			if events != nil {
+				if ev, err := events.Read(now); err == nil {
+					uses = append(uses, ev...)
+				} else {
+					col.notice("kernel crypto allocation events: %v", err)
+				}
+			}
+			col.kernelPoll(uses)
+		}
+		if *libs {
+			col.libraries(scanner.Scan(now), true)
+		}
+	}
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		t := time.NewTicker(*interval)
+		defer t.Stop()
+		poll()
+		for {
+			select {
+			case <-ctx.Done():
+				poll()
+				return
+			case <-t.C:
+				poll()
+			}
+		}
+	}()
+
 	start := time.Now()
 	fmt.Fprintf(os.Stderr, "ariadne: capturing TLS and SSH handshakes (cgroup %s)\n", src.Cgroup)
-	var agg inventory.Aggregator
-	var n int
-	var writeErr error
-	err = src.Run(ctx, func(h inventory.Handshake) {
-		red.Apply(&h)
-		agg.Add(h)
-		n++
-		if out != nil && writeErr == nil {
-			writeErr = out.Write(h)
-		}
-	})
-	if err != nil {
+	if err := src.Run(ctx, col.handshake); err != nil {
 		return err
 	}
-	if writeErr != nil {
-		return fmt.Errorf("write %s: %w", *jsonl, writeErr)
+	<-pollDone
+	if col.writeErr != nil {
+		return fmt.Errorf("write %s: %w", *jsonl, col.writeErr)
 	}
-	st, statErr := src.Stats()
 	if !*quiet {
+		if st, err := src.Stats(); err == nil && st.Drops > 0 {
+			col.notice("%d kernel events were dropped (ring buffer full); some handshakes are missing or partial", st.Drops)
+		}
 		gaps := coverageGaps
-		if statErr == nil && st.Drops > 0 {
-			gaps = append([]string{fmt.Sprintf("%d kernel events were dropped (ring buffer full); some handshakes are missing or partial", st.Drops)}, gaps...)
+		if !*kernel {
+			gaps = append([]string{"kernel crypto (disabled with --kernel=false)"}, gaps...)
+		} else if events == nil {
+			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)
 		}
 		window := fmt.Sprintf("%s starting %s", time.Since(start).Round(time.Second), start.Format(time.RFC3339))
-		if err := export.Table(table, agg.Usages(), export.Summary{Handshakes: n, Window: window, Gaps: gaps}); err != nil {
+		if err := export.Table(table, col.report(window, gaps)); err != nil {
 			return err
 		}
 	}
@@ -171,30 +424,44 @@ func cmdReport(args []string) error {
 		return err
 	}
 	defer f.Close()
-	var agg inventory.Aggregator
-	var n int
+	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // the file is already redacted
+	var reg metrics.Registry
+	col := newCollector(red, nil, &reg)
 	var first, last time.Time
-	skipped, err := export.ReadJSONL(f, func(h inventory.Handshake) {
-		agg.Add(h)
-		n++
-		if first.IsZero() || h.Time.Before(first) {
-			first = h.Time
+	span := func(t time.Time) {
+		if first.IsZero() || t.Before(first) {
+			first = t
 		}
-		if h.Time.After(last) {
-			last = h.Time
+		if t.After(last) {
+			last = t
 		}
+	}
+	// A capture holds several versions of a kernel or library record as it
+	// grows; the collector keeps the fullest of each.
+	skipped, err := export.ReadJSONL(f, export.Handlers{
+		Handshake: func(h inventory.Handshake) { span(h.Time); col.handshake(h) },
+		Kernel: func(k inventory.KernelUse) {
+			span(k.Time)
+			col.mu.Lock()
+			if prev, ok := col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
+				col.kernel[kcrypto.Key(k)] = k
+			}
+			col.mu.Unlock()
+		},
+		Library: func(l inventory.Library) { span(l.Time); col.libraries([]inventory.Library{l}, false) },
 	})
 	if err != nil {
 		return err
 	}
-	s := export.Summary{Handshakes: n, Gaps: coverageGaps}
-	if n > 0 {
-		s.Window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
+	var window string
+	if !first.IsZero() {
+		window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
 	}
+	gaps := coverageGaps
 	if skipped > 0 {
-		s.Gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, args[0])}, s.Gaps...)
+		gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, args[0])}, gaps...)
 	}
-	return export.Table(os.Stdout, agg.Usages(), s)
+	return export.Table(os.Stdout, col.report(window, gaps))
 }
 
 // loadSalt returns a persistent random salt so hashed addresses stay

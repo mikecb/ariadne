@@ -1,8 +1,8 @@
 # Ariadne — Design
 
-Status: draft v0.3 (2026-11-29). M0 (spike) and M1 (wire TLS/SSH inventory)
-are done. M0 changed several decisions; see `spike/RESULTS.md`. §5.2 describes
-M1 as built.
+Status: draft v0.4 (2026-11-29). M0 (spike), M1 (wire TLS/SSH inventory) and
+M2 (kernel crypto, library detection, Prometheus) are done. M0 changed several
+decisions; see `spike/RESULTS.md`. §5.2, §5.3 and §6 describe what was built.
 
 ## 1. Goal
 
@@ -230,32 +230,59 @@ AF_XDP).
 
 ### 5.3 Kernel crypto
 
-| Area | Events | Startup snapshot |
-|---|---|---|
-| Crypto API | fentry/kprobe on `crypto_alloc_*` (algorithm name string; allocation is the cold path) | `/proc/crypto` (available, not used) |
-| AF_ALG | `bind` on `AF_ALG` sockets: type and algorithm name requested by userspace | — |
-| kTLS | `setsockopt(SOL_TLS, TLS_TX/RX)`: version and cipher | — |
-| IPsec | XFRM state add/update | Netlink SA dump: encryption, auth, AEAD algorithms and key lengths |
-| WireGuard | Interface creation | Netlink device list (fixed suite; recorded as classical key exchange, PSK presence noted) |
-| dm-crypt / LUKS | Target creation | Device-mapper table: cipher spec and key size |
-| fscrypt | Policy set | Best-effort per-mount policy |
+As built in M2. The original plan relied on hooking kernel functions. The
+development host refuses fentry and LSM programs and has no kprobes, so that
+path could not be run at all; the primary mechanism is now one that needs no
+BPF.
 
-Kernel allocations are attributed to the calling task where meaningful and to
-the subsystem (xfrm, dm-crypt, tls) otherwise.
+| Area | How | Tested against |
+|---|---|---|
+| Crypto API | `/proc/crypto` reference counts, polled. An algorithm with a count above 1 has live transforms; the count is reported as users. | A live kernel (btrfs mount holding a BLAKE2 transform appears, then disappears on unmount) |
+| IPsec | Netlink dump of security associations: ESP/AH algorithms and key lengths | Empty result on a live kernel only; no host with an SA was available |
+| WireGuard | sysfs `DEVTYPE=wireguard`; fixed algorithm suite, classical key agreement | Fixtures only |
+| dm-crypt | sysfs for the mapping, then the LUKS1/LUKS2 header on the backing device for cipher, key size and KDF | Headers created by `cryptsetup`, checked against `luksDump`; sysfs layout from fixtures |
+| FIPS mode | `/proc/sys/crypto/fips_enabled` | Fixtures only |
+| Allocation events | fentry on `crypto_alloc_*` and subsystem marker functions (kTLS, AF_ALG, ...), counted in-kernel by algorithm and task. Opt-in (`--kernel-events`) | **Never run**: the program type cannot be loaded on the development host. Only the refusal path is tested |
+
+Consequences and limits:
+
+- Polling sees transforms that are alive at a poll. Short-lived ones, and
+  which process asked for one, need allocation events.
+- A template such as `gcm(aes)` holds references on its components, so a
+  component can show as used only because something built on it is.
+- dm-crypt: the device-mapper table is never read, because it returns the
+  volume key. Plain (non-LUKS) mappings and detached headers therefore report
+  no cipher.
+- IPsec: the kernel's netlink reply includes SA key bytes and cannot be asked
+  to omit them. Only the algorithm name and key length are used; the key
+  bytes are overwritten immediately and never stored or exported. This is the
+  one place key material enters the agent's memory. IKE runs in userspace and
+  is not observed.
+- WireGuard pre-shared keys (which add PQ resistance) and fscrypt are not
+  inspected.
 
 ## 6. Discovery and coverage
 
-- At startup scan `/proc/*/maps` and executables; afterwards follow
-  `sched:sched_process_exec` plus a periodic rescan (catches `dlopen`).
-- Resolve library files through `/proc/<pid>/root` so container copies are
-  found; attach once per inode; record build-id and version.
-- Identify crypto implementations Ariadne does **not** probe — Go binaries
-  (buildinfo), BoringSSL/AWS-LC symbols, GnuTLS, NSS, libgcrypt, wolfSSL,
-  libsodium, JVMs — and emit a `coverage_gap` record per workload. Their
-  protocol crypto is still visible through §5.2.
+As built in M2 (`internal/libscan`):
 
-Workload identity: executable path and build-id, command name, uid, systemd
-unit, cgroup path, and container ID parsed from the cgroup path when present.
+- Every process's memory map is checked for known crypto shared libraries
+  (OpenSSL, GnuTLS, NSS, libgcrypt, libsodium, wolfSSL, Mbed TLS, Nettle,
+  Botan, s2n, the JVM), and its executable for Go build information and for
+  statically linked OpenSSL, BoringSSL, AWS-LC, GnuTLS or wolfSSL symbols.
+- Scans run at start, on an interval, and at the end. A process is also
+  inspected the moment its first handshake is seen, because clients are often
+  gone before the next scan.
+- Results are grouped by workload and reported as "loaded, calls not
+  observed". Their protocol crypto is still visible through §5.2.
+- Not detected: Rust TLS stacks (no stable marker), stripped static binaries,
+  and libraries loaded and unloaded between scans.
+
+When the opt-in OpenSSL probes arrive (M3) this scan is also how library files
+are found: paths are resolved through `/proc/<pid>/root` so container copies
+are included, and probes attach once per inode.
+
+Workload identity: executable path, command name, uid, cgroup path, systemd
+unit, and container ID parsed from the cgroup path when present.
 
 ## 7. Data model
 
@@ -303,11 +330,12 @@ negotiated a classical group and whether they offered a PQ one.
   `--format jsonl`.
 - `ariadne verify` — policy evaluation (§8). `ariadne doctor` — kernel
   feature, privilege and coverage check.
-- Prometheus endpoint (off by default, loopback when enabled):
-  `ariadne_crypto_ops_total`, `ariadne_crypto_op_duration_seconds`,
-  `ariadne_tls_handshakes_total`, `ariadne_tls_handshake_duration_seconds`,
-  `ariadne_tls_handshake_bytes`, plus agent self-metrics. Labels are bounded:
-  workload, algorithm, role — never peer address or SNI.
+- Prometheus endpoint (`--metrics-addr`, off by default):
+  `ariadne_handshakes_total`, `ariadne_tls_hello_latency_seconds`,
+  `ariadne_tls_client_hello_bytes`, `ariadne_kernel_crypto_users`,
+  `ariadne_crypto_library_processes`, and wire-source counters. Labels never
+  include peer addresses or server names, and each metric is capped at 2000
+  series.
 - State: SQLite (pure-Go driver, keeps the binary static) under
   `/var/lib/ariadne`. Retention defaults to 7 days and is configurable.
 
@@ -357,7 +385,7 @@ components; workloads become components that depend on them; runtime evidence
 |---|---|
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
-| M2 | Kernel crypto events and snapshotters; coverage-gap detection; Prometheus |
+| M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
 | M3 | Opt-in OpenSSL probes, build-id offset table, latency histograms, probe budget |
 | M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
 | M5 | Hardening: circuit breaker, kernel/OpenSSL CI matrix, packaging (deb/rpm, systemd unit) |
@@ -378,6 +406,10 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    see non-protocol crypto (file encryption, token signing) in userspace.
    That gap must be stated in every report. Cheaper mechanisms (USDT, a
    provider shim, newer-kernel uprobe optimisations) are worth a later spike.
+1b. **Kernel function hooks are not available everywhere.** The development
+   host refuses fentry and LSM programs. Anything that depends on them
+   (kernel allocation events, and any future kernel-side attribution) has to
+   stay optional, and has not been validated on any kernel yet.
 2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record

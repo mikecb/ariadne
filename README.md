@@ -4,9 +4,10 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: milestone 1 of 5.** Ariadne currently inventories TLS and SSH
-handshakes seen on the wire. Kernel crypto, opt-in OpenSSL probes, policies
-and CBOM export are not built yet.
+**Status: milestone 2 of 5.** Ariadne inventories TLS and SSH handshakes seen
+on the wire, cryptography in use inside the kernel, and which crypto libraries
+running processes have loaded. Opt-in OpenSSL probes, policies and CBOM export
+are not built yet.
 
 ## What it does today
 
@@ -20,7 +21,18 @@ For every TLS or SSH connection made or accepted by a local process:
   signature algorithm;
 - for SSH, the negotiated key exchange, host key, cipher and MAC.
 
-It never reads keys or application data. The kernel programs copy handshake
+Inside the kernel:
+
+- crypto API algorithms that currently have users;
+- IPsec security associations, WireGuard interfaces, and LUKS volumes with
+  their cipher, key size and key-derivation function;
+- whether FIPS mode is on.
+
+And as a statement of what it cannot see into: which workloads have OpenSSL,
+GnuTLS, NSS, a JVM, Go's crypto, a statically linked TLS library and so on
+loaded.
+
+It never exports keys or application data. The kernel programs copy handshake
 records only, and pass every packet through untouched.
 
 ## Build and run
@@ -35,6 +47,7 @@ bin/ariadne report capture.jsonl                  # summarise a capture
 ```
 
 Remote addresses are hashed by default (`--peers full|hashed|none`).
+`--metrics-addr 127.0.0.1:9477` serves Prometheus metrics.
 
 Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 + `CAP_NET_ADMIN`. Developed and tested only on x86_64, kernel 6.18.
@@ -46,6 +59,14 @@ Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 - QUIC, STARTTLS-style upgrades and connections opened before the capture
   started are not seen.
 - A handshake is attributed to the process that sent its first bytes.
+- Kernel crypto is polled, so a transform that lives for less than the poll
+  interval is missed. `--kernel-events` hooks allocations instead, but that
+  path has never run on a real kernel: the development host refuses the
+  program type.
+- IPsec, WireGuard and dm-crypt detection is tested against fixtures, not
+  live tunnels or volumes.
+- Listing IPsec SAs makes the kernel send their keys along with the algorithm
+  names. Ariadne uses only the names and key lengths and wipes the rest.
 - An algorithm that does not appear was not observed in the window; that is
   not proof it is unused.
 
