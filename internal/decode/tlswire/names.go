@@ -34,6 +34,8 @@ var sigAlgNames = map[uint16]string{
 	0x0807: "ed25519", 0x0808: "ed448",
 	0x0809: "rsa_pss_pss_sha256", 0x080A: "rsa_pss_pss_sha384", 0x080B: "rsa_pss_pss_sha512",
 	0x0201: "rsa_pkcs1_sha1", 0x0203: "ecdsa_sha1",
+	0x081A: "ecdsa_brainpoolP256r1tls13_sha256", 0x081B: "ecdsa_brainpoolP384r1tls13_sha384",
+	0x081C: "ecdsa_brainpoolP512r1tls13_sha512",
 	0x0904: "mldsa44", 0x0905: "mldsa65", 0x0906: "mldsa87",
 }
 

@@ -1,8 +1,8 @@
 # Ariadne — Design
 
-Status: draft v0.2 (2026-11-29). The M0 spike is done and changed several
-decisions; see `spike/RESULTS.md`. No product code exists yet beyond the TLS
-wire parser.
+Status: draft v0.3 (2026-11-29). M0 (spike) and M1 (wire TLS/SSH inventory)
+are done. M0 changed several decisions; see `spike/RESULTS.md`. §5.2 describes
+M1 as built.
 
 ## 1. Goal
 
@@ -181,18 +181,33 @@ binaries that §5.1 cannot see.
   Covers every local socket including containers, never forwarded traffic, and
   the programs always return "allow". The v2 mount point is discovered from
   the mount table (hybrid hosts put it at `/sys/fs/cgroup/unified`). TC is the
-  fallback where cgroup v2 is unavailable. Proven in M0.
-- **De-duplication:** a same-host connection is seen at both sockets in both
-  directions; flows are merged on the address 4-tuple.
-- **Capture:** per-socket state in an LRU map keyed by socket cookie. For each
-  direction, copy only the first payload bytes (default 16 KB cap, with TCP
-  sequence numbers) to the ring buffer while the stream looks like a TLS
-  handshake record or SSH banner/KEXINIT. Stop at ChangeCipherSpec /
-  first application-data record / SSH NEWKEYS. Flows that do not match in the
-  first bytes are dropped from tracking immediately.
-- **Attribution:** socket cookie → pid via `sock:inet_sock_set_state` and
-  accept/connect hooks, because ingress runs in softirq context.
-- **Reassembly and parsing** in Go.
+  fallback where cgroup v2 is unavailable (not built).
+- **Capture:** per-socket, per-direction state in an LRU map keyed by socket
+  cookie. The first payload decides once whether the flow is TLS, SSH or
+  ignored. For TLS the program walks record headers in order — including
+  headers that straddle packets — and stops at the first record that is not a
+  handshake record, so application-data records are never copied; at most
+  16 KB per direction. For SSH it copies the first 3 KB per direction (banner
+  and KEXINIT; anything after is public key-exchange data or ciphertext and is
+  discarded in userspace). A missed segment ends capture for that direction.
+- **Attribution:** the task in whose context the first handshake bytes leave
+  the socket, read at egress. Handshake messages are written by the
+  application, so this is the owning process; it avoids extra kernel hooks and
+  was correct in every M1 test, but it is an inference, not a lookup, and has
+  not been tested under load or with socket hand-off between processes.
+  Userspace resolves the pid to executable, uid, cgroup, systemd unit and
+  container ID immediately, because clients can be short-lived.
+- **Role:** from the ClientHello direction for TLS. For SSH, from the socket's
+  own SYN if it was seen, then KEXINIT role markers, then port numbers
+  (flagged as a guess).
+- **Same-host connections** produce two records, one per socket. They are not
+  merged: each is a different workload's usage in a different role.
+- **Reassembly and parsing** in Go; a socket is reported when both directions
+  have finished, or after an idle timeout with what was captured, marked
+  partial.
+- **Timing:** time from first ClientHello byte to first ServerHello byte, and
+  ClientHello size. Full handshake duration and total handshake bytes are not
+  measurable on the wire for TLS 1.3 and are not reported.
 
 | Protocol | Extracted |
 |---|---|
@@ -341,7 +356,7 @@ components; workloads become components that depend on them; runtime evidence
 | # | Deliverable |
 |---|---|
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
-| M1 | Wire TLS + SSH inventory, attribution, JSONL and CLI report |
+| M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | Kernel crypto events and snapshotters; coverage-gap detection; Prometheus |
 | M3 | Opt-in OpenSSL probes, build-id offset table, latency histograms, probe budget |
 | M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
@@ -367,8 +382,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
-   M0 did not exercise TCP segmentation (loopback MTU), and the capture does
-   not yet stop at the first non-handshake record.
+   M1 tests cover segmented handshakes and record headers split across
+   packets, but only with Go's and OpenSSL's TLS stacks, on loopback.
 4. **Latency distortion** from probes on fast operations (tens of µs).
    Confirmed as a real problem in M0; see §10.
 5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
