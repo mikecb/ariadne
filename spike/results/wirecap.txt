@@ -1,0 +1,54 @@
+
+socket 2002 egress pid~N  127.0.0.1:44930 -> 127.0.0.1:26001  packets=3 captured=1516B
+  ClientHello  1407B  sni="pq.example" versions=[TLSv1.3]
+    groups=[X25519MLKEM768]
+    key_shares=[X25519MLKEM768]
+    sigalgs=[mldsa65,mldsa87,mldsa44,ecdsa_secp256r1_sha256,ecdsa_secp384r1_sha384,ecdsa_secp521r1_sha512,ed25519,ed448,0x081A,0x081B,0x081C,rsa_pss_pss_sha256,rsa_pss_pss_sha384,rsa_pss_pss_sha512,rs
+
+socket 2003 ingress  127.0.0.1:44930 -> 127.0.0.1:26001  packets=3 captured=1516B
+  ClientHello  1407B  sni="pq.example" versions=[TLSv1.3]
+    groups=[X25519MLKEM768]
+    key_shares=[X25519MLKEM768]
+    sigalgs=[mldsa65,mldsa87,mldsa44,ecdsa_secp256r1_sha256,ecdsa_secp384r1_sha384,ecdsa_secp521r1_sha512,ed25519,ed448,0x081A,0x081B,0x081C,rsa_pss_pss_sha256,rsa_pss_pss_sha384,rsa_pss_pss_sha512,rs
+
+socket 2003 egress pid~N  127.0.0.1:26001 -> 127.0.0.1:44930  packets=6 captured=10691B
+  ServerHello  version=TLSv1.3 suite=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768 (PQ hybrid)
+  server authentication: not visible (encrypted in TLS 1.3)
+
+socket 2002 ingress  127.0.0.1:26001 -> 127.0.0.1:44930  packets=6 captured=10691B
+  ServerHello  version=TLSv1.3 suite=TLS_AES_256_GCM_SHA384 group=X25519MLKEM768 (PQ hybrid)
+  server authentication: not visible (encrypted in TLS 1.3)
+
+socket 1003 egress pid~N  127.0.0.1:38068 -> 127.0.0.1:26002  packets=3 captured=338B
+  ClientHello  209B  sni="legacy.example" versions=[]
+    groups=[x25519,secp256r1,x448,secp384r1,secp521r1]
+    key_shares=[]
+    sigalgs=[ecdsa_secp256r1_sha256,ecdsa_secp384r1_sha384,ecdsa_secp521r1_sha512,ed25519,ed448,rsa_pss_pss_sha256,rsa_pss_pss_sha384,rsa_pss_pss_sha512,rsa_pss_rsae_sha256,rsa_pss_rsae_sha384,rsa_pss
+
+socket 1004 ingress  127.0.0.1:38068 -> 127.0.0.1:26002  packets=3 captured=338B
+  ClientHello  209B  sni="legacy.example" versions=[]
+    groups=[x25519,secp256r1,x448,secp384r1,secp521r1]
+    key_shares=[]
+    sigalgs=[ecdsa_secp256r1_sha256,ecdsa_secp384r1_sha384,ecdsa_secp521r1_sha512,ed25519,ed448,rsa_pss_pss_sha256,rsa_pss_pss_sha384,rsa_pss_pss_sha512,rsa_pss_rsae_sha256,rsa_pss_rsae_sha384,rsa_pss
+
+socket 1004 egress pid~N  127.0.0.1:26002 -> 127.0.0.1:38068  packets=3 captured=1403B
+  ServerHello  version=TLSv1.2 suite=ECDHE-RSA-AES256-GCM-SHA384 group=-
+  Certificate  key=RSA sig=SHA256-RSA chain=1 size=741B
+  ServerKeyExchange  group=x25519 sig=rsa_pss_rsae_sha256
+
+socket 1003 ingress  127.0.0.1:26002 -> 127.0.0.1:38068  packets=3 captured=1403B
+  ServerHello  version=TLSv1.2 suite=ECDHE-RSA-AES256-GCM-SHA384 group=-
+  Certificate  key=RSA sig=SHA256-RSA chain=1 size=741B
+  ServerKeyExchange  group=x25519 sig=rsa_pss_rsae_sha256
+
+socket 3001 egress pid~N  192.0.2.2:40522 -> 192.178.209.141:443  packets=6 captured=801B
+  ClientHello  512B  sni="proxy.golang.org" versions=[TLSv1.3,TLSv1.2]
+    groups=[x25519,secp256r1,x448,secp521r1,secp384r1,ffdhe2048,ffdhe3072,ffdhe4096,ffdhe6144,ffdhe8192]
+    key_shares=[x25519]
+    sigalgs=[ecdsa_secp256r1_sha256,ecdsa_secp384r1_sha384,ecdsa_secp521r1_sha512,ed25519,ed448,rsa_pss_pss_sha256,rsa_pss_pss_sha384,rsa_pss_pss_sha512,rsa_pss_rsae_sha256,rsa_pss_rsae_sha384,rsa_pss
+
+socket 3001 ingress  192.178.209.141:443 -> 192.0.2.2:40522  packets=5 captured=7410B
+  ServerHello  version=TLSv1.3 suite=TLS_AES_256_GCM_SHA384 group=x25519
+  server authentication: not visible (encrypted in TLS 1.3)
+
+stats: packets=93 tracked_flows=10 events=41 ringbuf_drops=0

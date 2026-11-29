@@ -1,6 +1,8 @@
 # Ariadne — Design
 
-Status: draft v0.1 (2026-11-29). Nothing is implemented yet.
+Status: draft v0.2 (2026-11-29). The M0 spike is done and changed several
+decisions; see `spike/RESULTS.md`. No product code exists yet beyond the TLS
+wire parser.
 
 ## 1. Goal
 
@@ -69,9 +71,11 @@ primary documents before release.
 ML-KEM client share is ~1.2 KB, so ClientHello now often spans two TCP
 segments — this affects both the capture design and the performance story.
 
-**Probe cost.** A uprobe costs on the order of 1–2 µs per hit; a uretprobe
-more. That is negligible for a handshake or a signature and ruinous for a
-per-record cipher call. This drives the "cold path only" rule in §5.
+**Probe cost.** A uprobe is commonly quoted at 1–2 µs per hit. The M0 spike
+measured 26–35 µs in a KVM/Firecracker guest, so the cost varies by more than
+an order of magnitude between hosts. Even the low figure is ruinous for a
+per-record cipher call, and the high one is significant for a handshake. This
+drives the "cold path only" rule in §5 and the per-host budget in §10.
 
 ## 4. Architecture
 
@@ -115,37 +119,53 @@ Targets OpenSSL 1.1.1 and 3.0–3.6, as a shared library or as exported symbols
 in an executable (e.g. Node.js). Uprobes attach per file inode, so discovery
 (§6) finds every distinct copy, including those inside container filesystems.
 
-| Probe point | Yields |
-|---|---|
-| `SSL_do_handshake` entry / return | Handshake duration and outcome per thread; sets an "in handshake" flag for the thread |
-| `EVP_PKEY_sign`, `EVP_DigestSign*`, `EVP_PKEY_verify`, `EVP_DigestVerify*` | Signature algorithm, count, latency |
-| `EVP_PKEY_derive`, `EVP_PKEY_encapsulate`, `EVP_PKEY_decapsulate` | Key agreement / KEM algorithm, count, latency |
-| `EVP_PKEY_keygen` / `EVP_PKEY_generate` | Key generation algorithm and size, count, latency |
-| `EVP_CipherInit_ex*`, `EVP_EncryptInit_ex*`, `EVP_DecryptInit_ex*`, `EVP_DigestInit_ex*` | Symmetric cipher / digest setup, count only |
-| `EVP_*_fetch` (3.x; algorithm name is a string argument) | Algorithm names without struct access, including provider-only algorithms |
-| Deprecated low-level entry points (`RSA_*`, `AES_set_*_key`, `SHA*_Init`, `DES_*`, `MD5_*`) | Legacy API usage, count only |
+| Probe point | Yields | Default |
+|---|---|---|
+| `EVP_PKEY_keygen` / `EVP_PKEY_generate` | Key generation, latency | on |
+| `EVP_PKEY_derive` | Key agreement, latency (must exclude KDF contexts, see below) | on |
+| `EVP_PKEY_encapsulate`, `EVP_PKEY_decapsulate` | KEM operations, latency | on |
+| `EVP_DigestSignInit[_ex]`, `EVP_DigestVerifyInit[_ex]`, `EVP_PKEY_sign`, `EVP_PKEY_verify` | Signature operations and key type | on |
+| `EVP_PKEY_CTX_new_from_name`, `EVP_PKEY_Q_keygen`, `EVP_KEM_fetch`, `EVP_SIGNATURE_fetch` (3.x) | Algorithm names for asymmetric operations, including PQ | on |
+| `EVP_CipherInit_ex*`, `EVP_DigestInit_ex*`, `HMAC_Init_ex` | Symmetric and digest setup, count only | off (sampled when enabled) |
+
+The default set costs 7–32 probe hits per handshake; the init set adds
+108–336 (measured in M0).
 
 Not probed: `EVP_*Update`, `SSL_read`, `SSL_write`, or anything that carries
-payload.
+payload (264–577 `Update` calls per handshake in M0).
 
-**Algorithm identification** is the fragile part. Order of preference:
+**What M0 ruled out**
 
-1. String arguments (fetch functions) — stable ABI.
-2. The leading `int nid`/`type` field of `EVP_CIPHER`, `EVP_MD` and `EVP_PKEY`,
-   which has been stable across 1.1.1 and 3.x.
-3. Deeper struct fields (e.g. `EVP_PKEY_CTX` → key, key size, provider key
-   names), via an offset table keyed by library build-id, generated from
-   distro debuginfo in CI. Unknown build → degrade to (1) and (2) and record
-   reduced fidelity.
+- *A handshake bracket.* `SSL_do_handshake`/`SSL_connect`/`SSL_accept` were
+  never called by the test client or server; handshakes run implicitly inside
+  `SSL_read`/`SSL_write`. Library operations are therefore attributed to the
+  process, and joined to wire-level handshakes by process and time, not by
+  connection.
+- *Cipher, digest and key-management fetches as evidence.* libssl fetches its
+  whole catalogue (RC4, DES, GOST, ...) when a context is created. Only the
+  asymmetric name-carrying calls above tracked actual use.
+- *Deprecated low-level symbols as a signal.* OpenSSL calls them internally.
+  Using them needs the caller's address to be outside the library; deferred.
 
-Operations on a thread that is inside `SSL_do_handshake` are tagged as
-handshake operations. This recovers what the wire cannot show in TLS 1.3 — the
-authentication algorithm (certificate and CertificateVerify are encrypted) —
-at process granularity, without reading `SSL` internals.
+**Algorithm identification**, in order of preference:
 
-Milestone 0 is a spike to confirm which of these symbols fire for libssl's
-internal calls on each supported version, and how provider-native keys (ML-KEM,
-ML-DSA in 3.5+) present in `EVP_PKEY`.
+1. String arguments of the name-carrying calls — stable ABI, and in M0 the
+   only tier that named ML-KEM and ML-DSA.
+2. The leading `int` of `EVP_PKEY` — correct for RSA, EC and X25519 on 1.1.1,
+   3.0 and 3.5, but -1 for provider-native keys such as ML-DSA.
+3. Deeper fields (`EVP_PKEY` → key management name, key size), via an offset
+   table keyed by library build-id, generated from distro debuginfo in CI.
+   M0 shows this tier is required to tie a PQ *key* to an operation; without
+   it PQ signatures are identified only at process level through tier 1.
+
+Rules that follow from M0:
+
+- `EVP_PKEY_derive` must be classified by its context: on 1.1.1, 23 of 25
+  calls per TLS 1.3 handshake are HKDF, not key agreement.
+- Hybrid groups nest (one X25519MLKEM768 exchange is three KEM calls and a
+  derive). A per-thread depth counter reports the outermost operation and
+  times it once.
+- A NULL cipher or digest argument to an init call is a re-key, not a use.
 
 ### 5.2 Wire-level TLS and SSH
 
@@ -154,8 +174,11 @@ binaries that §5.1 cannot see.
 
 - **Attach point:** `cgroup_skb` ingress and egress on the root cgroup (v2).
   Covers every local socket including containers, never forwarded traffic, and
-  the programs always return "allow". TC is the fallback where cgroup v2 is
-  unavailable.
+  the programs always return "allow". The v2 mount point is discovered from
+  the mount table (hybrid hosts put it at `/sys/fs/cgroup/unified`). TC is the
+  fallback where cgroup v2 is unavailable. Proven in M0.
+- **De-duplication:** a same-host connection is seen at both sockets in both
+  directions; flows are merged on the address 4-tuple.
 - **Capture:** per-socket state in an LRU map keyed by socket cookie. For each
   direction, copy only the first payload bytes (default 16 KB cap, with TCP
   sequence numbers) to the ring buffer while the stream looks like a TLS
@@ -171,6 +194,10 @@ binaries that §5.1 cannot see.
 | TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, handshake bytes and duration |
 | TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters |
 | SSH | Offered and negotiated KEX, host-key, cipher, MAC and compression algorithms (negotiation is deterministic from both KEXINITs); software version banner |
+
+Because §5.1 cannot bracket a handshake, the wire view is the authoritative
+per-connection record and the default-on source; library probes enrich it at
+process level.
 
 Client-offered lists are kept deliberately: "which peers do not offer a PQ
 group" is the core migration-planning question.
@@ -279,9 +306,15 @@ components; workloads become components that depend on them; runtime evidence
 - **Privileges:** runs as root or with `CAP_BPF`, `CAP_PERFMON`,
   `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`. No outbound network connections in v1.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
-  host; under 5 µs added per probed operation. Latency numbers include probe
-  overhead, so they are for relative comparison (before/after, algorithm A vs
-  B); `doctor` measures and reports the per-host probe cost.
+  host. Per-hit probe cost is measured at startup (and by `doctor`), not
+  assumed: M0 saw 26–35 µs in one VM against 1–2 µs in the literature. The
+  agent multiplies measured cost by observed hit rate per process and keeps
+  library probes within a configured budget (default 0.5% of the process's
+  CPU time), disabling the init set first and the asymmetric set last. The
+  wire source does not use uprobes and is unaffected.
+- Latency numbers include probe overhead, so they are for relative comparison
+  (before/after, algorithm A vs B). Where measured per-hit cost is comparable
+  to the operation being timed, latency is reported as unreliable.
 - **Circuit breaker:** if ring-buffer drops or agent CPU exceed thresholds,
   switch count-only probes to sampling, then detach the hottest probes, and
   record the degradation in the inventory.
@@ -300,7 +333,7 @@ components; workloads become components that depend on them; runtime evidence
 
 | # | Deliverable |
 |---|---|
-| M0 | Spike: OpenSSL symbol and struct validation across 1.1.1, 3.0, 3.5; uprobe cost measurement; cgroup_skb capture proof |
+| M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | OpenSSL probes, latency histograms, Prometheus |
 | M3 | Kernel crypto events and snapshotters; coverage-gap detection |
@@ -315,14 +348,20 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 ## 13. Risks and open questions
 
 1. **OpenSSL internals drift.** Struct offsets and internal call paths change
-   between releases and distro builds. Mitigated by the tiered identification
-   in §5.1 and the build-id offset table; M0 decides how much tier 3 is needed.
+   between releases and distro builds. M0 showed tier 3 is needed for PQ keys,
+   so the build-id offset table is on the critical path for M2.
+1a. **Uprobe cost is host-dependent and was far above expectation in M0.** It
+   must be measured on bare metal and a mainstream cloud VM before M2; if
+   tens of microseconds is typical for virtualised hosts, library probes
+   become opt-in and the wire source carries the product.
 2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
-4. **Latency distortion** from probes on fast operations (tens of µs). Needs
-   measurement in M0 before promising absolute numbers.
+   M0 did not exercise TCP segmentation (loopback MTU), and the capture does
+   not yet stop at the first non-handshake record.
+4. **Latency distortion** from probes on fast operations (tens of µs).
+   Confirmed as a real problem in M0; see §10.
 5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
    the final IR 8547, CNSA 2.0 and current OMB guidance.
 ## References

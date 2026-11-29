@@ -1,0 +1,93 @@
+# verify error:num=18:self-signed certificate
+# Peer signature type: rsa_pss_rsae_sha256
+# Verification error: self-signed certificate
+# New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+# Protocol: TLSv1.3
+SYMBOL                             FOUND_IN      CALLS    IN_HS  RETURNS  VALUES
+SSL_do_handshake                   ssl               0        0        0  
+SSL_connect                        ssl               0        0        0  
+SSL_accept                         ssl               0        0        0  
+SSL_new                            ssl               1        0        0  
+SSL_CTX_set1_groups_list           absent            0        0        0  
+SSL_set1_groups_list               absent            0        0        0  
+SSL_CTX_set_cipher_list            ssl               0        0        0  
+SSL_CTX_set_ciphersuites           ssl               1        0        0  TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POL×1
+SSL_CTX_use_PrivateKey             ssl               1        0        0  6×1
+SSL_use_PrivateKey                 ssl               0        0        0  
+EVP_CIPHER_fetch                   crypto           25        0        0  AES-128-CBC×1 AES-256-CBC×3 ARIA-128-GCM×1 ARIA-256-GCM×1 CAMELLIA-128-CBC×1 CAMELLIA-256-CBC×1 ChaCha20-Poly1305×1 DES-CBC×1 DES-EDE3-CBC×1 IDEA-CBC×1 RC2-CBC×1 RC4×1 SEED-CBC×1 gost89-cnt-12×1 gost89-cnt×1 id-aes128-CCM×2 id-aes128-GCM×1 id-aes256-CCM×2 id-aes256-GCM×1 kuznyechik-ctr-acpkm×1 magma-ctr-acpkm×1
+EVP_MD_fetch                       crypto           52        0        0  MD5-SHA1×1 MD5×2 SHA1×6 SHA2-256×2 SHA2-384×26 SHA224×1 SHA256×5 SHA384×1 SHA512×1 gost-mac-12×1 gost-mac×1 kuznyechik-mac×1 magma-mac×1 md_gost12_256×1 md_gost12_512×1 md_gost94×1
+EVP_KEM_fetch                      crypto            0        0        0  
+EVP_SIGNATURE_fetch                crypto            4        0        0  DSA×1 ECDSA×1 RSA×2
+EVP_KEYEXCH_fetch                  crypto            3        0        0  DH×1 ECDH×2
+EVP_KEYMGMT_fetch                  crypto           89        0        0  DH×5 DSA×5 EC×46 ED25519×1 ED448×1 ML-DSA-44×1 ML-DSA-65×1 ML-DSA-87×1 ML-KEM-1024×1 ML-KEM-512×1 ML-KEM-768×1 RSASSA-PSS×6 SecP256r1MLKEM768×1 SecP384r1MLKEM1024×1 X25519MLKEM768×1 X25519×1 X448×1 id-ecPublicKey×9 rsaEncryption×5
+EVP_MAC_fetch                      crypto            7        0        0  HMAC×7
+EVP_KDF_fetch                      crypto           21        0        0  TLS13-KDF×21
+EVP_ASYM_CIPHER_fetch              crypto            0        0        0  
+EVP_get_cipherbyname               crypto            0        0        0  
+EVP_get_digestbyname               crypto            3        0        0  SHA256×3
+EVP_PKEY_CTX_new                   crypto            0        0        0  
+EVP_PKEY_CTX_new_id                crypto            0        0        0  
+EVP_PKEY_CTX_new_from_name         crypto            1        0        0  EC×1
+EVP_PKEY_CTX_new_from_pkey         crypto           31        0        0  1087×1 1088×1 116×5 408×11 6×7 912×6
+EVP_PKEY_new_raw_public_key        crypto            0        0        0  
+EVP_PKEY_new_raw_public_key_ex     crypto            0        0        0  
+EVP_PKEY_Q_keygen                  crypto            0        0        0  
+EVP_PKEY_is_a                      crypto            8        0        0  DH×2 EC×1 rsaEncryption×5
+EVP_PKEY_CTX_set_ec_paramgen_curve_nid crypto            0        0        0  
+EVP_PKEY_CTX_set_group_name        crypto            1        0        0  prime256v1×1
+EVP_PKEY_CTX_set_rsa_keygen_bits   crypto            0        0        0  
+EVP_PKEY_keygen                    crypto            1        0        0  
+EVP_PKEY_generate                  crypto            2        0        0  
+EVP_PKEY_paramgen                  crypto            1        0        0  
+EVP_PKEY_derive                    crypto            2        0        0  
+EVP_PKEY_derive_set_peer           crypto            1        0        0  
+EVP_PKEY_encapsulate               crypto            0        0        0  
+EVP_PKEY_decapsulate               crypto            0        0        0  
+EVP_PKEY_sign                      crypto            0        0        0  
+EVP_PKEY_verify                    crypto            0        0        0  
+EVP_PKEY_encrypt                   crypto            0        0        0  
+EVP_PKEY_decrypt                   crypto            0        0        0  
+EVP_DigestSignInit                 crypto            0        0        0  
+EVP_DigestVerifyInit               crypto            0        0        0  
+EVP_DigestSignInit_ex              crypto            2        0        0  6×2
+EVP_DigestVerifyInit_ex            crypto            0        0        0  
+EVP_DigestSign                     crypto            2        0        0  
+EVP_DigestVerify                   crypto            0        0        0  
+EVP_DigestSignFinal                crypto            2        0        0  
+EVP_DigestVerifyFinal              crypto            0        0        0  
+X509_verify                        crypto            0        0        0  
+X509_verify_cert                   crypto            1        0        0  
+EVP_CipherInit_ex                  crypto          112        0        0  -999999×97 426×6 427×2 901×4 906×3
+EVP_EncryptInit_ex                 crypto            2        0        0  427×2
+EVP_DecryptInit_ex                 crypto            0        0        0  
+EVP_CipherInit_ex2                 crypto            0        0        0  
+EVP_EncryptInit_ex2                crypto            0        0        0  
+EVP_DecryptInit_ex2                crypto            0        0        0  
+EVP_DigestInit_ex                  crypto           69        0        0  64×4 672×12 673×53
+EVP_DigestInit_ex2                 crypto            2        0        0  672×2
+EVP_Digest                         crypto            4        0        0  64×4
+EVP_Q_digest                       crypto            0        0        0  
+HMAC_Init_ex                       crypto           27        0        0  672×2 673×25
+EVP_MAC_init                       crypto            7        0        0  
+EVP_KDF_derive                     crypto           21        0        0  
+EVP_EncryptUpdate                  crypto          129        0        0  
+EVP_DecryptUpdate                  crypto            4        0        0  
+EVP_CipherUpdate                   crypto          131        0        0  
+EVP_DigestUpdate                   crypto          157        0        0  
+RSA_sign                           crypto            0        0        0  
+RSA_verify                         crypto            0        0        0  
+RSA_private_encrypt                crypto            1        0        0  
+RSA_public_decrypt                 crypto            0        0        0  
+ECDSA_do_sign                      crypto            0        0        0  
+ECDSA_do_verify                    crypto            0        0        0  
+ECDH_compute_key                   crypto            1        0        0  
+DH_compute_key                     crypto            0        0        0  
+EC_KEY_generate_key                crypto            1        0        0  
+RSA_generate_key_ex                crypto            0        0        0  
+AES_set_encrypt_key                crypto            0        0        0  
+AES_encrypt                        crypto            0        0        0  
+SHA256_Init                        crypto           14        0        0  
+SHA1_Init                          crypto            4        0        0  
+MD5_Init                           crypto            0        0        0  
+RAND_bytes                         crypto            0        0        0  
+RAND_priv_bytes                    crypto            0        0        0  
