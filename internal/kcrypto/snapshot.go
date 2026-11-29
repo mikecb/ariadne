@@ -19,8 +19,9 @@ type Snapshotter struct {
 	Proc string // default /proc
 	Sys  string // default /sys
 	Dev  string // default /dev
-	// IPsec lists security associations. Nil means the netlink
-	// implementation; tests replace it.
+	// IPsec lists security associations. Nil, the default, means IPsec is
+	// not inspected: the only way to list SAs makes the kernel hand over
+	// their keys (see IPsecNetlink). Set it to IPsecNetlink to opt in.
 	IPsec func() ([]inventory.KernelUse, error)
 }
 
@@ -56,12 +57,10 @@ func (s *Snapshotter) Snapshot(now time.Time) ([]inventory.KernelUse, []error) {
 	add("WireGuard", u, err)
 	u, err = s.dmcrypt()
 	add("dm-crypt", u, err)
-	ipsec := s.IPsec
-	if ipsec == nil {
-		ipsec = ipsecStates
+	if s.IPsec != nil {
+		u, err = s.IPsec()
+		add("IPsec", u, err)
 	}
-	u, err = ipsec()
-	add("IPsec", u, err)
 	if u := s.fips(); u != nil {
 		add("FIPS mode", []inventory.KernelUse{*u}, nil)
 	}

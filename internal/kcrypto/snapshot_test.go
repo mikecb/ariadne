@@ -144,6 +144,18 @@ func TestSnapshotFromFixtures(t *testing.T) {
 	}
 }
 
+func TestIPsecOffByDefault(t *testing.T) {
+	root := t.TempDir()
+	write(t, root+"/proc/crypto", "")
+	s := &Snapshotter{Proc: root + "/proc", Sys: root + "/sys", Dev: root + "/dev"}
+	if s.IPsec != nil {
+		t.Fatal("IPsec listing must be opt-in")
+	}
+	if uses, errs := s.Snapshot(time.Now()); len(uses) != 0 || len(errs) != 0 {
+		t.Errorf("uses %v errs %v", uses, errs)
+	}
+}
+
 func TestSnapshotMissingEverything(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/proc/crypto", "")
@@ -159,7 +171,8 @@ func TestSnapshotMissingEverything(t *testing.T) {
 // also checks that a transform held by a mounted filesystem shows up and
 // disappears again.
 func TestSnapshotLive(t *testing.T) {
-	var s Snapshotter
+	// IPsec is opted in here to exercise the netlink call; this host has no SAs.
+	s := Snapshotter{IPsec: IPsecNetlink}
 	if _, errs := s.Snapshot(time.Now()); len(errs) != 0 {
 		t.Errorf("live snapshot errors: %v", errs)
 	}

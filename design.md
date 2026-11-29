@@ -245,7 +245,7 @@ BPF.
 | Area | How | Tested against |
 |---|---|---|
 | Crypto API | `/proc/crypto` reference counts, polled. An algorithm with a count above 1 has live transforms; the count is reported as users. | A live kernel (btrfs mount holding a BLAKE2 transform appears, then disappears on unmount) |
-| IPsec | Netlink dump of security associations: ESP/AH algorithms and key lengths | Empty result on a live kernel only; no host with an SA was available |
+| IPsec | Off by default (`--ipsec`). Netlink dump of security associations: ESP/AH algorithms and key lengths | Empty result on a live kernel only; no host with an SA was available |
 | WireGuard | sysfs `DEVTYPE=wireguard`; fixed algorithm suite, classical key agreement | Fixtures only |
 | dm-crypt | sysfs for the mapping, then the LUKS1/LUKS2 header on the backing device for cipher, key size and KDF | Headers created by `cryptsetup`, checked against `luksDump`; sysfs layout from fixtures |
 | FIPS mode | `/proc/sys/crypto/fips_enabled` | Fixtures only |
@@ -260,10 +260,10 @@ Consequences and limits:
 - dm-crypt: the device-mapper table is never read, because it returns the
   volume key. Plain (non-LUKS) mappings and detached headers therefore report
   no cipher.
-- IPsec: the kernel's netlink reply includes SA key bytes and cannot be asked
-  to omit them. Only the algorithm name and key length are used; the key
-  bytes are overwritten immediately and never stored or exported. This is the
-  one place key material enters the agent's memory. IKE runs in userspace and
+- IPsec is opt-in because the kernel's netlink reply includes SA key bytes
+  and cannot be asked to omit them. Only the algorithm name and key length are used; the key
+  bytes are overwritten immediately and never stored or exported. With `--ipsec`
+  this is the one place key material enters the agent's memory. IKE runs in userspace and
   is not observed.
 - WireGuard pre-shared keys (which add PQ resistance) and fscrypt are not
   inspected.

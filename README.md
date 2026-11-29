@@ -25,8 +25,9 @@ For every TLS or SSH connection made or accepted by a local process:
 Inside the kernel:
 
 - crypto API algorithms that currently have users;
-- IPsec security associations, WireGuard interfaces, and LUKS volumes with
-  their cipher, key size and key-derivation function;
+- WireGuard interfaces, and LUKS volumes with their cipher, key size and
+  key-derivation function;
+- IPsec security associations, only if you pass `--ipsec`;
 - whether FIPS mode is on.
 
 And as a statement of what it cannot see into: which workloads have OpenSSL,
@@ -85,8 +86,9 @@ Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
   program type.
 - IPsec, WireGuard and dm-crypt detection is tested against fixtures, not
   live tunnels or volumes.
-- Listing IPsec SAs makes the kernel send their keys along with the algorithm
-  names. Ariadne uses only the names and key lengths and wipes the rest.
+- IPsec is off by default, because listing SAs makes the kernel send their
+  keys along with the algorithm names. With `--ipsec`, Ariadne uses only the
+  names and key lengths and wipes the rest.
 - An algorithm that does not appear was not observed in the window; that is
   not proof it is unused.
 

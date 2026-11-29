@@ -279,7 +279,8 @@ func cmdRun(args []string) error {
 	cgroup := fs.String("cgroup", "", "cgroup v2 directory to attach to (default: the cgroup v2 mount)")
 	idle := fs.Duration("idle", 3*time.Second, "how long to wait for the rest of a handshake")
 	quiet := fs.Bool("quiet", false, "do not print the report")
-	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, IPsec, WireGuard, dm-crypt)")
+	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, WireGuard, dm-crypt)")
+	ipsec := fs.Bool("ipsec", false, "also list IPsec security associations; the kernel returns their keys with the listing, which Ariadne discards but does briefly hold in memory")
 	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental, not yet validated on a live kernel)")
 	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
@@ -417,6 +418,9 @@ func cmdRun(args []string) error {
 	// Kernel and library state is polled: once now, on every tick, and once
 	// more at the end so short captures still see what changed.
 	var snap kcrypto.Snapshotter
+	if *ipsec {
+		snap.IPsec = kcrypto.IPsecNetlink
+	}
 	poll := func() {
 		now := time.Now()
 		if *kernel {
@@ -479,6 +483,9 @@ func cmdRun(args []string) error {
 		gaps := coverageGaps
 		if !*kernel {
 			gaps = append([]string{"kernel crypto (disabled with --kernel=false)"}, gaps...)
+		}
+		if *kernel && !*ipsec {
+			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
 		}
 		if probes != nil {
 			gaps = append([]string{fmt.Sprintf("OpenSSL operations in opted-in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes", *interval)}, gaps...)

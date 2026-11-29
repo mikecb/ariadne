@@ -10,7 +10,7 @@ import (
 	"github.com/mikecb/ariadne/internal/inventory"
 )
 
-// ipsecStates lists IPsec security associations over netlink.
+// IPsecNetlink lists IPsec security associations over netlink. It is opt-in.
 //
 // The kernel's reply to this request includes each SA's key bytes, and there
 // is no way to ask for the algorithms without them. Only the name and the
@@ -19,7 +19,7 @@ import (
 //
 // The key exchange that produced an SA (IKE) happens in a userspace daemon
 // and is not visible here.
-func ipsecStates() ([]inventory.KernelUse, error) {
+func IPsecNetlink() ([]inventory.KernelUse, error) {
 	states, err := netlink.XfrmStateList(netlink.FAMILY_ALL)
 	if err != nil {
 		// A kernel without XFRM is not an error worth reporting.
