@@ -479,6 +479,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    IR 8547, CNSA 2.0 and common deprecations. They need review by someone
    who owns compliance before anyone relies on a PASS.
 
+## References
+
 - CycloneDX 1.7 release: https://cyclonedx.org/news/cyclonedx-v1.7-released
 - ECMA-424: https://ecma-international.org/publications-and-standards/standards/ecma-424/
 - CycloneDX CBOM guide: https://cyclonedx.org/guides/OWASP_CycloneDX-Authoritative-Guide-to-CBOM-en.pdf
