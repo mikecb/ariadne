@@ -1,8 +1,9 @@
 # Ariadne — Design
 
-Status: draft v0.4 (2026-11-29). M0 (spike), M1 (wire TLS/SSH inventory) and
-M2 (kernel crypto, library detection, Prometheus) are done. M0 changed several
-decisions; see `spike/RESULTS.md`. §5.2, §5.3 and §6 describe what was built.
+Status: draft v0.5 (2026-11-29). M0 to M3 are done: spike, wire TLS/SSH
+inventory, kernel crypto with library detection and Prometheus, and opt-in
+OpenSSL probes. M0 changed several decisions; see `spike/RESULTS.md`. §5 and
+§6 describe what was built.
 
 ## 1. Goal
 
@@ -115,62 +116,68 @@ Principles:
 
 ### 5.1 OpenSSL (uprobes)
 
-Targets OpenSSL 1.1.1 and 3.0–3.6, as a shared library or as exported symbols
-in an executable (e.g. Node.js). Uprobes attach per file inode, so discovery
-(§6) finds every distinct copy, including those inside container filesystems.
+As built in M3 (`internal/ossl`, `bpf/ossl.bpf.c`). Tested against OpenSSL
+1.1.1w, 3.0.13 (Ubuntu) and 3.5.4 on x86_64.
 
-OpenSSL probes are **opt-in**: off unless enabled for named workloads (by
-systemd unit, executable path or cgroup). M0 measured 26–35 µs per uprobe hit
-on a mainstream cloud VM, which is too much to switch on fleet-wide. The
-"Default" column below is what an opted-in workload gets.
+**Opt-in and per process.** Nothing is probed unless a workload is selected
+(`--openssl-probe unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N |
+all`). Probes are attached to each selected process individually, so no other
+process that maps the same library pays for them. New processes are picked up
+on the poll interval; one that starts and exits within an interval is missed.
 
-| Probe point | Yields | Default |
+**What is probed.** Thirteen public-key entry points in libcrypto, entry and
+return: key generation, key agreement, encapsulation and decapsulation,
+signing, verification, and public-key encryption and decryption. Symmetric
+ciphers, digests and their init functions are not probed at all: M0 counted
+108–336 init calls and 264–577 update calls per handshake.
+
+**What is recorded.** Per workload, operation and algorithm: a count and a
+log2 latency histogram, aggregated in the kernel and polled.
+
+- Only the outermost call on a thread is recorded. OpenSSL nests these calls
+  (a hybrid KEM is three encapsulations and a derivation; `keygen` calls
+  `generate`), and recording each would count the same work several times.
+- Calls made with a NULL output buffer are skipped. OpenSSL's own callers ask
+  for the output length that way before every real call, which otherwise
+  doubles every count.
+- `EVP_PKEY_generate` is counted only for key generation, not parameter
+  generation.
+- KDFs and MACs that travel through the same entry points (HKDF and TLS1-PRF
+  through `EVP_PKEY_derive` on 1.1.1, HMAC through signing) are relabelled
+  `kdf` and `mac` rather than reported as key agreement or signatures.
+
+**Algorithm identification.** Private struct layouts, in a two-entry table:
+
+| Family | Read | Checked on |
 |---|---|---|
-| `EVP_PKEY_keygen` / `EVP_PKEY_generate` | Key generation, latency | on |
-| `EVP_PKEY_derive` | Key agreement, latency (must exclude KDF contexts, see below) | on |
-| `EVP_PKEY_encapsulate`, `EVP_PKEY_decapsulate` | KEM operations, latency | on |
-| `EVP_DigestSignInit[_ex]`, `EVP_DigestVerifyInit[_ex]`, `EVP_PKEY_sign`, `EVP_PKEY_verify` | Signature operations and key type | on |
-| `EVP_PKEY_CTX_new_from_name`, `EVP_PKEY_Q_keygen`, `EVP_KEM_fetch`, `EVP_SIGNATURE_fetch` (3.x) | Algorithm names for asymmetric operations, including PQ | on |
-| `EVP_CipherInit_ex*`, `EVP_DigestInit_ex*`, `HMAC_Init_ex` | Symmetric and digest setup, count only | off (sampled when enabled) |
+| OpenSSL 3 | `EVP_PKEY_CTX.keytype` (a name string, offset 24); `EVP_MD_CTX.pctx` at offset 40 | 3.0.13, 3.5.4 |
+| OpenSSL 1.1 | `EVP_PKEY_CTX.pmeth->pkey_id` (a numeric ID, both at offset 0); `EVP_MD_CTX.pctx` at offset 32 | 1.1.1w |
 
-The default set costs 7–32 probe hits per handshake; the init set adds
-108–336 (measured in M0).
+The OpenSSL 3 name is what makes PQ algorithms visible: M0 found the numeric
+key type is -1 for ML-DSA, while `keytype` reads `ML-DSA-65` and
+`X25519MLKEM768` directly. A value that does not look like an algorithm name
+is reported as `unidentified`, never passed through, so a layout mismatch is
+visible rather than silent. BoringSSL and AWS-LC export the same function
+names with different layouts and are refused. The per-build offset table from
+debuginfo that earlier drafts planned turned out not to be needed for these
+fields; it would be for key sizes, which are not reported.
 
-Not probed: `EVP_*Update`, `SSL_read`, `SSL_write`, or anything that carries
-payload (264–577 `Update` calls per handshake in M0).
+**Cost control.**
 
-**What M0 ruled out**
+- The cost of one probe hit is measured at startup by probing a function in
+  the agent itself (27–38 µs on the development VM).
+- Each process's probe hits are counted. If hits x cost exceeds the budget
+  (`--probe-budget`, default 0.5% of one CPU), probes are removed from that
+  process, it is not re-probed, and the report says so.
+- Each record carries an estimate of the probe time inside the measurement:
+  one hit's worth, plus two for every nested probed call. On the development
+  VM that is ~30 µs for a signature and ~270 µs for a hybrid encapsulation,
+  whose real cost is far smaller. Records where the operation is under five
+  times the estimate are flagged as unreliable.
 
-- *A handshake bracket.* `SSL_do_handshake`/`SSL_connect`/`SSL_accept` were
-  never called by the test client or server; handshakes run implicitly inside
-  `SSL_read`/`SSL_write`. Library operations are therefore attributed to the
-  process, and joined to wire-level handshakes by process and time, not by
-  connection.
-- *Cipher, digest and key-management fetches as evidence.* libssl fetches its
-  whole catalogue (RC4, DES, GOST, ...) when a context is created. Only the
-  asymmetric name-carrying calls above tracked actual use.
-- *Deprecated low-level symbols as a signal.* OpenSSL calls them internally.
-  Using them needs the caller's address to be outside the library; deferred.
-
-**Algorithm identification**, in order of preference:
-
-1. String arguments of the name-carrying calls — stable ABI, and in M0 the
-   only tier that named ML-KEM and ML-DSA.
-2. The leading `int` of `EVP_PKEY` — correct for RSA, EC and X25519 on 1.1.1,
-   3.0 and 3.5, but -1 for provider-native keys such as ML-DSA.
-3. Deeper fields (`EVP_PKEY` → key management name, key size), via an offset
-   table keyed by library build-id, generated from distro debuginfo in CI.
-   M0 shows this tier is required to tie a PQ *key* to an operation; without
-   it PQ signatures are identified only at process level through tier 1.
-
-Rules that follow from M0:
-
-- `EVP_PKEY_derive` must be classified by its context: on 1.1.1, 23 of 25
-  calls per TLS 1.3 handshake are HKDF, not key agreement.
-- Hybrid groups nest (one X25519MLKEM768 exchange is three KEM calls and a
-  derive). A per-thread depth counter reports the outermost operation and
-  times it once.
-- A NULL cipher or digest argument to an init call is a re-key, not a use.
+**Not built.** Symmetric cipher and digest inventory, key sizes, a handshake
+bracket (ruled out in M0), detection of deprecated low-level API use, and
+ARM64 offsets.
 
 ### 5.2 Wire-level TLS and SSH
 
@@ -386,7 +393,7 @@ components; workloads become components that depend on them; runtime evidence
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
-| M3 | Opt-in OpenSSL probes, build-id offset table, latency histograms, probe budget |
+| M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
 | M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
 | M5 | Hardening: circuit breaker, kernel/OpenSSL CI matrix, packaging (deb/rpm, systemd unit) |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
@@ -397,9 +404,11 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 
 ## 13. Risks and open questions
 
-1. **OpenSSL internals drift.** Struct offsets and internal call paths change
-   between releases and distro builds. M0 showed tier 3 is needed for PQ keys,
-   so the build-id offset table is on the critical path for M3.
+1. **OpenSSL internals drift.** The probes read three private struct fields.
+   They are checked on three builds only, all x86_64. A distro build with a
+   different layout would produce `unidentified` records (visible) or, if the
+   bytes happen to look like a name, a wrong one (not visible). Testing more
+   distro builds, and ARM64, is outstanding.
 1a. **Uprobe cost on cloud VMs is 26–35 µs per hit** (M0, one VM type; bare
    metal not yet measured). Library probes are therefore opt-in, which means
    v1's default inventory cannot name the TLS 1.3 authentication algorithm or
@@ -416,8 +425,12 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
    M1 tests cover segmented handshakes and record headers split across
    packets, but only with Go's and OpenSSL's TLS stacks, on loopback.
-4. **Latency distortion** from probes on fast operations (tens of µs).
-   Confirmed as a real problem in M0; see §10.
+4. **Latency distortion.** On a cloud VM the probe costs more than most
+   classical operations and several times more than a hybrid KEM once nested
+   hits are counted. Library latencies there are useful for slow operations
+   (ML-DSA and RSA signing) and for large relative changes, not as
+   measurements. The overhead estimate is itself approximate: return probes
+   are assumed to cost the same as entry probes.
 5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
    the final IR 8547, CNSA 2.0 and current OMB guidance.
 ## References

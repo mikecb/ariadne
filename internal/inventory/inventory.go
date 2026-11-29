@@ -151,3 +151,33 @@ type Library struct {
 	// Libraries are short names: openssl, gnutls, nss, go, jvm, ...
 	Libraries []string `json:"libraries"`
 }
+
+// LibraryOp aggregates one kind of public-key operation performed inside a
+// crypto library by an opted-in workload.
+type LibraryOp struct {
+	Time     time.Time `json:"time"`
+	Workload Workload  `json:"workload"`
+	Library  string    `json:"library"` // "openssl"
+	Layout   string    `json:"layout"`  // struct layout family the probes used: "1.1" or "3"
+	// Op is keygen, key-agreement, encapsulate, decapsulate, sign, verify,
+	// encrypt, decrypt, kdf or mac.
+	Op        string `json:"op"`
+	Algorithm string `json:"algorithm"`
+	// Quantum is "vulnerable", "pq-hybrid" or "pq" for public-key
+	// algorithms and empty for KDFs and MACs.
+	Quantum string `json:"quantum,omitempty"`
+	Count   uint64 `json:"count"`
+	// Latencies include probe overhead. When LatencyReliable is false the
+	// overhead is of the same order as the operation itself and the numbers
+	// are only good for spotting large changes.
+	MeanMicros float64 `json:"mean_us"`
+	P50Micros  float64 `json:"p50_us"` // upper bound of the bucket holding the median
+	P99Micros  float64 `json:"p99_us"`
+	// ProbeOverheadMicros estimates the probe time inside each measured
+	// operation. It is larger for operations that make nested probed calls,
+	// such as hybrid KEMs.
+	ProbeOverheadMicros float64 `json:"probe_overhead_us"`
+	LatencyReliable     bool    `json:"latency_reliable"`
+	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
+	Log2NS []uint64 `json:"log2_ns,omitempty"`
+}

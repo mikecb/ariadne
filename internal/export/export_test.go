@@ -24,6 +24,7 @@ func TestJSONLRoundTrip(t *testing.T) {
 	}
 	j.Kernel(k)
 	j.Library(l)
+	j.LibraryOp(inventory.LibraryOp{Time: now, Library: "openssl", Op: "sign", Algorithm: "ML-DSA-65", Quantum: "pq", Count: 9, Log2NS: []uint64{0, 9}})
 	// A line from the first release (no type), garbage, and an unknown type.
 	buf.WriteString(`{"time":"2026-01-01T00:00:00Z","protocol":"ssh","role":"server","local":"a:22","remote":"b:1","workload":{},"kex_quantum":"vulnerable","client_offers_pq":false}` + "\n")
 	buf.WriteString("not json\n")
@@ -32,11 +33,16 @@ func TestJSONLRoundTrip(t *testing.T) {
 	var hs []inventory.Handshake
 	var ks []inventory.KernelUse
 	var ls []inventory.Library
+	var os []inventory.LibraryOp
 	skipped, err := ReadJSONL(&buf, Handlers{
 		Handshake: func(v inventory.Handshake) { hs = append(hs, v) },
 		Kernel:    func(v inventory.KernelUse) { ks = append(ks, v) },
 		Library:   func(v inventory.Library) { ls = append(ls, v) },
+		LibraryOp: func(v inventory.LibraryOp) { os = append(os, v) },
 	})
+	if len(os) != 1 || os[0].Algorithm != "ML-DSA-65" || os[0].Count != 9 || len(os[0].Log2NS) != 2 {
+		t.Errorf("library ops %+v", os)
+	}
 	if err != nil || skipped != 2 {
 		t.Fatalf("skipped %d err %v", skipped, err)
 	}
@@ -65,7 +71,13 @@ func TestTable(t *testing.T) {
 			{Subsystem: "fips-mode", Object: "enabled"},
 		},
 		Libraries: []inventory.Library{{Workload: inventory.Workload{Comm: "java"}, Processes: 3, Libraries: []string{"jvm", "nss"}}},
-		Window:    "1m", Gaps: []string{"something"},
+		LibraryOps: []inventory.LibraryOp{
+			{Workload: inventory.Workload{Unit: "nginx.service"}, Library: "openssl", Layout: "3", Op: "encapsulate", Algorithm: "X25519MLKEM768",
+				Quantum: "pq-hybrid", Count: 12, MeanMicros: 210, P50Micros: 262.1, P99Micros: 1048.6, ProbeOverheadMicros: 30, LatencyReliable: true},
+			{Workload: inventory.Workload{Unit: "nginx.service"}, Library: "openssl", Layout: "3", Op: "key-agreement", Algorithm: "X25519",
+				Quantum: "vulnerable", Count: 3, MeanMicros: 60, P50Micros: 65.5, P99Micros: 131.1, ProbeOverheadMicros: 30},
+		},
+		Window: "1m", Gaps: []string{"something"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +88,7 @@ func TestTable(t *testing.T) {
 		"2 handshakes: 1 post-quantum hybrid, 1 quantum-vulnerable, 0 unknown key exchange; 1 partially observed",
 		"wg0", "key-agreement curve25519 [vulnerable]", "Kernel FIPS mode: enabled",
 		"java", "jvm, nss", "Observation window: 1m.", "Not covered: something",
+		"LIBRARY OPERATIONS", "openssl 3", "X25519MLKEM768", "210µs", "<1.0ms", "60µs*", "~30µs", "include the probe cost shown", "mostly measures the probe",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -87,6 +100,9 @@ func TestTable(t *testing.T) {
 
 	b.Reset()
 	Table(&b, Report{})
+	if strings.Contains(b.String(), "LIBRARY OPERATIONS") {
+		t.Error("library operations section shown although probes were off")
+	}
 	for _, want := range []string{"None observed.", "Nothing in use was found.", "None found."} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("empty report missing %q", want)

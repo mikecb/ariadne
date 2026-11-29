@@ -1,0 +1,203 @@
+//go:build ignore
+
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+//
+// OpenSSL source: counts and times public-key operations in processes that
+// were explicitly opted in. Probes are attached per process by the loader, so
+// no other process pays for them.
+//
+// Only the outermost operation on a thread is recorded: OpenSSL nests these
+// calls (a hybrid KEM is three encapsulations and a derivation), and timing
+// the inner ones would count the same work twice.
+//
+// Nothing is read from a key, signature, plaintext or ciphertext argument.
+// The only data read from the process is the algorithm's name (OpenSSL 3) or
+// numeric ID (OpenSSL 1.1), found through the context pointer.
+#include <linux/bpf.h>
+#include <linux/types.h>
+#include <asm/ptrace.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+#define NAME_LEN 32
+#define HIST_SLOTS 32
+#define STALE_NS (10ULL * 1000 * 1000 * 1000)
+
+/* Attach cookie, built by the loader:
+ *   bits  0-7   operation
+ *   bits  8-15  argument kind: 0 = EVP_PKEY_CTX*, 1 = EVP_MD_CTX*
+ *   bits 16-23  flavor: 1 = OpenSSL 1.1 layout, 3 = OpenSSL 3 layout
+ *   bits 24-31  offset of EVP_MD_CTX.pctx
+ *   bits 32-39  offset of EVP_PKEY_CTX.keytype (flavor 3)
+ *   bit  40     the second argument is an output buffer; NULL there means the
+ *               caller is only asking for the output length
+ *   bit  41     only count when EVP_PKEY_CTX.operation is key generation
+ *               (EVP_PKEY_generate also serves parameter generation)
+ */
+#define EVP_PKEY_OP_KEYGEN 4
+#define OP_CALIBRATE 255
+
+struct call {
+	__u64 start_ns;
+	__u32 depth;
+	__u32 op;
+	__s32 nid;
+	__u32 flavor;
+	__u32 skip; /* tracked for nesting, but not an operation to record */
+	__u32 nested; /* probed calls made inside this one */
+	__u32 pad;
+	char name[NAME_LEN];
+};
+
+struct agg_key {
+	__u32 tgid;
+	__u32 op;
+	__s32 nid;
+	__u32 flavor;
+	char name[NAME_LEN];
+};
+
+struct agg_val {
+	__u64 count;
+	__u64 total_ns;
+	__u64 nested; /* probed calls inside the recorded ones; each added two probe hits */
+	__u64 hist[HIST_SLOTS]; /* slot i counts durations in [2^i, 2^(i+1)) ns */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64); /* pid_tgid */
+	__type(value, struct call);
+} calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct agg_key);
+	__type(value, struct agg_val);
+} aggs SEC(".maps");
+
+/* Probe hits per process, nested calls included: what the budget is charged. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u64);
+} hits SEC(".maps");
+
+static __always_inline void count_hit(__u32 tgid)
+{
+	__u64 *v = bpf_map_lookup_elem(&hits, &tgid);
+	if (v) {
+		__sync_fetch_and_add(v, 1);
+	} else {
+		__u64 one = 1;
+		bpf_map_update_elem(&hits, &tgid, &one, BPF_NOEXIST);
+	}
+}
+
+SEC("uprobe")
+int ossl_entry(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	__u32 op = cookie & 0xff;
+	if (op == OP_CALIBRATE)
+		return 0;
+
+	__u64 id = bpf_get_current_pid_tgid();
+	__u64 now = bpf_ktime_get_ns();
+	count_hit(id >> 32);
+
+	struct call *c = bpf_map_lookup_elem(&calls, &id);
+	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+		c->depth += 1;
+		c->nested += 1;
+		return 0;
+	}
+
+	struct call n = { .start_ns = now, .depth = 1, .op = op };
+	n.flavor = (cookie >> 16) & 0xff;
+	__u32 md_pctx_off = (cookie >> 24) & 0xff;
+	__u32 keytype_off = (cookie >> 32) & 0xff;
+
+	void *pctx = (void *)PT_REGS_PARM1(ctx);
+	if (((cookie >> 40) & 1) && PT_REGS_PARM2(ctx) == 0)
+		n.skip = 1; /* length query */
+	if (((cookie >> 8) & 0xff) == 1 && pctx)
+		bpf_probe_read_user(&pctx, sizeof(pctx), pctx + md_pctx_off);
+	if (pctx && ((cookie >> 41) & 1)) {
+		/* EVP_PKEY_CTX.operation is the first field in OpenSSL 3. */
+		__s32 operation = 0;
+		bpf_probe_read_user(&operation, sizeof(operation), pctx);
+		if (operation != EVP_PKEY_OP_KEYGEN)
+			n.skip = 1;
+	}
+	if (pctx && !n.skip) {
+		void *p = 0;
+		if (n.flavor == 3) {
+			/* EVP_PKEY_CTX.keytype: the key management's name. */
+			if (bpf_probe_read_user(&p, sizeof(p), pctx + keytype_off) == 0 && p)
+				bpf_probe_read_user_str(n.name, sizeof(n.name), p);
+		} else {
+			/* EVP_PKEY_CTX.pmeth->pkey_id: the first field of each. */
+			if (bpf_probe_read_user(&p, sizeof(p), pctx) == 0 && p)
+				bpf_probe_read_user(&n.nid, sizeof(n.nid), p);
+		}
+	}
+	bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+	return 0;
+}
+
+SEC("uretprobe")
+int ossl_return(struct pt_regs *ctx)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	__u64 now = bpf_ktime_get_ns();
+	count_hit(id >> 32);
+
+	struct call *c = bpf_map_lookup_elem(&calls, &id);
+	if (!c || c->depth == 0)
+		return 0;
+	if (c->depth > 1) {
+		c->depth -= 1;
+		return 0;
+	}
+
+	if (c->skip) {
+		bpf_map_delete_elem(&calls, &id);
+		return 0;
+	}
+	__u64 dur = now - c->start_ns;
+	__u64 nested = c->nested;
+	struct agg_key k = { .tgid = id >> 32, .op = c->op, .nid = c->nid, .flavor = c->flavor };
+	__builtin_memcpy(k.name, c->name, NAME_LEN);
+	bpf_map_delete_elem(&calls, &id);
+
+	struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
+	if (!v) {
+		static const struct agg_val zero;
+		bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&aggs, &k);
+		if (!v)
+			return 0;
+	}
+	/* Integer log2, bounded for the verifier. */
+	__u32 slot = 0;
+	__u64 d = dur;
+	for (int i = 0; i < 63; i++) {
+		if (d <= 1)
+			break;
+		d >>= 1;
+		slot++;
+	}
+	if (slot >= HIST_SLOTS)
+		slot = HIST_SLOTS - 1;
+	__sync_fetch_and_add(&v->count, 1);
+	__sync_fetch_and_add(&v->total_ns, dur);
+	__sync_fetch_and_add(&v->nested, nested);
+	__sync_fetch_and_add(&v->hist[slot & (HIST_SLOTS - 1)], 1);
+	return 0;
+}
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";

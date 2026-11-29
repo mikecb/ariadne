@@ -4,10 +4,11 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: milestone 2 of 5.** Ariadne inventories TLS and SSH handshakes seen
-on the wire, cryptography in use inside the kernel, and which crypto libraries
-running processes have loaded. Opt-in OpenSSL probes, policies and CBOM export
-are not built yet.
+**Status: milestone 3 of 5.** Ariadne inventories TLS and SSH handshakes seen
+on the wire, cryptography in use inside the kernel, which crypto libraries
+running processes have loaded, and, for workloads you opt in, public-key
+operations inside OpenSSL. Policies, `verify` and CBOM export are not built
+yet.
 
 ## What it does today
 
@@ -32,6 +33,12 @@ And as a statement of what it cannot see into: which workloads have OpenSSL,
 GnuTLS, NSS, a JVM, Go's crypto, a statically linked TLS library and so on
 loaded.
 
+For workloads you opt in with `--openssl-probe`, inside OpenSSL 1.1 and 3:
+
+- key generation, key agreement, KEM, signing and verification, by algorithm,
+  with counts and latency. This is how TLS 1.3 authentication algorithms and
+  crypto outside TLS (token signing, for example) become visible.
+
 It never exports keys or application data. The kernel programs copy handshake
 records only, and pass every packet through untouched.
 
@@ -49,6 +56,15 @@ bin/ariadne report capture.jsonl                  # summarise a capture
 Remote addresses are hashed by default (`--peers full|hashed|none`).
 `--metrics-addr 127.0.0.1:9477` serves Prometheus metrics.
 
+```
+sudo bin/ariadne run --openssl-probe unit:nginx.service --duration 10m
+```
+
+OpenSSL probes are off unless you select workloads, because they are not
+free: about 30 µs per probed call on a cloud VM. Ariadne measures that cost at
+startup and removes its probes from any process where they exceed
+`--probe-budget` (default 0.5% of one CPU).
+
 Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 + `CAP_NET_ADMIN`. Developed and tested only on x86_64, kernel 6.18.
 
@@ -59,6 +75,10 @@ Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 - QUIC, STARTTLS-style upgrades and connections opened before the capture
   started are not seen.
 - A handshake is attributed to the process that sent its first bytes.
+- OpenSSL probes rely on three private struct offsets, checked on 1.1.1w,
+  3.0.13 and 3.5.4 on x86_64 only. Latency figures include probe overhead,
+  which on a VM is larger than most classical operations; the report marks
+  those. Symmetric ciphers, digests and key sizes are not reported.
 - Kernel crypto is polled, so a transform that lives for less than the poll
   interval is missed. `--kernel-events` hooks allocations instead, but that
   path has never run on a real kernel: the development host refuses the
@@ -73,7 +93,9 @@ Requirements: Linux with BTF and cgroup v2, root or `CAP_BPF` + `CAP_PERFMON`
 ## Development
 
 ```
-go test ./...            # the capture test needs root, and skips otherwise
+go test ./...            # tests that load BPF need root, and skip otherwise
+# also test the probes against other OpenSSL builds laid out as DIR/<version>/{bin,lib}:
+ARIADNE_OPENSSL_DIR=DIR go test ./internal/ossl/
 go generate ./...        # only after changing bpf/*.c; needs clang
 ```
 

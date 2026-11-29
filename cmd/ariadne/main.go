@@ -25,6 +25,7 @@ import (
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
+	"github.com/mikecb/ariadne/internal/ossl"
 	"github.com/mikecb/ariadne/internal/wire"
 )
 
@@ -82,15 +83,22 @@ type collector struct {
 	agg     inventory.Aggregator
 	kernel  map[string]inventory.KernelUse
 	libs    map[string]inventory.Library
+	libOps  map[string]inventory.LibraryOp
+	probes  bool
 	notices map[string]bool // problems worth stating on the report, deduplicated
 
-	mHandshakes, mLatency, mHelloBytes, mKernel, mLibs *metrics.Metric
+	mHandshakes, mLatency, mHelloBytes, mKernel, mLibs, mOps, mOpSeconds *metrics.Metric
 }
 
 func newCollector(red *inventory.Redactor, out *export.JSONL, reg *metrics.Registry) *collector {
 	return &collector{
 		red: red, out: out,
 		kernel: map[string]inventory.KernelUse{}, libs: map[string]inventory.Library{}, notices: map[string]bool{},
+		libOps: map[string]inventory.LibraryOp{},
+		mOps: reg.Counter("ariadne_library_ops_total", "Public-key operations inside a probed crypto library.",
+			"workload", "library", "op", "algorithm", "quantum"),
+		mOpSeconds: reg.Counter("ariadne_library_op_seconds_total", "Time spent in those operations, including probe overhead.",
+			"workload", "library", "op", "algorithm", "quantum"),
 		mHandshakes: reg.Counter("ariadne_handshakes_total", "TLS and SSH handshakes observed on the wire.",
 			"workload", "protocol", "role", "version", "kex", "kex_quantum", "cipher"),
 		mLatency: reg.Histogram("ariadne_tls_hello_latency_seconds", "Time from first ClientHello byte to first ServerHello byte.",
@@ -210,10 +218,42 @@ func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
 	}
 }
 
+func libOpKey(o inventory.LibraryOp) string {
+	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm
+}
+
+// libraryOps takes cumulative operation records. A record is written when
+// its count has grown, so the last line for a key in a capture is its total.
+func (c *collector) libraryOps(ops []inventory.LibraryOp) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, o := range ops {
+		k := libOpKey(o)
+		prev, seen := c.libOps[k]
+		if seen && o.Count <= prev.Count {
+			continue
+		}
+		if seen {
+			o.Time = prev.Time
+		}
+		c.libOps[k] = o
+		if c.out != nil {
+			c.write(c.out.LibraryOp(o))
+		}
+		name := o.Workload.Name()
+		c.mOps.Set(float64(o.Count), name, o.Library, o.Op, o.Algorithm, o.Quantum)
+		c.mOpSeconds.Set(o.MeanMicros*float64(o.Count)/1e6, name, o.Library, o.Op, o.Algorithm, o.Quantum)
+	}
+}
+
 func (c *collector) report(window string, gaps []string) export.Report {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r := export.Report{Usages: c.agg.Usages(), Window: window}
+	r := export.Report{Usages: c.agg.Usages(), Window: window, ProbesOn: c.probes}
+	for _, o := range c.libOps {
+		r.LibraryOps = append(r.LibraryOps, o)
+	}
+	sort.Slice(r.LibraryOps, func(i, j int) bool { return libOpKey(r.LibraryOps[i]) < libOpKey(r.LibraryOps[j]) })
 	for _, k := range c.kernel {
 		r.Kernel = append(r.Kernel, k)
 	}
@@ -243,6 +283,13 @@ func cmdRun(args []string) error {
 	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental, not yet validated on a live kernel)")
 	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
+	var selectors []ossl.Selector
+	fs.Func("openssl-probe", "probe OpenSSL public-key operations in matching workloads: unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N or all (repeatable; default: none)", func(v string) error {
+		s, err := ossl.ParseSelector(v)
+		selectors = append(selectors, s)
+		return err
+	})
+	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
 	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
 	fs.Parse(args)
 
@@ -310,6 +357,29 @@ func cmdRun(args []string) error {
 		}
 	}
 
+	var probes *ossl.Manager
+	if len(selectors) > 0 {
+		probes, err = ossl.Open(ossl.Options{Selectors: selectors, Budget: *budget / 100, Resolve: res.Lookup})
+		if err != nil {
+			return fmt.Errorf("OpenSSL probes: %w", err)
+		}
+		defer probes.Close()
+		col.probes = true
+		if !probes.Calibrated {
+			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
+		}
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes enabled; one probe hit costs about %s on this host\n", probes.HitCost.Round(time.Microsecond))
+		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
+		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying OpenSSL probes.")
+		hitCost.Set(probes.HitCost.Seconds())
+		reg.OnScrape(func() {
+			col.mu.Lock() // Poll runs under the same lock
+			n := probes.Probed()
+			col.mu.Unlock()
+			probed.Set(float64(n))
+		})
+	}
+
 	if *metricsAddr != "" {
 		ln, err := net.Listen("tcp", *metricsAddr)
 		if err != nil {
@@ -366,6 +436,15 @@ func cmdRun(args []string) error {
 		if *libs {
 			col.libraries(scanner.Scan(now), true)
 		}
+		if probes != nil {
+			col.mu.Lock()
+			ops, notices := probes.Poll(now)
+			col.mu.Unlock()
+			for _, n := range notices {
+				col.notice("%s", n)
+			}
+			col.libraryOps(ops)
+		}
 	}
 	pollDone := make(chan struct{})
 	go func() {
@@ -400,7 +479,11 @@ func cmdRun(args []string) error {
 		gaps := coverageGaps
 		if !*kernel {
 			gaps = append([]string{"kernel crypto (disabled with --kernel=false)"}, gaps...)
-		} else if events == nil {
+		}
+		if probes != nil {
+			gaps = append([]string{fmt.Sprintf("OpenSSL operations in opted-in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes", *interval)}, gaps...)
+		}
+		if *kernel && events == nil {
 			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)
 		}
 		window := fmt.Sprintf("%s starting %s", time.Since(start).Round(time.Second), start.Format(time.RFC3339))
@@ -449,6 +532,10 @@ func cmdReport(args []string) error {
 			col.mu.Unlock()
 		},
 		Library: func(l inventory.Library) { span(l.Time); col.libraries([]inventory.Library{l}, false) },
+		LibraryOp: func(o inventory.LibraryOp) {
+			span(o.Time)
+			col.libraryOps([]inventory.LibraryOp{o})
+		},
 	})
 	if err != nil {
 		return err

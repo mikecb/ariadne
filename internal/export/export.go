@@ -17,6 +17,7 @@ const (
 	TypeHandshake = "handshake"
 	TypeKernel    = "kernel"
 	TypeLibrary   = "library"
+	TypeLibraryOp = "library-op"
 )
 
 // JSONL writes one record per line, each tagged with a "type".
@@ -51,11 +52,20 @@ func (j *JSONL) Library(l inventory.Library) error {
 	}{TypeLibrary, l})
 }
 
+// LibraryOp writes a library operation record.
+func (j *JSONL) LibraryOp(o inventory.LibraryOp) error {
+	return j.enc.Encode(struct {
+		Type string `json:"type"`
+		inventory.LibraryOp
+	}{TypeLibraryOp, o})
+}
+
 // Handlers receive the records of a capture as it is read back.
 type Handlers struct {
 	Handshake func(inventory.Handshake)
 	Kernel    func(inventory.KernelUse)
 	Library   func(inventory.Library)
+	LibraryOp func(inventory.LibraryOp)
 }
 
 // ReadJSONL feeds every record in r to the matching handler. Lines that
@@ -91,6 +101,11 @@ func ReadJSONL(r io.Reader, h Handlers) (skipped int, err error) {
 			if decErr = json.Unmarshal(line, &v); decErr == nil && h.Library != nil {
 				h.Library(v)
 			}
+		case head.Type == TypeLibraryOp:
+			var v inventory.LibraryOp
+			if decErr = json.Unmarshal(line, &v); decErr == nil && h.LibraryOp != nil {
+				h.LibraryOp(v)
+			}
 		default:
 			skipped++
 		}
@@ -106,7 +121,10 @@ type Report struct {
 	Usages    []inventory.Usage
 	Kernel    []inventory.KernelUse
 	Libraries []inventory.Library
-	Window    string // human-readable observation window
+	// LibraryOps is nil when no workload was opted in to library probes.
+	LibraryOps []inventory.LibraryOp
+	ProbesOn   bool
+	Window     string // human-readable observation window
 	// Gaps are things this capture could not see, stated on every report.
 	Gaps []string
 }
@@ -189,6 +207,32 @@ func Table(w io.Writer, r Report) error {
 		}
 	}
 
+	if r.ProbesOn || len(r.LibraryOps) > 0 {
+		fmt.Fprintln(w, "\nLIBRARY OPERATIONS (opted-in workloads only)")
+		if len(r.LibraryOps) == 0 {
+			fmt.Fprintln(w, "None observed.")
+		} else {
+			tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "WORKLOAD\tLIBRARY\tOPERATION\tALGORITHM\tQUANTUM\tCOUNT\tMEAN\tP50\tP99\tPROBE COST")
+			unreliable := false
+			for _, o := range r.LibraryOps {
+				mark := ""
+				if !o.LatencyReliable {
+					mark, unreliable = "*", true
+				}
+				fmt.Fprintf(tw, "%s\t%s %s\t%s\t%s\t%s\t%d\t%s%s\t<%s\t<%s\t~%s\n", shorten(o.Workload.Name()), o.Library, o.Layout,
+					o.Op, o.Algorithm, dash(o.Quantum), o.Count, micros(o.MeanMicros), mark, micros(o.P50Micros), micros(o.P99Micros), micros(o.ProbeOverheadMicros))
+			}
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			fmt.Fprintln(w, "Latencies include the probe cost shown (an estimate); do not compare them with unprobed figures.")
+			if unreliable {
+				fmt.Fprintln(w, "* the operation is not much slower than the probe itself, so this figure mostly measures the probe.")
+			}
+		}
+	}
+
 	fmt.Fprintln(w)
 	if r.Window != "" {
 		fmt.Fprintf(w, "Observation window: %s. Anything not listed was not observed in this window, which does not mean it is not used.\n", r.Window)
@@ -197,6 +241,13 @@ func Table(w io.Writer, r Report) error {
 		fmt.Fprintln(w, "Not covered:", g)
 	}
 	return nil
+}
+
+func micros(us float64) string {
+	if us >= 1000 {
+		return fmt.Sprintf("%.1fms", us/1000)
+	}
+	return fmt.Sprintf("%.0fµs", us)
 }
 
 func algs(as []inventory.KernelAlg) string {

@@ -136,11 +136,13 @@ func TestSource(t *testing.T) {
 	var got []inventory.Handshake
 	raw := map[[2]uint64][]chunk{} // (cookie, dir) -> captured chunks
 	protoOf := map[uint64]uint8{}
+	portsOf := map[uint64][2]uint16{} // other tests on this host also make connections
 	src.tap = func(e Event) {
 		mu.Lock()
 		defer mu.Unlock()
 		k := [2]uint64{e.Cookie, uint64(e.Dir)}
 		protoOf[e.Cookie] = e.Proto
+		portsOf[e.Cookie] = [2]uint16{e.Src.Port(), e.Dst.Port()}
 		if len(e.Data) > 0 {
 			raw[k] = append(raw[k], chunk{e.Seq, e.Data})
 		}
@@ -263,7 +265,11 @@ func TestSource(t *testing.T) {
 	// Privacy: for TLS, the kernel must have copied handshake records only —
 	// every captured byte belongs to a type-22 record — and nothing else.
 	var tlsStreams int
+	mine := map[uint16]bool{uint16(pqPort): true, uint16(dribPort): true, uint16(oldPort): true, uint16(sshPort): true, uint16(httpPort): true}
 	for k, cs := range raw {
+		if p := portsOf[k[0]]; !mine[p[0]] && !mine[p[1]] {
+			continue
+		}
 		data := reassemble(cs)
 		if strings.Contains(string(data), secret) {
 			t.Fatalf("plaintext captured on socket %x", k[0])
