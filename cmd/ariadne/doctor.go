@@ -94,7 +94,7 @@ func cmdDoctor(args []string) bool {
 		calibrated := m.Calibrated
 		m.Close()
 		detail := fmt.Sprintf("one probe hit costs about %s here; a TLS handshake has roughly 7 to 30, so about %s to %s each",
-			cost.Round(time.Microsecond), (7 * cost).Round(10*time.Microsecond), (30 * cost).Round(10*time.Microsecond))
+			cost.Round(100*time.Nanosecond), (7 * cost).Round(time.Microsecond), (30 * cost).Round(time.Microsecond))
 		switch {
 		case !calibrated && ossl.IsPermission(m.CalibrationErr):
 			line("warn", "OpenSSL probes", "not permitted to attach uprobes; --openssl-probe needs CAP_SYS_ADMIN as well")

@@ -127,14 +127,19 @@ func builds(t *testing.T) []build {
 		if f := strings.Fields(string(v)); len(f) >= 2 {
 			b.version = f[1]
 		}
-		lib := "/usr/lib/x86_64-linux-gnu/libcrypto.so.3"
+		// The build's own libcrypto, or for the system binary whichever one
+		// the usual library directories hold (the directory is named after
+		// the architecture, so it is not hard-coded).
+		patterns := []string{"/usr/lib/*/libcrypto.so.*", "/usr/lib64/libcrypto.so.*", "/usr/lib/libcrypto.so.*", "/lib/*/libcrypto.so.*"}
 		if b.libdir != "" {
-			libs, _ := filepath.Glob(filepath.Join(b.libdir, "libcrypto.so.*"))
-			if len(libs) > 0 {
-				lib = libs[0]
+			patterns = []string{filepath.Join(b.libdir, "libcrypto.so.*")}
+		}
+		for _, p := range patterns {
+			if libs, _ := filepath.Glob(p); len(libs) > 0 {
+				b.layout = Layout(libs[0])
+				break
 			}
 		}
-		b.layout = Layout(lib)
 		var major, minor int
 		fmt.Sscanf(b.version, "%d.%d", &major, &minor)
 		b.mlkem = major == 3 && minor >= 5
