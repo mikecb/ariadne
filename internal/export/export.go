@@ -180,13 +180,13 @@ func Findings(w io.Writer, findings []policy.Finding) {
 
 // Table writes the report as aligned text tables.
 func Table(w io.Writer, r Report) error {
-	fmt.Fprintln(w, "TLS AND SSH HANDSHAKES")
+	fmt.Fprintln(w, "HANDSHAKES (TLS, QUIC, SSH, IKE)")
 	if len(r.Usages) == 0 {
 		fmt.Fprintln(w, "None observed.")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "WORKLOAD\tROLE\tENDPOINT\tPROTOCOL\tKEY EXCHANGE\tQUANTUM\tCIPHER\tAUTH\tCOUNT")
-		var total, hybrid, vulnerable, unknown, partial int
+		var total, hybrid, psk, vulnerable, unknown, partial int
 		for _, u := range r.Usages {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
 				shorten(u.Workload), u.Role, u.Endpoint, proto(u), dash(u.Kex), u.KexQuantum, dash(u.Cipher), dash(u.Auth), u.Count)
@@ -195,6 +195,8 @@ func Table(w io.Writer, r Report) error {
 			switch u.KexQuantum {
 			case inventory.QuantumHybrid:
 				hybrid += u.Count
+			case inventory.QuantumPSK:
+				psk += u.Count
 			case inventory.QuantumVulnerable:
 				vulnerable += u.Count
 			default:
@@ -206,6 +208,9 @@ func Table(w io.Writer, r Report) error {
 		}
 		fmt.Fprintf(w, "%d handshakes: %d post-quantum hybrid, %d quantum-vulnerable, %d unknown key exchange",
 			total, hybrid, vulnerable, unknown)
+		if psk > 0 {
+			fmt.Fprintf(w, ", %d protected by a post-quantum pre-shared key", psk)
+		}
 		if partial > 0 {
 			fmt.Fprintf(w, "; %d partially observed", partial)
 		}
@@ -330,6 +335,10 @@ func proto(u inventory.Usage) string {
 	switch {
 	case u.Protocol == "ssh":
 		return "SSH-" + u.Version
+	case u.Protocol == "quic":
+		return "QUIC"
+	case u.Protocol == "ike":
+		return u.Version
 	case u.Version != "":
 		return u.Version
 	}

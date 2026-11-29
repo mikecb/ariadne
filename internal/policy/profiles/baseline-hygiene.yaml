@@ -57,6 +57,27 @@ rules:
     title: Weak SSH MAC
     severity: medium
     match: {kind: handshake, protocol: ssh, mac: ["hmac-md5*", "hmac-sha1*", "umac-64*", "hmac-ripemd160*"]}
+  - id: ike-v1
+    title: IKEv1 in use
+    severity: high
+    advice: IKEv1 is deprecated (RFC 9395); move to IKEv2.
+    match: {kind: handshake, protocol: ike, version: IKEv1}
+  - id: ike-weak-key-exchange
+    title: Weak IKE key-exchange group
+    severity: high
+    match: {kind: handshake, protocol: ike, kex: ["modp768*", "modp1024*", "modp1536*", "ecp192*", "ecp224*", "modp2048s*"]}
+  - id: ike-weak-encryption
+    title: Weak IKE encryption
+    severity: high
+    match: {kind: handshake, protocol: ike, cipher: ["des*", "3des*", "null*"]}
+  - id: ike-weak-prf-or-integrity
+    title: IKE uses MD5 or SHA-1
+    severity: medium
+    match: {kind: handshake, protocol: ike, prf: ["hmac-md5*", "hmac-sha1*"]}
+  - id: ike-weak-integrity
+    title: IKE integrity uses MD5 or SHA-1
+    severity: medium
+    match: {kind: handshake, protocol: ike, integrity: ["hmac-md5*", "hmac-sha1*"]}
   - id: disk-luks1
     title: Disk encrypted with the LUKS1 format
     severity: low

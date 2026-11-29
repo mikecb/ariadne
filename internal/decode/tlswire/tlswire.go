@@ -103,6 +103,19 @@ func Parse(stream []byte) (*Flight, error) {
 		hs = append(hs, stream[5:5+n]...)
 		stream = stream[5+n:]
 	}
+	f.handshake(hs)
+	return f, nil
+}
+
+// ParseHandshake reads TLS handshake messages that are not wrapped in TLS
+// records, which is how QUIC carries them in its CRYPTO frames.
+func ParseHandshake(hs []byte) *Flight {
+	f := &Flight{}
+	f.handshake(hs)
+	return f
+}
+
+func (f *Flight) handshake(hs []byte) {
 	for len(hs) >= 4 {
 		typ := hs[0]
 		n := int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3])
@@ -131,11 +144,10 @@ func Parse(stream []byte) (*Flight, error) {
 			// After ServerHello in TLS 1.3 everything is encrypted, and in
 			// TLS 1.2 nothing after ServerKeyExchange is of interest.
 			if len(f.ServerHellos) > 0 && typ > hsServerKeyExchange {
-				return f, nil
+				return
 			}
 		}
 	}
-	return f, nil
 }
 
 func (f *Flight) auth() *ServerAuth {

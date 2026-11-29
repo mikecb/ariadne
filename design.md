@@ -202,8 +202,8 @@ binaries that §5.1 cannot see.
   the mount table (hybrid hosts put it at `/sys/fs/cgroup/unified`). TC is the
   fallback where cgroup v2 is unavailable (not built).
 - **Capture:** per-socket, per-direction state in an LRU map keyed by socket
-  cookie. The first payload decides once whether the flow is TLS, SSH or
-  ignored. For TLS the program walks record headers in order — including
+  cookie. The first payload decides whether a TCP flow is TLS, SSH or
+  something to watch briefly for a late TLS start (below). For TLS the program walks record headers in order — including
   headers that straddle packets — and stops at the first record that is not a
   handshake record, so application-data records are never copied; at most
   16 KB per direction. For SSH it copies the first 3 KB per direction (banner
@@ -238,11 +238,37 @@ binaries that §5.1 cannot see.
   ClientHello size. Full handshake duration and total handshake bytes are not
   measurable on the wire for TLS 1.3 and are not reported.
 
-| Protocol | Extracted |
-|---|---|
-| TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, handshake bytes and duration |
-| TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters |
-| SSH | Offered and negotiated KEX, host-key, cipher, MAC and compression algorithms (negotiation is deterministic from both KEXINITs); software version banner |
+| Protocol | Extracted | Tested against |
+|---|---|---|
+| TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, ClientHello size, hello latency | Go and OpenSSL stacks |
+| TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters | Go and OpenSSL stacks |
+| TLS after other data | The same, flagged `upgraded`: STARTTLS, database TLS upgrades, proxy tunnels | An SMTP-style exchange in the test suite |
+| QUIC (v1, v2) | The TLS 1.3 handshake inside the Initial packets: everything listed for TLS 1.3 | Real handshakes from `golang.org/x/net/quic`, v1 only |
+| SSH | Offered and negotiated KEX, host-key, cipher, MAC (negotiation is deterministic from both KEXINITs); banner | Go's SSH library |
+| IKEv2 | From IKE_SA_INIT: encryption, PRF, integrity, key exchange, RFC 9370 additional key exchanges, RFC 8784 pre-shared key signalling, what the initiator offered | Messages built from the RFCs only |
+| IKEv1 | That it is in use; proposals are not decoded | Header only |
+
+How the later additions work:
+
+- **TLS that starts late.** A TCP flow whose first bytes are not TLS or SSH
+  is watched for its next 16 packets. If one of them begins with a TLS
+  record carrying a ClientHello or ServerHello, capture starts there with
+  the usual handshake-only rule. The bytes before it are examined in the
+  kernel and never copied. No per-protocol knowledge is needed, so the same
+  mechanism covers SMTP, IMAP, PostgreSQL, MySQL and HTTP `CONNECT`.
+- **QUIC.** Initial packets are protected with keys derived from the
+  connection ID in the client's first packet, so they can be opened by any
+  observer (RFC 9001 section 5.2). The kernel copies datagrams that start
+  with an Initial packet; userspace removes the protection, reassembles the
+  CRYPTO frames across packets and reads the TLS messages. Anything
+  coalesced after the Initial in the same datagram is under real keys and is
+  discarded.
+- **IKE.** UDP port 500, and 4500 with the NAT-traversal marker. Only the
+  first exchange is copied; ESP on port 4500 is ignored. A negotiated
+  additional key exchange with ML-KEM is reported as hybrid; a classical
+  exchange with a signalled pre-shared key as `pq-psk`.
+- Datagram copies are rate-limited per CPU, so a flood of Initials or IKE
+  requests cannot swamp the agent.
 
 Because §5.1 cannot bracket a handshake, the wire view is the authoritative
 per-connection record and the default-on source; library probes enrich it at
@@ -251,10 +277,11 @@ process level.
 Client-offered lists are kept deliberately: "which peers do not offer a PQ
 group" is the core migration-planning question.
 
-Known gaps in v1: TLS started mid-stream (STARTTLS, PostgreSQL/MySQL upgrade),
-QUIC (Initial packets need userspace decryption), TLS 1.3 authentication
-algorithm when the endpoint is not OpenSSL, ECH inner ClientHello, handshakes
-completed before the agent started, and kernel-bypass network stacks (DPDK,
+Known gaps: TLS that begins more than 16 packets into a connection, TLS 1.3
+and QUIC authentication algorithms when the endpoint is not a probed OpenSSL,
+ECH inner ClientHello, QUIC Retry (the handshake after a Retry is not
+followed), handshakes completed before the agent started, IP-fragmented or
+oversized IKE messages beyond 4 KB, and kernel-bypass network stacks (DPDK,
 AF_XDP).
 
 ### 5.3 Kernel crypto
@@ -512,7 +539,7 @@ with each source, plus a table in the CBOM exporter).
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI passing on three runners. Outstanding: other distributions' OpenSSL builds, kernels older than 6.8, RPM |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,

@@ -12,6 +12,7 @@ import (
 const (
 	QuantumHybrid     = "pq-hybrid"  // classical + post-quantum KEM
 	QuantumVulnerable = "vulnerable" // classical only
+	QuantumPSK        = "pq-psk"     // classical exchange mixed with a pre-shared key (IKE PPK)
 	QuantumUnknown    = "unknown"    // the negotiated method was not observed
 )
 
@@ -47,7 +48,7 @@ func (w Workload) Name() string {
 // connection between two local processes yields two Handshakes, one per role.
 type Handshake struct {
 	Time     time.Time `json:"time"`
-	Protocol string    `json:"protocol"` // "tls" or "ssh"
+	Protocol string    `json:"protocol"` // "tls", "quic", "ssh" or "ike"
 	Role     string    `json:"role"`     // "client" or "server"
 	Local    string    `json:"local"`
 	Remote   string    `json:"remote"`
@@ -57,8 +58,10 @@ type Handshake struct {
 	// ClientOffersPQ reports whether the client side offered any post-quantum
 	// key exchange, whatever was finally negotiated.
 	ClientOffersPQ bool `json:"client_offers_pq"`
-	TLS            *TLS `json:"tls,omitempty"`
-	SSH            *SSH `json:"ssh,omitempty"`
+	// TLS is set for "tls" and for "quic", whose handshake is TLS 1.3.
+	TLS *TLS `json:"tls,omitempty"`
+	SSH *SSH `json:"ssh,omitempty"`
+	IKE *IKE `json:"ike,omitempty"`
 	// Partial lists reasons the observation is incomplete.
 	Partial []string `json:"partial,omitempty"`
 }
@@ -72,6 +75,11 @@ type TLS struct {
 	Resumed     bool     `json:"resumed,omitempty"`
 	SNI         string   `json:"sni,omitempty"`
 	ALPN        []string `json:"alpn,omitempty"`
+	// Upgraded reports that TLS began after other data on the connection:
+	// STARTTLS, a database's TLS upgrade, or a tunnel through a proxy.
+	Upgraded bool `json:"upgraded,omitempty"`
+	// QUICVersion is set when the handshake was carried by QUIC.
+	QUICVersion string `json:"quic_version,omitempty"`
 
 	OfferedVersions  []string `json:"offered_versions,omitempty"`
 	OfferedGroups    []string `json:"offered_groups,omitempty"`
@@ -97,6 +105,21 @@ type Cert struct {
 	NotAfter time.Time `json:"not_after"`
 	ChainLen int       `json:"chain_len"`
 	Bytes    int       `json:"bytes"`
+}
+
+// IKE holds what the first, cleartext exchange of an IKE negotiation shows.
+// Authentication happens later, encrypted, and is not visible.
+type IKE struct {
+	Version   string   `json:"version"` // "IKEv2" or "IKEv1"
+	Encr      string   `json:"encr,omitempty"`
+	PRF       string   `json:"prf,omitempty"`
+	Integrity string   `json:"integrity,omitempty"`
+	KE        string   `json:"ke,omitempty"`
+	AddKE     []string `json:"additional_ke,omitempty"` // RFC 9370 additional key exchanges
+	// PPK reports that both sides signalled a post-quantum pre-shared key.
+	PPK          bool     `json:"ppk,omitempty"`
+	OfferedKE    []string `json:"offered_ke,omitempty"`
+	OfferedAddKE []string `json:"offered_additional_ke,omitempty"`
 }
 
 // SSH holds SSH handshake parameters.
@@ -238,4 +261,14 @@ func (o LibraryOp) Merge(p LibraryOp) LibraryOp {
 		o.Time = p.Time
 	}
 	return o
+}
+
+// Kex joins the key exchange and any additional exchanges, e.g.
+// "curve25519+ml-kem-768".
+func (i *IKE) Kex() string {
+	out := i.KE
+	for _, a := range i.AddKE {
+		out += "+" + a
+	}
+	return out
 }

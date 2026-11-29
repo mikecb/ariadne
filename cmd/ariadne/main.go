@@ -59,8 +59,8 @@ and CAP_NET_ADMIN) and a cgroup v2 mount.
 var coverageGaps = []string{
 	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
-	"QUIC, STARTTLS-style upgrades, and connections established before the capture started",
-	"IPsec key exchange (done by a userspace IKE daemon), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
+	"connections established before the capture started, and TLS that begins more than 16 packets into a connection",
+	"IKE authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
 }
 
 func main() {
@@ -422,6 +422,9 @@ func cmdRun(args []string) error {
 	case wire.AttributionNone:
 		col.notice("the process behind any connection: this kernel allows no attribution method, so handshakes are listed without a workload")
 	}
+	if !src.UDPAttribution {
+		col.notice("the process behind QUIC and IKE handshakes on unconnected UDP sockets")
+	}
 	wireStat := reg.Counter("ariadne_wire_kernel_total", "Kernel-side counters of the wire source.", "counter")
 	reg.OnScrape(func() {
 		if st, err := src.Stats(); err == nil {
@@ -605,7 +608,7 @@ func cmdRun(args []string) error {
 	}()
 
 	start := time.Now()
-	fmt.Fprintf(os.Stderr, "ariadne: capturing TLS and SSH handshakes (cgroup %s)\n", src.Cgroup)
+	fmt.Fprintf(os.Stderr, "ariadne: capturing TLS, QUIC, SSH and IKE handshakes (cgroup %s)\n", src.Cgroup)
 	if err := src.Run(ctx, col.handshake); err != nil {
 		return err
 	}

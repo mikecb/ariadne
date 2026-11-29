@@ -4,8 +4,8 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: all five milestones built; tested on four machines.** Ariadne inventories TLS and SSH handshakes seen
-on the wire, cryptography in use inside the kernel, which crypto libraries
+**Status: all five milestones built; tested on four machines.** Ariadne inventories TLS, QUIC, SSH and IKE
+handshakes seen on the wire, cryptography in use inside the kernel, which crypto libraries
 running processes have loaded, and public-key operations inside OpenSSL. It checks a capture against policy profiles and
 exports a CycloneDX CBOM. It was developed on one x86_64 VM (kernel 6.18,
 Ubuntu 24.04), and CI runs the full suite, including the tests that load the
@@ -15,7 +15,8 @@ systems, no kernel older than 6.8, and no production workload.
 
 ## What it does today
 
-For every TLS or SSH connection made or accepted by a local process:
+For every TLS, QUIC, SSH or IKE handshake made or accepted by a local
+process:
 
 - which process (executable, systemd unit, container) and in which role;
 - TLS version, cipher suite, key-exchange group, and whether that group is a
@@ -23,7 +24,15 @@ For every TLS or SSH connection made or accepted by a local process:
 - what the client offered, so you can see which peers could not do PQ;
 - for TLS 1.2 and earlier, the server certificate's key type, size and
   signature algorithm;
-- for SSH, the negotiated key exchange, host key, cipher and MAC.
+- for SSH, the negotiated key exchange, host key, cipher and MAC;
+- for IKE (the key negotiation behind IPsec), the encryption, PRF and
+  key-exchange methods, any additional post-quantum key exchange, and whether
+  a post-quantum pre-shared key is in use.
+
+TLS is found wherever it starts on a connection, not only at the beginning:
+after SMTP STARTTLS, a PostgreSQL or MySQL upgrade request, or a proxy
+`CONNECT`. QUIC handshakes are read from the Initial packets, which are
+encrypted only with keys derived from public values.
 
 Inside the kernel:
 
@@ -110,10 +119,13 @@ itself has not yet been run under systemd.
 - The built-in profiles are the author's reading of the guidance they name.
   They have not been reviewed by a compliance owner and a PASS is not an
   attestation. A pass also covers only what was observed in the window.
-- TLS 1.3 encrypts the certificate, so the authentication algorithm is not
-  visible on the wire.
-- QUIC, STARTTLS-style upgrades and connections opened before the capture
-  started are not seen.
+- TLS 1.3 and QUIC encrypt the certificate, and IKE encrypts authentication,
+  so authentication algorithms are not visible on the wire.
+- Connections opened before the capture started are not seen. Nor is TLS
+  that begins more than 16 packets into a connection.
+- IKE parsing has only been tested against messages built from the RFCs, not
+  against a real IKE daemon. IKEv1 is detected but its proposals are not
+  decoded.
 - A handshake is attributed to the process that sent its first bytes.
 - OpenSSL probes rely on three private struct offsets, checked on 1.1.1w,
   3.0.2, 3.0.13 and 3.5.4 on x86_64 and on Ubuntu 24.04's build on ARM64.

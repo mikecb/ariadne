@@ -144,7 +144,12 @@ func (b *builder) algorithm(a alg) string {
 func (b *builder) protocol(typ, version string) string {
 	ref := "crypto:protocol:" + typ
 	name := strings.ToUpper(typ)
-	v := strings.TrimPrefix(version, "TLSv")
+	v := strings.TrimPrefix(strings.TrimPrefix(version, "TLSv"), "IKEv")
+	// QUIC's handshake is TLS 1.3, but CycloneDX has no protocol type for
+	// QUIC itself.
+	if typ == "quic" {
+		typ = "other"
+	}
 	if v != "" {
 		ref += ":" + v
 		name += " " + v
@@ -166,14 +171,17 @@ func Write(w io.Writer, in Input) error {
 		proto := b.protocol(u.Protocol, u.Version)
 		b.depend(wl, proto)
 		var refs []string
-		if u.Kex != "" {
-			refs = append(refs, b.algorithm(publicKey(u.Kex, "key-agree")))
+		// IKE can run several key exchanges, reported joined with "+".
+		for _, kex := range strings.Split(u.Kex, "+") {
+			if kex != "" {
+				refs = append(refs, b.algorithm(publicKey(kex, "key-agree")))
+			}
 		}
 		if u.Auth != "" && u.Auth != "resumed" {
 			refs = append(refs, b.algorithm(publicKey(u.Auth, "signature")))
 		}
 		var suiteRefs []string
-		if u.Protocol == "tls" {
+		if u.Protocol == "tls" || u.Protocol == "quic" {
 			for _, a := range suiteAlgs(u.Cipher) {
 				suiteRefs = append(suiteRefs, b.algorithm(a))
 			}

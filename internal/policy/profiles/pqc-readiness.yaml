@@ -12,13 +12,29 @@ rules:
     severity: high
     deadline: "2035-12-31"
     advice: Enable a hybrid group such as X25519MLKEM768 on both ends. Requires TLS 1.3.
-    match: {kind: handshake, protocol: tls, kex_quantum: vulnerable}
+    match: {kind: handshake, protocol: [tls, quic], kex_quantum: vulnerable}
   - id: ssh-kex-classical
     title: SSH key exchange is quantum-vulnerable
     severity: high
     deadline: "2035-12-31"
     advice: Prefer mlkem768x25519-sha256 or sntrup761x25519-sha512 (OpenSSH 9.9 or later for the former).
     match: {kind: handshake, protocol: ssh, kex_quantum: vulnerable}
+  - id: ike-kex-classical
+    title: IPsec key exchange (IKE) is quantum-vulnerable
+    severity: high
+    deadline: "2035-12-31"
+    advice: Add an ML-KEM additional key exchange (RFC 9370), or a post-quantum pre-shared key (RFC 8784) as a stopgap.
+    match: {kind: handshake, protocol: ike, kex_quantum: vulnerable}
+  - id: ike-pre-shared-key-only
+    title: IPsec key exchange relies on a pre-shared key for quantum resistance
+    severity: low
+    advice: A post-quantum pre-shared key protects the traffic but is an interim measure; plan for an ML-KEM exchange.
+    match: {kind: handshake, protocol: ike, kex_quantum: pq-psk}
+  - id: ikev1-blocks-pq
+    title: IKEv1 cannot negotiate post-quantum key exchange
+    severity: high
+    advice: The post-quantum extensions exist only for IKEv2.
+    match: {kind: handshake, protocol: ike, version: IKEv1}
   - id: tls-version-blocks-pq
     title: TLS version too old for post-quantum key exchange
     severity: high

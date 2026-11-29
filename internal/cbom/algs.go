@@ -42,6 +42,7 @@ func publicKey(name, fallback string) alg {
 		a.primitive = "signature"
 	case l == "x25519", l == "x448", l == "curve25519", l == "dh", l == "dhx", l == "ecdh",
 		strings.HasPrefix(l, "secp"), strings.HasPrefix(l, "ffdhe"), strings.HasPrefix(l, "curve25519-"),
+		strings.HasPrefix(l, "modp"), strings.HasPrefix(l, "ecp"), strings.HasPrefix(l, "brainpool"), l == "curve448",
 		strings.HasPrefix(l, "ecdh-"), strings.HasPrefix(l, "diffie-hellman"):
 		a.primitive, a.pqLevel = "key-agree", 0
 	case l == "rsa", l == "rsa-pss", l == "ecdsa", l == "dsa", l == "ed25519", l == "ed448", l == "sm2",
