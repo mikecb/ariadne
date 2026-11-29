@@ -37,7 +37,7 @@ often, and with whom — not what is merely installed or configured.
 |---|---|
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
-| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libssl`/`libcrypto`) uprobes, opt-in per workload. |
+| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
 | Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
@@ -120,11 +120,22 @@ Principles:
 As built in M3 (`internal/ossl`, `bpf/ossl.bpf.c`). Tested against OpenSSL
 1.1.1w, 3.0.13 (Ubuntu) and 3.5.4 on x86_64.
 
-**Opt-in and per process.** Nothing is probed unless a workload is selected
-(`--openssl-probe unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N |
-all`). Probes are attached to each selected process individually, so no other
-process that maps the same library pays for them. New processes are picked up
-on the poll interval; one that starts and exits within an interval is missed.
+**On by default where cheap, and per process.** Probes were opt-in until CI
+showed a probe hit costing about 1 µs on two machines, against 27–38 µs on
+the development VM. Since the cost differs thirtyfold between hosts, the
+default (`--openssl-probe auto`) measures it at startup: at or below
+`--probe-max-cost` (5 µs) every workload using OpenSSL is probed; above it,
+probes stay off and the report says so. `--openssl-probe none` turns them
+off, `--openssl-probe-exclude` leaves workloads out, and naming workloads
+(`unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N | all`) probes
+them whatever the cost.
+
+Probes are attached to each process individually, so cost is confined to
+probed processes and the budget can remove them from one process without
+affecting others. At most `--probe-max-processes` (256) are probed at once:
+each costs about two dozen perf events and file descriptors. New processes
+are picked up on the poll interval; one that starts and exits within an
+interval is missed.
 
 **What is probed.** Thirteen public-key entry points in libcrypto, entry and
 return: key generation, key agreement, encapsulation and decapsulation,
@@ -191,8 +202,8 @@ binaries that §5.1 cannot see.
   the mount table (hybrid hosts put it at `/sys/fs/cgroup/unified`). TC is the
   fallback where cgroup v2 is unavailable (not built).
 - **Capture:** per-socket, per-direction state in an LRU map keyed by socket
-  cookie. The first payload decides once whether the flow is TLS, SSH or
-  ignored. For TLS the program walks record headers in order — including
+  cookie. The first payload decides whether a TCP flow is TLS, SSH or
+  something to watch briefly for a late TLS start (below). For TLS the program walks record headers in order — including
   headers that straddle packets — and stops at the first record that is not a
   handshake record, so application-data records are never copied; at most
   16 KB per direction. For SSH it copies the first 3 KB per direction (banner
@@ -227,11 +238,37 @@ binaries that §5.1 cannot see.
   ClientHello size. Full handshake duration and total handshake bytes are not
   measurable on the wire for TLS 1.3 and are not reported.
 
-| Protocol | Extracted |
-|---|---|
-| TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, handshake bytes and duration |
-| TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters |
-| SSH | Offered and negotiated KEX, host-key, cipher, MAC and compression algorithms (negotiation is deterministic from both KEXINITs); software version banner |
+| Protocol | Extracted | Tested against |
+|---|---|---|
+| TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, ClientHello size, hello latency | Go and OpenSSL stacks |
+| TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters | Go and OpenSSL stacks |
+| TLS after other data | The same, flagged `upgraded`: STARTTLS, database TLS upgrades, proxy tunnels | An SMTP-style exchange in the test suite |
+| QUIC (v1, v2) | The TLS 1.3 handshake inside the Initial packets: everything listed for TLS 1.3 | Real handshakes from `golang.org/x/net/quic`, v1 only |
+| SSH | Offered and negotiated KEX, host-key, cipher, MAC (negotiation is deterministic from both KEXINITs); banner | Go's SSH library |
+| IKEv2 | From IKE_SA_INIT: encryption, PRF, integrity, key exchange, RFC 9370 additional key exchanges, RFC 8784 pre-shared key signalling, what the initiator offered | Messages built from the RFCs only |
+| IKEv1 | That it is in use; proposals are not decoded | Header only |
+
+How the later additions work:
+
+- **TLS that starts late.** A TCP flow whose first bytes are not TLS or SSH
+  is watched for its next 16 packets. If one of them begins with a TLS
+  record carrying a ClientHello or ServerHello, capture starts there with
+  the usual handshake-only rule. The bytes before it are examined in the
+  kernel and never copied. No per-protocol knowledge is needed, so the same
+  mechanism covers SMTP, IMAP, PostgreSQL, MySQL and HTTP `CONNECT`.
+- **QUIC.** Initial packets are protected with keys derived from the
+  connection ID in the client's first packet, so they can be opened by any
+  observer (RFC 9001 section 5.2). The kernel copies datagrams that start
+  with an Initial packet; userspace removes the protection, reassembles the
+  CRYPTO frames across packets and reads the TLS messages. Anything
+  coalesced after the Initial in the same datagram is under real keys and is
+  discarded.
+- **IKE.** UDP port 500, and 4500 with the NAT-traversal marker. Only the
+  first exchange is copied; ESP on port 4500 is ignored. A negotiated
+  additional key exchange with ML-KEM is reported as hybrid; a classical
+  exchange with a signalled pre-shared key as `pq-psk`.
+- Datagram copies are rate-limited per CPU, so a flood of Initials or IKE
+  requests cannot swamp the agent.
 
 Because §5.1 cannot bracket a handshake, the wire view is the authoritative
 per-connection record and the default-on source; library probes enrich it at
@@ -240,10 +277,11 @@ process level.
 Client-offered lists are kept deliberately: "which peers do not offer a PQ
 group" is the core migration-planning question.
 
-Known gaps in v1: TLS started mid-stream (STARTTLS, PostgreSQL/MySQL upgrade),
-QUIC (Initial packets need userspace decryption), TLS 1.3 authentication
-algorithm when the endpoint is not OpenSSL, ECH inner ClientHello, handshakes
-completed before the agent started, and kernel-bypass network stacks (DPDK,
+Known gaps: TLS that begins more than 16 packets into a connection, TLS 1.3
+and QUIC authentication algorithms when the endpoint is not a probed OpenSSL,
+ECH inner ClientHello, QUIC Retry (the handshake after a Retry is not
+followed), handshakes completed before the agent started, IP-fragmented or
+oversized IKE messages beyond 4 KB, and kernel-bypass network stacks (DPDK,
 AF_XDP).
 
 ### 5.3 Kernel crypto
@@ -295,8 +333,7 @@ As built in M2 (`internal/libscan`):
 - Not detected: Rust TLS stacks (no stable marker), stripped static binaries,
   and libraries loaded and unloaded between scans.
 
-When the opt-in OpenSSL probes arrive (M3) this scan is also how library files
-are found: paths are resolved through `/proc/<pid>/root` so container copies
+The OpenSSL probes find library files the same way: paths are resolved through `/proc/<pid>/root` so container copies
 are included, and probes attach once per inode.
 
 Workload identity: executable path, command name, uid, cgroup path, systemd
@@ -431,18 +468,18 @@ with each source, plus a table in the CBOM exporter).
   host: handshake capture needs `CAP_BPF`, `CAP_NET_ADMIN` and
   `CAP_PERFMON`; attribution needs `CAP_SYS_PTRACE` and
   `CAP_DAC_READ_SEARCH`; OpenSSL probes additionally need `CAP_SYS_ADMIN`
-  (on kernel 6.18; not checked elsewhere). The packaged service runs with
-  the first five only, so enabling probes means granting one more. The
+  (on kernel 6.18; not checked elsewhere). The packaged service holds all
+  six, because probes are on by default; without `CAP_SYS_ADMIN` the probes
+  report "not permitted" and everything else works. The
   agent makes no outbound network connections.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
-  host. Library probes are opt-in (§5.1). For opted-in workloads, per-hit
-  probe cost is measured at startup (and by `doctor`), not assumed: M0 saw
-  26–35 µs on a cloud VM against 1–2 µs in the literature. At that cost the
-  default probe set adds roughly 0.2–1 ms to each handshake. The agent
-  multiplies measured cost by observed hit rate per process and keeps probes
-  within a configured budget (default 0.5% of the process's CPU time),
-  disabling the init set first and the asymmetric set last. The wire and
-  kernel sources do not use uprobes and are unaffected.
+  host. The cost of a probe hit is measured at startup (and by `doctor`),
+  never assumed: 27–38 µs on the development VM, about 1 µs on the CI
+  machines. Probes are on by default only at or below 5 µs (§5.1). Where
+  they are on, the agent multiplies measured cost by each process's hit
+  rate and removes its probes from a process that exceeds the budget
+  (default 0.5% of one CPU). The wire and kernel sources do not use uprobes
+  and are unaffected.
 - Latency numbers include probe overhead, so they are for relative comparison
   (before/after, algorithm A vs B). Where measured per-hit cost is comparable
   to the operation being timed, latency is reported as unreliable.
@@ -499,10 +536,10 @@ with each source, plus a table in the CBOM exporter).
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
-| M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
+| M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI passing on three runners. Outstanding: other distributions' OpenSSL builds, kernels older than 6.8, RPM |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -517,11 +554,13 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    distro builds, and ARM64, is outstanding.
 1a. **Uprobe cost varies thirtyfold between hosts**: 26–35 µs per hit on
    the development VM, about 1 µs on the CI runners. Which is typical of
-   production hosts is unknown, so the agent measures it. Library probes are therefore opt-in, which means
-   v1's default inventory cannot name the TLS 1.3 authentication algorithm or
-   see non-protocol crypto (file encryption, token signing) in userspace.
-   That gap must be stated in every report. Cheaper mechanisms (USDT, a
-   provider shim, newer-kernel uprobe optimisations) are worth a later spike.
+   production hosts is unknown, so the agent measures it and turns probes
+   on by default only where a hit is cheap. On a host where they stay off,
+   the inventory cannot name the TLS 1.3 authentication algorithm or see
+   non-protocol crypto in userspace, and the report says so. Default-on
+   probing has only been exercised on test machines: its effect on a busy
+   host with hundreds of OpenSSL processes is untested, and rests on the
+   per-process budget and the process limit.
 1b. **Kernel function hooks are not available everywhere.** The development
    host refuses fentry and LSM programs. Anything that depends on them
    (kernel allocation events, and any future kernel-side attribution) has to

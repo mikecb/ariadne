@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/net/quic"
 
+	ikt "github.com/mikecb/ariadne/internal/decode/ikewire/ikewiretest"
 	"github.com/mikecb/ariadne/internal/inventory"
 )
 
@@ -89,6 +91,166 @@ func tlsExchange(t *testing.T, ccfg, scfg *tls.Config, chunk int, appData string
 	return raw.LocalAddr().(*net.TCPAddr).Port, ln.Addr().(*net.TCPAddr).Port
 }
 
+// starttlsExchange speaks a few lines of an SMTP-like protocol in the clear
+// and then upgrades the same connection to TLS, as STARTTLS does.
+func starttlsExchange(t *testing.T, greeting, appData string) (serverPort int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	expect := func(c net.Conn, want string) error {
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return err
+		}
+		if string(buf) != want {
+			return fmt.Errorf("got %q, want %q", buf, want)
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(c, greeting)
+		if err := expect(c, "EHLO client.example\r\n"); err != nil {
+			done <- err
+			return
+		}
+		fmt.Fprint(c, "250-mail.example\r\n250 STARTTLS\r\n")
+		if err := expect(c, "STARTTLS\r\n"); err != nil {
+			done <- err
+			return
+		}
+		fmt.Fprint(c, "220 go ahead\r\n")
+		s := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{testCert(t)}})
+		buf := make([]byte, len(appData))
+		if _, err = io.ReadFull(s, buf); err == nil {
+			_, err = s.Write([]byte(appData))
+		}
+		done <- err
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	steps := []struct{ read, write string }{{greeting, "EHLO client.example\r\n"}, {"250-mail.example\r\n250 STARTTLS\r\n", "STARTTLS\r\n"}, {"220 go ahead\r\n", ""}}
+	for _, st := range steps {
+		if err := expect(c, st.read); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprint(c, st.write)
+	}
+	tc := tls.Client(c, &tls.Config{InsecureSkipVerify: true, ServerName: "mail.test", CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}})
+	if _, err := tc.Write([]byte(appData)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(tc, make([]byte, len(appData))); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// quicExchange runs a real QUIC handshake over loopback.
+func quicExchange(t *testing.T) (serverPort int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	scfg := &quic.Config{TLSConfig: &tls.Config{Certificates: []tls.Certificate{testCert(t)}, NextProtos: []string{"test"}, MinVersion: tls.VersionTLS13}}
+	srv, err := quic.Listen("udp", "127.0.0.1:0", scfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(ctx)
+	go func() {
+		if c, err := srv.Accept(ctx); err == nil {
+			c.Wait(ctx)
+		}
+	}()
+	ccfg := &quic.Config{TLSConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "quic.test", NextProtos: []string{"test"},
+		MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}}}
+	cli, err := quic.Listen("udp", "127.0.0.1:0", ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close(ctx)
+	conn, err := cli.Dial(ctx, "udp", srv.LocalAddr().String(), ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	return int(srv.LocalAddr().Port())
+}
+
+// ikeExchange sends a hand-built IKE_SA_INIT request and response between two
+// UDP sockets. port must be 500 or 4500; on 4500 the NAT-traversal marker is
+// added. It reports false if the port cannot be bound.
+func ikeExchange(t *testing.T, port int, addKE uint16, ppk bool) bool {
+	t.Helper()
+	resp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Logf("cannot bind UDP port %d: %v", port, err)
+		return false
+	}
+	defer resp.Close()
+	init, err := net.DialUDP("udp", nil, resp.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer init.Close()
+
+	wrap := func(m []byte) []byte {
+		if port == 4500 {
+			return append([]byte{0, 0, 0, 0}, m...)
+		}
+		return m
+	}
+	offered := [][]byte{ikt.Transform(false, 1, 20, 256), ikt.Transform(false, 2, 6, 0), ikt.Transform(addKE == 0, 4, 20, 0)}
+	if addKE != 0 {
+		offered = append(offered, ikt.Transform(true, 6, addKE, 0))
+	}
+	reqPayloads := []ikt.Payload{
+		{Type: 33, Body: append(ikt.Proposal(false, 1, offered...), ikt.Proposal(true, 2,
+			ikt.Transform(false, 1, 12, 128), ikt.Transform(false, 3, 12, 0), ikt.Transform(false, 2, 5, 0), ikt.Transform(true, 4, 14, 0))...)},
+		ikt.KE(20, 96), {Type: 40, Body: make([]byte, 32)}}
+	respPayloads := []ikt.Payload{{Type: 33, Body: ikt.Proposal(true, 1, offered...)}, ikt.KE(20, 96), {Type: 40, Body: make([]byte, 32)}}
+	if ppk {
+		use := ikt.Payload{Type: 41, Body: []byte{0, 0, 0x40, 0x33}}
+		reqPayloads, respPayloads = append(reqPayloads, use), append(respPayloads, use)
+	}
+	if _, err := init.Write(wrap(ikt.Message(false, reqPayloads...))); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	resp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, from, err := resp.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resp.WriteToUDP(wrap(ikt.Message(true, respPayloads...)), from); err != nil {
+		t.Fatal(err)
+	}
+	init.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := init.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	// ESP-in-UDP on the NAT-traversal port (no zero marker) must be ignored.
+	if port == 4500 {
+		init.Write(append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 60)...))
+	}
+	return true
+}
+
 func sshExchange(t *testing.T) (serverPort int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -139,7 +301,7 @@ func testSource(t *testing.T, forceHooks bool) {
 		t.Fatalf("%+v", err)
 	}
 	defer src.Close()
-	t.Logf("attribution: %s", src.Attribution)
+	t.Logf("attribution: %s, unconnected UDP sockets: %v", src.Attribution, src.UDPAttribution)
 	if forceHooks && src.Attribution == AttributionPacket {
 		t.Fatal("hook attribution was requested but the direct method is in use")
 	}
@@ -194,6 +356,15 @@ func testSource(t *testing.T, forceHooks bool) {
 	_, oldPort := tlsExchange(t, &tls.Config{ServerName: "old.test", MaxVersion: tls.VersionTLS12}, &tls.Config{MaxVersion: tls.VersionTLS12}, 7, app)
 	// 4. SSH.
 	sshPort := sshExchange(t)
+	// 6. TLS that starts after a cleartext exchange (STARTTLS).
+	const greeting = "220 mail.example ESMTP GREETING-MUST-NOT-BE-CAPTURED\r\n"
+	starttlsPort := starttlsExchange(t, greeting, app)
+	// 7. QUIC, with a hybrid ClientHello that spans datagrams.
+	quicPort := quicExchange(t)
+	// 8. IKE: a hybrid negotiation on port 500, a classical one with a
+	// pre-shared key on the NAT-traversal port.
+	ike500 := ikeExchange(t, 500, 36, false)
+	ike4500 := ikeExchange(t, 4500, 0, true)
 	// 5. Plain HTTP, which must be ignored entirely.
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, secret) }))
 	if resp, err := http.Get(hs.URL); err == nil {
@@ -275,7 +446,52 @@ func testSource(t *testing.T, forceHooks bool) {
 		}
 	}
 	for _, role := range []string{"client", "server"} {
-		h := find(role, sshPort)
+		h := find(role, starttlsPort)
+		if h.Protocol != "tls" || !h.TLS.Upgraded || h.TLS.Group != "X25519MLKEM768" || h.KexQuantum != inventory.QuantumHybrid || len(h.Partial) != 0 {
+			t.Errorf("starttls/%s: %+v tls %+v", role, h, h.TLS)
+		}
+		if h.TLS.SNI != "mail.test" || (wantPID(role) && h.Workload.PID != os.Getpid()) {
+			t.Errorf("starttls/%s: sni %q pid %d", role, h.TLS.SNI, h.Workload.PID)
+		}
+
+		h = find(role, quicPort)
+		if h.Protocol != "quic" || h.TLS == nil || h.TLS.QUICVersion != "1" || h.TLS.Version != "TLSv1.3" ||
+			h.TLS.Group != "X25519MLKEM768" || h.KexQuantum != inventory.QuantumHybrid || !h.ClientOffersPQ || len(h.Partial) != 0 {
+			t.Errorf("quic/%s: %+v tls %+v", role, h, h.TLS)
+		}
+		if h.TLS != nil && (h.TLS.SNI != "quic.test" || h.TLS.CipherSuite == "" || h.TLS.ClientHelloBytes < 1200 || h.TLS.Upgraded) {
+			t.Errorf("quic/%s: tls %+v", role, h.TLS)
+		}
+		if src.UDPAttribution && h.Workload.PID != os.Getpid() {
+			t.Errorf("quic/%s: pid %d", role, h.Workload.PID)
+		}
+
+		if ike500 {
+			h = find(role, 500)
+			if h.Protocol != "ike" || h.IKE == nil || h.IKE.Version != "IKEv2" || h.IKE.Encr != "aes-gcm-16-256" || h.IKE.PRF != "hmac-sha2-384" ||
+				h.IKE.KE != "ecp384" || !slices.Equal(h.IKE.AddKE, []string{"ml-kem-768"}) || h.KexQuantum != inventory.QuantumHybrid ||
+				!h.ClientOffersPQ || h.IKE.PPK || len(h.Partial) != 0 {
+				t.Errorf("ike500/%s: %+v ike %+v", role, h, h.IKE)
+			}
+			if h.IKE != nil && !slices.Equal(h.IKE.OfferedKE, []string{"ecp384", "modp2048"}) {
+				t.Errorf("ike500/%s: offered %v", role, h.IKE.OfferedKE)
+			}
+			if src.UDPAttribution && h.Workload.PID != os.Getpid() {
+				t.Errorf("ike500/%s: pid %d", role, h.Workload.PID)
+			}
+		}
+		if ike4500 {
+			h = find(role, 4500)
+			if h.Protocol != "ike" || h.IKE == nil || h.IKE.KE != "ecp384" || len(h.IKE.AddKE) != 0 || !h.IKE.PPK ||
+				h.KexQuantum != inventory.QuantumPSK || h.ClientOffersPQ {
+				t.Errorf("ike4500/%s: %+v ike %+v", role, h, h.IKE)
+			}
+		}
+
+		h = find(role, sshPort)
+		if len(h.Partial) != 0 {
+			t.Errorf("ssh/%s: a fully negotiated handshake is marked partial: %v", role, h.Partial)
+		}
 		if h.Protocol != "ssh" || h.SSH.Kex == "" || h.SSH.HostKey != "ssh-ed25519" || h.SSH.CipherC2S == "" ||
 			!strings.HasPrefix(h.SSH.ClientBanner, "SSH-2.0-Go") || slices.Contains(h.Partial, "role-guessed") {
 			t.Errorf("ssh/%s: %+v ssh %+v", role, h, h.SSH)
@@ -293,19 +509,27 @@ func testSource(t *testing.T, forceHooks bool) {
 	// Privacy: for TLS, the kernel must have copied handshake records only —
 	// every captured byte belongs to a type-22 record — and nothing else.
 	var tlsStreams int
-	mine := map[uint16]bool{uint16(pqPort): true, uint16(dribPort): true, uint16(oldPort): true, uint16(sshPort): true, uint16(httpPort): true}
+	mine := map[uint16]bool{uint16(pqPort): true, uint16(dribPort): true, uint16(oldPort): true, uint16(sshPort): true, uint16(httpPort): true,
+		uint16(starttlsPort): true, uint16(quicPort): true, 500: true, 4500: true}
 	for k, cs := range raw {
 		if p := portsOf[k[0]]; !mine[p[0]] && !mine[p[1]] {
 			continue
 		}
 		data := reassemble(cs)
-		if strings.Contains(string(data), secret) {
-			t.Fatalf("plaintext captured on socket %x", k[0])
+		for _, c := range cs {
+			// Datagrams are not a stream; check each as it was copied.
+			if strings.Contains(string(c.data), secret) || strings.Contains(string(c.data), "MUST-NOT-BE-CAPTURED") || strings.Contains(string(c.data), "EHLO") {
+				t.Fatalf("cleartext captured on socket %x", k[0])
+			}
 		}
-		if protoOf[k[0]] != ProtoTLS {
+		switch protoOf[k[0]] {
+		case ProtoTLS:
+		case ProtoSSH:
 			if len(data) > 3072 {
 				t.Errorf("SSH capture of %d bytes exceeds the cap", len(data))
 			}
+			continue
+		default:
 			continue
 		}
 		tlsStreams++
@@ -324,7 +548,7 @@ func testSource(t *testing.T, forceHooks bool) {
 			}
 		}
 	}
-	if tlsStreams != 12 {
-		t.Errorf("checked %d TLS stream directions, want 12", tlsStreams)
+	if tlsStreams != 16 {
+		t.Errorf("checked %d TLS stream directions, want 16", tlsStreams)
 	}
 }

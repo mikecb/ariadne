@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type wireBurst struct {
+	_        structs.HostLayout
+	WindowNs uint64
+	Count    uint32
+	Pad      uint32
+}
+
 type wireEvent struct {
 	_    structs.HostLayout
 	H    wireEventHdr
@@ -52,6 +59,8 @@ type wireFlowState struct {
 	Captured     uint32
 	HdrHave      uint32
 	Hdr          [8]uint8
+	WatchLeft    uint32
+	Upgraded     uint32
 }
 
 type wireOwner struct {
@@ -69,10 +78,13 @@ const (
 	wireMapFlows          = "flows"
 	wireMapOwners         = "owners"
 	wireMapStats          = "stats"
+	wireMapUdpBurst       = "udp_burst"
 	wireProgOwnAccept2    = "own_accept2"
 	wireProgOwnAccept4    = "own_accept4"
 	wireProgOwnConnect4   = "own_connect4"
 	wireProgOwnConnect6   = "own_connect6"
+	wireProgOwnSendmsg4   = "own_sendmsg4"
+	wireProgOwnSendmsg6   = "own_sendmsg6"
 	wireProgWireEgress    = "wire_egress"
 	wireProgWireIngress   = "wire_ingress"
 	wireVarHaveSkbCurrent = "have_skb_current"
@@ -125,6 +137,8 @@ type wireProgramSpecs struct {
 	OwnAccept4  *ebpf.ProgramSpec `ebpf:"own_accept4"`
 	OwnConnect4 *ebpf.ProgramSpec `ebpf:"own_connect4"`
 	OwnConnect6 *ebpf.ProgramSpec `ebpf:"own_connect6"`
+	OwnSendmsg4 *ebpf.ProgramSpec `ebpf:"own_sendmsg4"`
+	OwnSendmsg6 *ebpf.ProgramSpec `ebpf:"own_sendmsg6"`
 	WireEgress  *ebpf.ProgramSpec `ebpf:"wire_egress"`
 	WireIngress *ebpf.ProgramSpec `ebpf:"wire_ingress"`
 }
@@ -138,6 +152,7 @@ type wireMapSpecs struct {
 	Flows      *ebpf.MapSpec `ebpf:"flows"`
 	Owners     *ebpf.MapSpec `ebpf:"owners"`
 	Stats      *ebpf.MapSpec `ebpf:"stats"`
+	UdpBurst   *ebpf.MapSpec `ebpf:"udp_burst"`
 }
 
 // wireVariableSpecs contains global variables before they are loaded into the kernel.
@@ -173,6 +188,7 @@ type wireMaps struct {
 	Flows      *ebpf.Map `ebpf:"flows"`
 	Owners     *ebpf.Map `ebpf:"owners"`
 	Stats      *ebpf.Map `ebpf:"stats"`
+	UdpBurst   *ebpf.Map `ebpf:"udp_burst"`
 }
 
 func (m *wireMaps) Close() error {
@@ -182,6 +198,7 @@ func (m *wireMaps) Close() error {
 		m.Flows,
 		m.Owners,
 		m.Stats,
+		m.UdpBurst,
 	)
 }
 
@@ -201,6 +218,8 @@ type wirePrograms struct {
 	OwnAccept4  *ebpf.Program `ebpf:"own_accept4"`
 	OwnConnect4 *ebpf.Program `ebpf:"own_connect4"`
 	OwnConnect6 *ebpf.Program `ebpf:"own_connect6"`
+	OwnSendmsg4 *ebpf.Program `ebpf:"own_sendmsg4"`
+	OwnSendmsg6 *ebpf.Program `ebpf:"own_sendmsg6"`
 	WireEgress  *ebpf.Program `ebpf:"wire_egress"`
 	WireIngress *ebpf.Program `ebpf:"wire_ingress"`
 }
@@ -211,6 +230,8 @@ func (p *wirePrograms) Close() error {
 		p.OwnAccept4,
 		p.OwnConnect4,
 		p.OwnConnect6,
+		p.OwnSendmsg4,
+		p.OwnSendmsg6,
 		p.WireEgress,
 		p.WireIngress,
 	)

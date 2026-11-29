@@ -23,14 +23,17 @@ type Fact struct {
 // people writing profiles and is printed by `ariadne verify --fields`.
 var FieldDocs = map[string][][2]string{
 	"handshake": {
-		{"protocol", "tls or ssh"},
+		{"protocol", "tls, quic, ssh or ike"},
 		{"role", "client or server (this host's side)"},
 		{"workload", "systemd service, container or executable"},
 		{"endpoint", "server name or address and port (client), or :port (server)"},
-		{"version", "TLSv1.3, TLSv1.2, ...; 2.0 for SSH"},
-		{"kex", "TLS group or SSH key exchange method; empty if not observed"},
-		{"kex_quantum", "pq-hybrid, vulnerable or unknown"},
-		{"cipher", "TLS cipher suite, or SSH client-to-server cipher"},
+		{"version", "TLSv1.3, TLSv1.2, ...; 2.0 for SSH; IKEv2 or IKEv1"},
+		{"kex", "TLS group, SSH key exchange method, or IKE key exchanges joined with +; empty if not observed"},
+		{"kex_quantum", "pq-hybrid, pq-psk, vulnerable or unknown"},
+		{"cipher", "TLS cipher suite, SSH client-to-server cipher, or IKE encryption transform"},
+		{"upgraded", "true if TLS began after other data (STARTTLS, database upgrade, proxy tunnel)"},
+		{"prf", "IKE pseudo-random function"},
+		{"integrity", "IKE integrity transform; empty with an AEAD cipher"},
 		{"forward_secrecy", "true, false or unknown (TLS)"},
 		{"client_offers_pq", "true if the client offered any post-quantum key exchange"},
 		{"resumed", "true for a resumed TLS session"},
@@ -76,6 +79,7 @@ func FromHandshake(h inventory.Handshake) Fact {
 		t := h.TLS
 		f["version"], f["kex"], f["cipher"] = t.Version, t.Group, t.CipherSuite
 		f["resumed"] = strconv.FormatBool(t.Resumed)
+		f["upgraded"] = strconv.FormatBool(t.Upgraded)
 		if h.Role == "client" && t.SNI != "" {
 			if _, port, err := net.SplitHostPort(h.Remote); err == nil {
 				endpoint = net.JoinHostPort(t.SNI, port)
@@ -91,6 +95,9 @@ func FromHandshake(h inventory.Handshake) Fact {
 			f["kex_sig"] = t.KexSigAlg
 		}
 		f["forward_secrecy"] = forwardSecrecy(t)
+	case h.IKE != nil:
+		i := h.IKE
+		f["version"], f["kex"], f["cipher"], f["prf"], f["integrity"] = i.Version, i.Kex(), i.Encr, i.PRF, i.Integrity
 	case h.SSH != nil:
 		s := h.SSH
 		f["version"], f["kex"], f["cipher"], f["host_key"], f["mac"] = "2.0", s.Kex, s.CipherC2S, s.HostKey, s.MACC2S

@@ -180,6 +180,59 @@ func TestCNSA(t *testing.T) {
 	}
 }
 
+func ikeHS(version, encr, prf, integ, ke string, addke []string, quantum string) inventory.Handshake {
+	return inventory.Handshake{Protocol: "ike", Role: "client", Local: "10.0.0.1:500", Remote: "h-3:500", KexQuantum: quantum,
+		Workload: inventory.Workload{Unit: "strongswan.service"},
+		IKE:      &inventory.IKE{Version: version, Encr: encr, PRF: prf, Integrity: integ, KE: ke, AddKE: addke}}
+}
+
+func TestQUICAndIKE(t *testing.T) {
+	quic := tlsHS("client", "browser", "TLSv1.3", "x25519", "TLS_AES_128_GCM_SHA256", inventory.QuantumVulnerable, false)
+	quic.Protocol = "quic"
+	if got := ids(evaluate(t, "pqc-readiness", FromHandshake(quic))); !slices.Equal(got, []string{"tls-kex-classical"}) {
+		t.Errorf("classical QUIC: %v", got)
+	}
+	if got := ids(evaluate(t, "cnsa-2.0", FromHandshake(quic))); !slices.Contains(got, "tls-hash-not-sha384") || !slices.Contains(got, "cipher-not-aes256") {
+		t.Errorf("QUIC under CNSA: %v", got)
+	}
+
+	classical := FromHandshake(ikeHS("IKEv2", "aes-gcm-16-256", "hmac-sha2-384", "", "ecp384", nil, inventory.QuantumVulnerable))
+	hybrid := FromHandshake(ikeHS("IKEv2", "aes-gcm-16-256", "hmac-sha2-384", "", "ecp384", []string{"ml-kem-1024"}, inventory.QuantumHybrid))
+	ppk := FromHandshake(ikeHS("IKEv2", "aes-gcm-16-256", "hmac-sha2-384", "", "ecp384", nil, inventory.QuantumPSK))
+	if hybrid.Fields["kex"] != "ecp384+ml-kem-1024" {
+		t.Errorf("IKE kex fact: %q", hybrid.Fields["kex"])
+	}
+	if got := ids(evaluate(t, "pqc-readiness", classical)); !slices.Equal(got, []string{"ike-kex-classical"}) {
+		t.Errorf("classical IKE: %v", got)
+	}
+	if got := evaluate(t, "pqc-readiness", hybrid); len(got) != 0 {
+		t.Errorf("hybrid IKE: %v", ids(got))
+	}
+	if got := ids(evaluate(t, "pqc-readiness", ppk)); !slices.Equal(got, []string{"ike-pre-shared-key-only"}) {
+		t.Errorf("PPK IKE: %v", got)
+	}
+	// Good IKE is clean under hygiene and, with ML-KEM-1024, under CNSA.
+	if got := evaluate(t, "baseline-hygiene", classical, hybrid); len(got) != 0 {
+		t.Errorf("clean IKE under hygiene: %v", ids(got))
+	}
+	if got := evaluate(t, "cnsa-2.0", hybrid); len(got) != 0 {
+		t.Errorf("ML-KEM-1024 IKE under CNSA: %v", ids(got))
+	}
+	if got := ids(evaluate(t, "cnsa-2.0", classical)); !slices.Equal(got, []string{"kex-not-mlkem1024"}) {
+		t.Errorf("classical IKE under CNSA: %v", got)
+	}
+
+	weak := FromHandshake(ikeHS("IKEv2", "3des", "hmac-sha1", "hmac-md5-96", "modp1024", nil, inventory.QuantumVulnerable))
+	v1 := FromHandshake(ikeHS("IKEv1", "", "", "", "", nil, inventory.QuantumUnknown))
+	want := []string{"ike-v1", "ike-weak-encryption", "ike-weak-integrity", "ike-weak-key-exchange", "ike-weak-prf-or-integrity"}
+	if got := ids(evaluate(t, "baseline-hygiene", weak, v1)); !slices.Equal(got, want) {
+		t.Errorf("weak IKE: %v", got)
+	}
+	if got := ids(evaluate(t, "pqc-readiness", v1)); !slices.Equal(got, []string{"ikev1-blocks-pq"}) {
+		t.Errorf("IKEv1 readiness: %v", got)
+	}
+}
+
 func TestParseRejectsMistakes(t *testing.T) {
 	for name, y := range map[string]string{
 		"typo in key":      "name: x\nrules:\n  - {id: a, title: t, severity: high, mtach: {kind: handshake}}",

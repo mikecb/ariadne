@@ -68,6 +68,11 @@ func (s Selector) Match(w inventory.Workload) bool {
 // Options configures a Manager.
 type Options struct {
 	Selectors []Selector
+	// Exclude removes workloads that Selectors would otherwise pick.
+	Exclude []Selector
+	// MaxProcesses bounds how many processes carry probes at once. Each one
+	// costs about two dozen perf events and file descriptors. Default 256.
+	MaxProcesses int
 	// Budget is the share of one CPU a single process may lose to probes
 	// before they are removed from it. Default 0.005 (0.5%).
 	Budget float64
@@ -100,6 +105,46 @@ type Manager struct {
 	over     map[int]bool               // removed for exceeding the budget
 	lastHits map[int]uint64
 	lastPoll time.Time
+	// flavors caches library recognition by file identity: with many
+	// processes selected, almost all of them map the same few files.
+	flavors map[fileID]int
+	capped  bool // the process limit has been reported
+}
+
+type fileID struct {
+	dev, ino uint64
+	size     int64
+}
+
+// raiseFileLimit lifts the open-file soft limit to the hard limit. Probing
+// many processes needs far more descriptors than the usual default of 1024.
+func raiseFileLimit() {
+	var lim syscall.Rlimit
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil && lim.Cur < lim.Max {
+		lim.Cur = lim.Max
+		syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim)
+	}
+}
+
+// flavor is detectFlavor with a cache.
+func (m *Manager) flavor(path string) int {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	id := fileID{size: st.Size()}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		id.dev, id.ino = uint64(sys.Dev), sys.Ino
+	}
+	if f, ok := m.flavors[id]; ok {
+		return f
+	}
+	f := detectFlavor(path)
+	if m.flavors == nil {
+		m.flavors = map[fileID]int{}
+	}
+	m.flavors[id] = f
+	return f
 }
 
 type proc struct {
@@ -114,6 +159,10 @@ func Open(opts Options) (*Manager, error) {
 	if opts.Budget <= 0 {
 		opts.Budget = 0.005
 	}
+	if opts.MaxProcesses <= 0 {
+		opts.MaxProcesses = 256
+	}
+	raiseFileLimit()
 	if opts.Proc == "" {
 		opts.Proc = "/proc"
 	}
@@ -263,8 +312,20 @@ func (m *Manager) rescan(now time.Time) (notices []string) {
 		for _, s := range m.opts.Selectors {
 			matched = matched || s.Match(w)
 		}
+		for _, s := range m.opts.Exclude {
+			matched = matched && !s.Match(w)
+		}
 		if !matched {
 			m.skipped[pid] = now
+			continue
+		}
+		if len(m.procs) >= m.opts.MaxProcesses {
+			// Not marked as skipped: it is picked up when a slot frees.
+			if !m.capped {
+				m.capped = true
+				notices = append(notices, fmt.Sprintf(
+					"OpenSSL probes are attached to %d processes, the limit; operations in other matching processes are not observed", m.opts.MaxProcesses))
+			}
 			continue
 		}
 		p, err := m.attach(pid, w)
@@ -313,7 +374,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	}
 	candidates = append(candidates, filepath.Join(root, "exe"))
 	for _, path := range candidates {
-		flavor := detectFlavor(path)
+		flavor := m.flavor(path)
 		if flavor == 0 {
 			continue
 		}

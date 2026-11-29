@@ -77,10 +77,13 @@ type Source struct {
 	Cgroup string
 	// Attribution is one of the Attribution constants.
 	Attribution string
+	// UDPAttribution reports whether unconnected UDP sockets (QUIC servers,
+	// IKE daemons) can be attributed. Always true with the direct method.
+	UDPAttribution bool
 }
 
 // fallbackProgs are loaded separately, and only where they are needed.
-var fallbackProgs = []string{"own_connect4", "own_connect6", "own_accept4", "own_accept2"}
+var fallbackProgs = []string{"own_connect4", "own_connect6", "own_sendmsg4", "own_sendmsg6", "own_accept4", "own_accept2"}
 
 // FindCgroup2 returns the first cgroup v2 mount point.
 func FindCgroup2() (string, error) {
@@ -124,7 +127,7 @@ func Open(opts Options) (*Source, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
-	s := &Source{opts: opts, Cgroup: opts.CgroupPath, Attribution: AttributionPacket}
+	s := &Source{opts: opts, Cgroup: opts.CgroupPath, Attribution: AttributionPacket, UDPAttribution: true}
 	spec, err := loadWire()
 	if err != nil {
 		return nil, fmt.Errorf("load BPF programs: %w", err)
@@ -192,7 +195,21 @@ func (s *Source) loadFallback(ps *ebpf.ProgramSpec) (*ebpf.Program, error) {
 // kernel allows, and records how far it got. Failing here never fails the
 // source: handshakes are still captured, just without a process.
 func (s *Source) attachFallback(progs map[string]*ebpf.ProgramSpec) {
-	s.Attribution = AttributionNone
+	s.Attribution, s.UDPAttribution = AttributionNone, false
+	senders := 0
+	for name, at := range map[string]ebpf.AttachType{"own_sendmsg4": ebpf.AttachCGroupUDP4Sendmsg, "own_sendmsg6": ebpf.AttachCGroupUDP6Sendmsg} {
+		p, err := s.loadFallback(progs[name])
+		if err != nil {
+			continue
+		}
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: s.Cgroup, Attach: at, Program: p})
+		if err != nil {
+			continue
+		}
+		s.links = append(s.links, l)
+		senders++
+	}
+	s.UDPAttribution = senders == 2
 	connected := 0
 	for name, at := range map[string]ebpf.AttachType{"own_connect4": ebpf.AttachCGroupInet4Connect, "own_connect6": ebpf.AttachCGroupInet6Connect} {
 		p, err := s.loadFallback(progs[name])

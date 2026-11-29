@@ -322,6 +322,44 @@ func TestProbes(t *testing.T) {
 	}
 }
 
+// TestExcludeAndLimit checks the two controls that matter once probing is on
+// by default: leaving a workload out, and bounding how many processes are probed.
+func TestExcludeAndLimit(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	bs := builds(t)
+	if len(bs) == 0 {
+		t.Skip("no openssl binary available")
+	}
+	a, _ := startServer(t, bs[0], t.TempDir())
+	b, _ := startServer(t, bs[0], t.TempDir())
+	selA, _ := ParseSelector(fmt.Sprintf("pid:%d", a.Process.Pid))
+	selB, _ := ParseSelector(fmt.Sprintf("pid:%d", b.Process.Pid))
+
+	m, err := Open(Options{Selectors: []Selector{selA, selB}, Exclude: []Selector{selA}, Budget: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, notices := m.Poll(time.Now()); len(notices) != 0 || m.Probed() != 1 || m.procs[b.Process.Pid] == nil {
+		t.Errorf("exclude: probed %d, notices %v", m.Probed(), notices)
+	}
+	m.Close()
+
+	m, err = Open(Options{Selectors: []Selector{selA, selB}, MaxProcesses: 1, Budget: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	_, notices := m.Poll(time.Now())
+	if m.Probed() != 1 || len(notices) != 1 || !strings.Contains(notices[0], "limit") {
+		t.Errorf("limit: probed %d, notices %v", m.Probed(), notices)
+	}
+	if _, notices := m.Poll(time.Now().Add(time.Second)); len(notices) != 0 {
+		t.Errorf("the limit was reported twice: %v", notices)
+	}
+}
+
 func TestBudget(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")

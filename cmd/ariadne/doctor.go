@@ -108,16 +108,16 @@ func cmdDoctor(args []string) bool {
 			cost.Round(100*time.Nanosecond), (7 * cost).Round(time.Microsecond), (30 * cost).Round(time.Microsecond))
 		switch {
 		case !calibrated && ossl.IsPermission(m.CalibrationErr):
-			line("warn", "OpenSSL probes", "not permitted to attach uprobes; --openssl-probe needs CAP_SYS_ADMIN as well")
+			line("warn", "OpenSSL probes", "not permitted to attach uprobes (CAP_SYS_ADMIN is needed); they will stay off")
 		case !calibrated:
 			line("warn", "OpenSSL probes", "load, but the cost of a hit could not be measured ("+fmt.Sprint(m.CalibrationErr)+")")
 		case cost > 5*time.Microsecond:
-			line("warn", "OpenSSL probes", detail+"; use them on selected workloads only")
+			line("warn", "OpenSSL probes", detail+"; too costly to be on by default here, so they stay off unless you select workloads with --openssl-probe")
 		default:
-			line("ok", "OpenSSL probes", detail)
+			line("ok", "OpenSSL probes", detail+"; on by default")
 		}
 		if runtime.GOARCH != "amd64" {
-			line("warn", "OpenSSL struct layouts", "only checked on amd64; on "+runtime.GOARCH+" treat algorithm names from probes as unverified")
+			line("info", "OpenSSL struct layouts", "on "+runtime.GOARCH+" only one OpenSSL build (Ubuntu 24.04's 3.0.13) has been checked")
 		}
 	}
 	seen := map[string]bool{}

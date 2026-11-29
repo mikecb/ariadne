@@ -131,7 +131,7 @@ func TestTable(t *testing.T) {
 	if strings.Contains(b.String(), "LIBRARY OPERATIONS") {
 		t.Error("library operations section shown although probes were off")
 	}
-	for _, want := range []string{"None observed.", "Nothing in use was found.", "None found."} {
+	for _, want := range []string{"None observed.", "Nothing in use was found.", "None found.", "HANDSHAKES (TLS, QUIC, SSH, IKE)"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("empty report missing %q", want)
 		}

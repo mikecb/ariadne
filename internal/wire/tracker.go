@@ -1,6 +1,9 @@
 package wire
 
 import (
+	"slices"
+	"strings"
+
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -18,14 +21,17 @@ const (
 	DirIngress = 0
 	DirEgress  = 1
 
-	ProtoTLS = 1
-	ProtoSSH = 2
+	ProtoTLS  = 1
+	ProtoSSH  = 2
+	ProtoQUIC = 6
+	ProtoIKE  = 7
 
-	FlagLast   = 1
-	FlagGap    = 2
-	FlagCapped = 4
-	FlagSplit  = 8
-	FlagActive = 16
+	FlagLast     = 1
+	FlagGap      = 2
+	FlagCapped   = 4
+	FlagSplit    = 8
+	FlagActive   = 16
+	FlagUpgraded = 32
 )
 
 // Event is one decoded kernel event: a slice of one direction of one socket.
@@ -59,6 +65,7 @@ type sock struct {
 	local, remote netip.AddrPort
 	dirs          [2]stream
 	active        bool
+	upgraded      bool
 	workload      inventory.Workload
 	resolved      bool
 	firstWall     time.Time
@@ -78,12 +85,23 @@ type Tracker struct {
 
 	socks map[uint64]*sock
 	done  map[uint64]time.Time // recently finished sockets; late events are dropped
+	quics map[dgramKey]*quicConn
+	ikes  map[ikeKey]*ikeConn
 }
 
 // Handle consumes one event.
 func (t *Tracker) Handle(e Event, now time.Time) {
 	if t.socks == nil {
 		t.socks, t.done = map[uint64]*sock{}, map[uint64]time.Time{}
+		t.quics, t.ikes = map[dgramKey]*quicConn{}, map[ikeKey]*ikeConn{}
+	}
+	switch e.Proto {
+	case ProtoQUIC:
+		t.quic(e, now)
+		return
+	case ProtoIKE:
+		t.ike(e, now)
+		return
 	}
 	if _, ok := t.done[e.Cookie]; ok {
 		return
@@ -100,6 +118,7 @@ func (t *Tracker) Handle(e Event, now time.Time) {
 	}
 	s.lastWall = now
 	s.active = s.active || e.Flags&FlagActive != 0
+	s.upgraded = s.upgraded || e.Flags&FlagUpgraded != 0
 	if !s.resolved && e.Dir == DirEgress && e.PID > 0 {
 		s.workload, s.resolved = t.Resolve(e.PID, e.Comm), true
 	}
@@ -129,6 +148,7 @@ func (t *Tracker) Sweep(now time.Time, flush bool) {
 			delete(t.done, c)
 		}
 	}
+	t.sweepDatagrams(now, flush)
 }
 
 func (t *Tracker) finish(cookie uint64, s *sock, now time.Time, timedOut bool) {
@@ -207,9 +227,21 @@ func buildTLS(h *inventory.Handshake, s *sock, eg, in []byte) bool {
 	default:
 		return false
 	}
+	var latency float64
+	if cf != nil && sf != nil && s.dirs[sDir].firstNS > s.dirs[cDir].firstNS {
+		latency = float64(s.dirs[sDir].firstNS-s.dirs[cDir].firstNS) / 1e6
+	}
+	fillTLS(h, cf, sf, latency)
+	h.TLS.Upgraded = s.upgraded
+	return true
+}
+
+// fillTLS records what a client flight and a server flight show. Either may
+// be nil. latencyMS is the time between the two hellos, or zero if unknown.
+func fillTLS(h *inventory.Handshake, cf, sf *tlswire.Flight, latencyMS float64) {
 	t := &inventory.TLS{}
 	h.TLS = t
-	if cf != nil {
+	if cf != nil && len(cf.ClientHellos) > 0 {
 		ch := cf.ClientHellos[0]
 		t.SNI, t.ALPN, t.ClientHelloBytes = ch.ServerName, ch.ALPN, ch.Size
 		t.OfferedVersions = names(ch.SupportedVersions, tlswire.VersionName)
@@ -225,7 +257,7 @@ func buildTLS(h *inventory.Handshake, s *sock, eg, in []byte) bool {
 	}
 	if sf == nil || len(sf.ServerHellos) == 0 {
 		h.Partial = append(h.Partial, "no-server-hello")
-		return true
+		return
 	}
 	// The last ServerHello is the real one; an earlier one is a HelloRetryRequest.
 	sh := sf.ServerHellos[len(sf.ServerHellos)-1]
@@ -274,10 +306,9 @@ func buildTLS(h *inventory.Handshake, s *sock, eg, in []byte) bool {
 		// exchange, both classical.
 		h.KexQuantum = inventory.QuantumVulnerable
 	}
-	if cf != nil && s.dirs[sDir].firstNS > s.dirs[cDir].firstNS {
-		t.HelloLatencyMS = float64(s.dirs[sDir].firstNS-s.dirs[cDir].firstNS) / 1e6
+	if cf != nil {
+		t.HelloLatencyMS = latencyMS
 	}
-	return true
 }
 
 func buildSSH(h *inventory.Handshake, s *sock, eg, in []byte) bool {
@@ -323,6 +354,10 @@ func buildSSH(h *inventory.Handshake, s *sock, eg, in []byte) bool {
 		return true
 	}
 	n := sshwire.Negotiate(c, sv)
+	// Both algorithm lists were read in full, which is all this needs. The
+	// kernel side keeps copying up to its byte cap, so a connection that
+	// closes first looks unfinished to it; that is not a gap in the record.
+	h.Partial = slices.DeleteFunc(h.Partial, func(p string) bool { return strings.HasSuffix(p, "-incomplete") })
 	out.Kex, out.HostKey = n.Kex, n.HostKey
 	out.CipherC2S, out.CipherS2C, out.MACC2S, out.MACS2C = n.CipherC2S, n.CipherS2C, n.MACC2S, n.MACS2C
 	switch {
