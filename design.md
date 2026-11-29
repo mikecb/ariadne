@@ -37,7 +37,7 @@ often, and with whom — not what is merely installed or configured.
 |---|---|
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
-| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libssl`/`libcrypto`) uprobes, opt-in per workload. |
+| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
 | Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
@@ -120,11 +120,22 @@ Principles:
 As built in M3 (`internal/ossl`, `bpf/ossl.bpf.c`). Tested against OpenSSL
 1.1.1w, 3.0.13 (Ubuntu) and 3.5.4 on x86_64.
 
-**Opt-in and per process.** Nothing is probed unless a workload is selected
-(`--openssl-probe unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N |
-all`). Probes are attached to each selected process individually, so no other
-process that maps the same library pays for them. New processes are picked up
-on the poll interval; one that starts and exits within an interval is missed.
+**On by default where cheap, and per process.** Probes were opt-in until CI
+showed a probe hit costing about 1 µs on two machines, against 27–38 µs on
+the development VM. Since the cost differs thirtyfold between hosts, the
+default (`--openssl-probe auto`) measures it at startup: at or below
+`--probe-max-cost` (5 µs) every workload using OpenSSL is probed; above it,
+probes stay off and the report says so. `--openssl-probe none` turns them
+off, `--openssl-probe-exclude` leaves workloads out, and naming workloads
+(`unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N | all`) probes
+them whatever the cost.
+
+Probes are attached to each process individually, so cost is confined to
+probed processes and the budget can remove them from one process without
+affecting others. At most `--probe-max-processes` (256) are probed at once:
+each costs about two dozen perf events and file descriptors. New processes
+are picked up on the poll interval; one that starts and exits within an
+interval is missed.
 
 **What is probed.** Thirteen public-key entry points in libcrypto, entry and
 return: key generation, key agreement, encapsulation and decapsulation,
@@ -295,8 +306,7 @@ As built in M2 (`internal/libscan`):
 - Not detected: Rust TLS stacks (no stable marker), stripped static binaries,
   and libraries loaded and unloaded between scans.
 
-When the opt-in OpenSSL probes arrive (M3) this scan is also how library files
-are found: paths are resolved through `/proc/<pid>/root` so container copies
+The OpenSSL probes find library files the same way: paths are resolved through `/proc/<pid>/root` so container copies
 are included, and probes attach once per inode.
 
 Workload identity: executable path, command name, uid, cgroup path, systemd
@@ -431,18 +441,18 @@ with each source, plus a table in the CBOM exporter).
   host: handshake capture needs `CAP_BPF`, `CAP_NET_ADMIN` and
   `CAP_PERFMON`; attribution needs `CAP_SYS_PTRACE` and
   `CAP_DAC_READ_SEARCH`; OpenSSL probes additionally need `CAP_SYS_ADMIN`
-  (on kernel 6.18; not checked elsewhere). The packaged service runs with
-  the first five only, so enabling probes means granting one more. The
+  (on kernel 6.18; not checked elsewhere). The packaged service holds all
+  six, because probes are on by default; without `CAP_SYS_ADMIN` the probes
+  report "not permitted" and everything else works. The
   agent makes no outbound network connections.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
-  host. Library probes are opt-in (§5.1). For opted-in workloads, per-hit
-  probe cost is measured at startup (and by `doctor`), not assumed: M0 saw
-  26–35 µs on a cloud VM against 1–2 µs in the literature. At that cost the
-  default probe set adds roughly 0.2–1 ms to each handshake. The agent
-  multiplies measured cost by observed hit rate per process and keeps probes
-  within a configured budget (default 0.5% of the process's CPU time),
-  disabling the init set first and the asymmetric set last. The wire and
-  kernel sources do not use uprobes and are unaffected.
+  host. The cost of a probe hit is measured at startup (and by `doctor`),
+  never assumed: 27–38 µs on the development VM, about 1 µs on the CI
+  machines. Probes are on by default only at or below 5 µs (§5.1). Where
+  they are on, the agent multiplies measured cost by each process's hit
+  rate and removes its probes from a process that exceeds the budget
+  (default 0.5% of one CPU). The wire and kernel sources do not use uprobes
+  and are unaffected.
 - Latency numbers include probe overhead, so they are for relative comparison
   (before/after, algorithm A vs B). Where measured per-hit cost is comparable
   to the operation being timed, latency is reported as unreliable.
@@ -499,7 +509,7 @@ with each source, plus a table in the CBOM exporter).
 | M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
 | M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
-| M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
+| M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI passing on three runners. Outstanding: other distributions' OpenSSL builds, kernels older than 6.8, RPM |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
@@ -517,11 +527,13 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    distro builds, and ARM64, is outstanding.
 1a. **Uprobe cost varies thirtyfold between hosts**: 26–35 µs per hit on
    the development VM, about 1 µs on the CI runners. Which is typical of
-   production hosts is unknown, so the agent measures it. Library probes are therefore opt-in, which means
-   v1's default inventory cannot name the TLS 1.3 authentication algorithm or
-   see non-protocol crypto (file encryption, token signing) in userspace.
-   That gap must be stated in every report. Cheaper mechanisms (USDT, a
-   provider shim, newer-kernel uprobe optimisations) are worth a later spike.
+   production hosts is unknown, so the agent measures it and turns probes
+   on by default only where a hit is cheap. On a host where they stay off,
+   the inventory cannot name the TLS 1.3 authentication algorithm or see
+   non-protocol crypto in userspace, and the report says so. Default-on
+   probing has only been exercised on test machines: its effect on a busy
+   host with hundreds of OpenSSL processes is untested, and rests on the
+   per-process budget and the process limit.
 1b. **Kernel function hooks are not available everywhere.** The development
    host refuses fentry and LSM programs. Anything that depends on them
    (kernel allocation events, and any future kernel-side attribution) has to

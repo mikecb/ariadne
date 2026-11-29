@@ -335,12 +335,25 @@ func cmdRun(args []string) error {
 	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental; not available on every host, see \"ariadne doctor\")")
 	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
-	var selectors []ossl.Selector
-	fs.Func("openssl-probe", "probe OpenSSL public-key operations in matching workloads: unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N or all (repeatable; default: none)", func(v string) error {
+	var selectors, excluded []ossl.Selector
+	probeMode := "auto"
+	fs.Func("openssl-probe", "probe OpenSSL public-key operations: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
+		switch v {
+		case "auto", "none":
+			probeMode, selectors = v, nil
+			return nil
+		}
 		s, err := ossl.ParseSelector(v)
-		selectors = append(selectors, s)
+		probeMode, selectors = "explicit", append(selectors, s)
 		return err
 	})
+	fs.Func("openssl-probe-exclude", "never probe matching workloads; same forms as --openssl-probe (repeatable)", func(v string) error {
+		s, err := ossl.ParseSelector(v)
+		excluded = append(excluded, s)
+		return err
+	})
+	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
+	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
 	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
 	fs.Parse(args)
@@ -385,28 +398,6 @@ func cmdRun(args []string) error {
 	if st != nil {
 		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
 	}
-	{
-		meta := inventory.Meta{Time: time.Now(), Sources: []string{"wire"}}
-		runID := make([]byte, 8)
-		rand.Read(runID)
-		meta.Run = hex.EncodeToString(runID)
-		meta.Host, _ = os.Hostname()
-		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
-			meta.Kernel = strings.TrimSpace(string(b))
-		}
-		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
-			"libraries": *libs, "openssl-probes": len(selectors) > 0} {
-			if on {
-				meta.Sources = append(meta.Sources, name)
-			}
-		}
-		sort.Strings(meta.Sources)
-		col.meta = meta
-		if out != nil {
-			col.write(out.Meta(meta))
-		}
-	}
-
 	var res attribution.Resolver
 	scanner := libscan.Scanner{Resolve: res.Lookup}
 	// A process is inspected the moment its first handshake bytes are seen:
@@ -451,21 +442,47 @@ func cmdRun(args []string) error {
 		}
 	}
 
+	// OpenSSL probes are on by default where they are cheap. "auto" measures
+	// what a probe hit costs here before deciding; naming workloads, or
+	// "all", is an explicit request and is honoured whatever the cost.
 	var probes *ossl.Manager
-	if len(selectors) > 0 {
-		probes, err = ossl.Open(ossl.Options{Selectors: selectors, Budget: *budget / 100, Resolve: res.Lookup})
-		if err != nil {
-			return fmt.Errorf("OpenSSL probes: %w", err)
+	if probeMode != "none" {
+		sel := selectors
+		if probeMode == "auto" {
+			all, _ := ossl.ParseSelector("all")
+			sel = []ossl.Selector{all}
 		}
+		m, err := ossl.Open(ossl.Options{Selectors: sel, Exclude: excluded, Budget: *budget / 100,
+			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup})
+		switch {
+		case err != nil && probeMode == "explicit":
+			return fmt.Errorf("OpenSSL probes: %w", err)
+		case err != nil:
+			col.notice("operations inside OpenSSL: probes could not be loaded (%v)", err)
+		case !m.Calibrated && ossl.IsPermission(m.CalibrationErr):
+			m.Close()
+			col.notice("operations inside OpenSSL: not permitted to attach probes (CAP_SYS_ADMIN is needed)")
+		case probeMode == "auto" && !m.Calibrated:
+			m.Close()
+			col.notice("operations inside OpenSSL: probes are off because their cost could not be measured here (%v); --openssl-probe all turns them on regardless", m.CalibrationErr)
+		case probeMode == "auto" && m.HitCost > *probeMaxCost:
+			m.Close()
+			col.notice("operations inside OpenSSL: probes are off because one probe hit costs about %s on this host, above the %s limit for turning them on unasked; select workloads with --openssl-probe, or raise --probe-max-cost",
+				m.HitCost.Round(time.Microsecond), *probeMaxCost)
+		default:
+			probes = m
+		}
+	}
+	if probes != nil {
 		defer probes.Close()
 		col.probes = true
 		if !probes.LayoutsChecked {
-			col.notice("OpenSSL probe results on this architecture are unverified: the struct layouts they depend on were only checked on amd64")
+			col.notice("OpenSSL probe results on this architecture are less thoroughly checked than on amd64: only one OpenSSL build was tested")
 		}
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}
-		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes enabled; one probe hit costs about %s on this host\n", probes.HitCost.Round(time.Microsecond))
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
 		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
 		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying OpenSSL probes.")
 		hitCost.Set(probes.HitCost.Seconds())
@@ -475,6 +492,30 @@ func cmdRun(args []string) error {
 			col.mu.Unlock()
 			probed.Set(float64(n))
 		})
+	}
+
+	// The capture description comes last in setup, once it is known which
+	// sources are really on, and first in the file.
+	{
+		meta := inventory.Meta{Time: time.Now(), Sources: []string{"wire"}}
+		runID := make([]byte, 8)
+		rand.Read(runID)
+		meta.Run = hex.EncodeToString(runID)
+		meta.Host, _ = os.Hostname()
+		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			meta.Kernel = strings.TrimSpace(string(b))
+		}
+		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
+			"libraries": *libs, "openssl-probes": probes != nil} {
+			if on {
+				meta.Sources = append(meta.Sources, name)
+			}
+		}
+		sort.Strings(meta.Sources)
+		col.meta = meta
+		if out != nil {
+			col.write(out.Meta(meta))
+		}
 	}
 
 	if *metricsAddr != "" {

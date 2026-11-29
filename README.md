@@ -6,8 +6,7 @@ performance visibility. See [design.md](design.md).
 
 **Status: all five milestones built; tested on four machines.** Ariadne inventories TLS and SSH handshakes seen
 on the wire, cryptography in use inside the kernel, which crypto libraries
-running processes have loaded, and, for workloads you opt in, public-key
-operations inside OpenSSL. It checks a capture against policy profiles and
+running processes have loaded, and public-key operations inside OpenSSL. It checks a capture against policy profiles and
 exports a CycloneDX CBOM. It was developed on one x86_64 VM (kernel 6.18,
 Ubuntu 24.04), and CI runs the full suite, including the tests that load the
 eBPF programs, on Ubuntu 22.04 (kernel 6.8) and 24.04 on x86_64 and on
@@ -38,7 +37,7 @@ And as a statement of what it cannot see into: which workloads have OpenSSL,
 GnuTLS, NSS, a JVM, Go's crypto, a statically linked TLS library and so on
 loaded.
 
-For workloads you opt in with `--openssl-probe`, inside OpenSSL 1.1 and 3:
+Inside OpenSSL 1.1 and 3, on by default where it is cheap (see below):
 
 - key generation, key agreement, KEM, signing and verification, by algorithm,
   with counts and latency. This is how TLS 1.3 authentication algorithms and
@@ -62,31 +61,26 @@ bin/ariadne report capture.jsonl                  # summarise a capture
 Remote addresses are hashed by default (`--peers full|hashed|none`).
 `--metrics-addr 127.0.0.1:9477` serves Prometheus metrics.
 
+### OpenSSL probes
+
+Probing has a cost per probed call that depends heavily on the host: about
+1 µs on the machines CI runs on, about 30 µs on the VM this was developed
+on. So the default (`--openssl-probe auto`) measures it at startup:
+
+- at or under 5 µs (`--probe-max-cost`), every workload using OpenSSL is
+  probed;
+- above that, probes stay off and the report says why.
+
 ```
-sudo bin/ariadne run --openssl-probe unit:nginx.service --duration 10m
+sudo bin/ariadne doctor                                        # shows the measured cost and the decision
+sudo bin/ariadne run --openssl-probe-exclude unit:db.service   # leave a workload out
+sudo bin/ariadne run --openssl-probe none                      # off
+sudo bin/ariadne run --openssl-probe unit:nginx.service        # these workloads, whatever the cost
 ```
 
-Check a capture, and export it:
-
-```
-bin/ariadne report --policy pqc-readiness capture.jsonl
-bin/ariadne report --format cbom capture.jsonl > cbom.json
-
-bin/ariadne verify --policy baseline-hygiene --fail-on high capture.jsonl
-bin/ariadne verify capture.jsonl \
-    --expect 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service'
-```
-
-`verify` exits 0 on pass, 1 on fail and 2 if it could not check, so it can
-gate a rollout. A failed expectation lists who did not meet it. Built-in
-profiles are `pqc-readiness`, `baseline-hygiene` and `cnsa-2.0`; pass a file
-path to use your own, and `ariadne verify --fields` lists what rules can
-match on.
-
-OpenSSL probes are off unless you select workloads, because they are not
-free: between about 1 µs and 30 µs per probed call on the machines tried so
-far. Ariadne measures that cost at startup and removes its probes from any process where they exceed
-`--probe-budget` (default 0.5% of one CPU).
+Whatever the mode, probes are removed from any process where they cost more
+than `--probe-budget` (default 0.5% of one CPU), and at most
+`--probe-max-processes` (default 256) are probed at once.
 
 Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_PERFMON`; attributing connections to other users'
@@ -106,9 +100,9 @@ sudo ariadne report --since 24h /var/lib/ariadne/captures
 The service keeps one capture file per day in `/var/lib/ariadne/captures`
 and deletes them after seven days (`--retention`). Options go in
 `/etc/ariadne/ariadne.env`. `report` and `verify` take that directory
-wherever they take a file. The service runs with the five capture
-capabilities only; the env file explains how to grant the sixth if you turn
-on OpenSSL probes. The package installs and removes cleanly, but the service
+wherever they take a file. The service holds six capabilities; the sixth,
+`CAP_SYS_ADMIN`, is only for the OpenSSL probes, and the env file explains
+how to drop it. The package installs and removes cleanly, but the service
 itself has not yet been run under systemd.
 
 ## Limits you should know

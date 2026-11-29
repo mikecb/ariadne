@@ -17,10 +17,14 @@ StateDirectoryMode=0700
 # Runs as root with only the capabilities it needs:
 #   CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN   load and attach the capture programs
 #   CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH   read other processes' /proc entries
-# --openssl-probe additionally needs CAP_SYS_ADMIN; see /etc/ariadne/ariadne.env.
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+#   CAP_SYS_ADMIN                         attach the OpenSSL probes
+# To run without CAP_SYS_ADMIN, remove it in a drop-in; the OpenSSL probes
+# then stay off and everything else works. See /etc/ariadne/ariadne.env.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 NoNewPrivileges=yes
 LimitMEMLOCK=infinity
+# About two dozen descriptors per probed process.
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
