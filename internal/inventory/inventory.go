@@ -3,6 +3,7 @@
 package inventory
 
 import (
+	"math"
 	"path/filepath"
 	"time"
 )
@@ -185,10 +186,56 @@ type LibraryOp struct {
 // Meta describes the capture a file came from. It is written once at the
 // start of every capture.
 type Meta struct {
-	Time   time.Time `json:"time"`
-	Host   string    `json:"host"`
-	Kernel string    `json:"kernel,omitempty"`
+	Time time.Time `json:"time"`
+	// Run identifies one run of the agent. Cumulative records (library
+	// operations) restart from zero in each run, so readers total them per
+	// run before adding runs together.
+	Run    string `json:"run,omitempty"`
+	Host   string `json:"host"`
+	Kernel string `json:"kernel,omitempty"`
 	// Sources lists what was switched on, so a reader knows what an absence
 	// means: wire, kernel, ipsec, libraries, openssl-probes, kernel-events.
 	Sources []string `json:"sources,omitempty"`
+}
+
+// Log2Quantile returns the upper bound, in microseconds, of the log2
+// nanosecond bucket that contains the q-th quantile of total observations.
+func Log2Quantile(hist []uint64, total uint64, q float64) float64 {
+	want := uint64(math.Ceil(q * float64(total)))
+	var cum uint64
+	for i, n := range hist {
+		cum += n
+		if cum >= want && n > 0 {
+			return math.Round(math.Ldexp(1, i+1)/1e3*10) / 10
+		}
+	}
+	return 0
+}
+
+// Merge adds another record for the same workload, operation and algorithm,
+// for example from an earlier run of the agent.
+func (o LibraryOp) Merge(p LibraryOp) LibraryOp {
+	total := o.Count + p.Count
+	if total == 0 {
+		return o
+	}
+	wo, wp := float64(o.Count)/float64(total), float64(p.Count)/float64(total)
+	o.MeanMicros = math.Round((o.MeanMicros*wo+p.MeanMicros*wp)*10) / 10
+	o.ProbeOverheadMicros = math.Round((o.ProbeOverheadMicros*wo+p.ProbeOverheadMicros*wp)*10) / 10
+	hist := make([]uint64, max(len(o.Log2NS), len(p.Log2NS)))
+	for i := range hist {
+		if i < len(o.Log2NS) {
+			hist[i] += o.Log2NS[i]
+		}
+		if i < len(p.Log2NS) {
+			hist[i] += p.Log2NS[i]
+		}
+	}
+	o.Log2NS, o.Count = hist, total
+	o.P50Micros, o.P99Micros = Log2Quantile(hist, total, 0.50), Log2Quantile(hist, total, 0.99)
+	o.LatencyReliable = o.MeanMicros >= 5*o.ProbeOverheadMicros
+	if !p.Time.IsZero() && (o.Time.IsZero() || p.Time.Before(o.Time)) {
+		o.Time = p.Time
+	}
+	return o
 }

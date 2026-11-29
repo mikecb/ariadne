@@ -82,13 +82,13 @@ func TestClassify(t *testing.T) {
 func TestQuantile(t *testing.T) {
 	h := make([]uint64, 32)
 	h[10], h[20] = 99, 1 // 99 ops near 1-2 µs, one near 1-2 ms
-	if got := quantile(h, 100, 0.5); got != 2 {
+	if got := inventory.Log2Quantile(h, 100, 0.5); got != 2 {
 		t.Errorf("p50 = %v, want 2 (µs)", got)
 	}
-	if got := quantile(h, 100, 0.99); got != 2 {
+	if got := inventory.Log2Quantile(h, 100, 0.99); got != 2 {
 		t.Errorf("p99 = %v, want 2", got)
 	}
-	if got := quantile(h, 100, 1); got != 2097.2 {
+	if got := inventory.Log2Quantile(h, 100, 1); got != 2097.2 {
 		t.Errorf("p100 = %v", got)
 	}
 }

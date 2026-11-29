@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,18 +30,25 @@ import (
 	"github.com/mikecb/ariadne/internal/metrics"
 	"github.com/mikecb/ariadne/internal/ossl"
 	"github.com/mikecb/ariadne/internal/policy"
+	"github.com/mikecb/ariadne/internal/store"
 	"github.com/mikecb/ariadne/internal/wire"
 )
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 const usage = `ariadne observes the cryptography actually used on this host.
 
 Usage:
   ariadne run [flags] [-- command [args...]]   capture until interrupted, for a duration,
                                                or while a command runs
-  ariadne report [flags] FILE.jsonl            summarise a capture written by "run --jsonl",
-                                               as a table or a CycloneDX CBOM
-  ariadne verify [flags] FILE.jsonl            check a capture against policy profiles and
+  ariadne report [flags] CAPTURE               summarise a capture as a table or a CycloneDX CBOM
+  ariadne verify [flags] CAPTURE               check a capture against policy profiles and
                                                expectations; exits 1 if it does not pass
+  ariadne doctor                               check what this host supports and what probes cost
+  ariadne version
+
+CAPTURE is a file written by "run --jsonl" or a directory written by "run --store".
 
 Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
 and CAP_NET_ADMIN) and a cgroup v2 mount.
@@ -75,6 +83,12 @@ func main() {
 		if !passed {
 			os.Exit(1)
 		}
+	case "doctor":
+		if !cmdDoctor(os.Args[2:]) {
+			os.Exit(1)
+		}
+	case "version", "--version":
+		fmt.Println("ariadne", version)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -100,6 +114,7 @@ type collector struct {
 	libs    map[string]inventory.Library
 	libOps  map[string]inventory.LibraryOp
 	probes  bool
+	meta    inventory.Meta
 	notices map[string]bool // problems worth stating on the report, deduplicated
 
 	mHandshakes, mLatency, mHelloBytes, mKernel, mLibs, mOps, mOpSeconds *metrics.Metric
@@ -130,6 +145,25 @@ func newCollector(red *inventory.Redactor, out *export.JSONL, reg *metrics.Regis
 func (c *collector) write(err error) {
 	if err != nil && c.writeErr == nil {
 		c.writeErr = err
+	}
+}
+
+// reemit writes everything a reader needs to interpret a capture file on its
+// own: the capture description and the current cumulative records. It is
+// called, with the lock held, when the store starts a new day's file.
+func (c *collector) reemit() {
+	if c.out == nil {
+		return
+	}
+	c.write(c.out.Meta(c.meta))
+	for _, k := range c.kernel {
+		c.write(c.out.Kernel(k))
+	}
+	for _, l := range c.libs {
+		c.write(c.out.Library(l))
+	}
+	for _, o := range c.libOps {
+		c.write(c.out.LibraryOp(o))
 	}
 }
 
@@ -289,6 +323,8 @@ func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	duration := fs.Duration("duration", 0, "stop after this long (default: until interrupted or the command exits)")
 	jsonl := fs.String("jsonl", "", "write one JSON object per observation to this file (\"-\" for stdout)")
+	storeDir := fs.String("store", "", "keep captures in this directory, one file per day, deleting old ones (for running as a service)")
+	retention := fs.Duration("retention", 7*24*time.Hour, "with --store, delete capture files older than this (0 keeps everything)")
 	peers := fs.String("peers", inventory.PeersHashed, "remote addresses: full, hashed or none")
 	stateDir := fs.String("state-dir", "/var/lib/ariadne", "directory for the address-hashing salt")
 	cgroup := fs.String("cgroup", "", "cgroup v2 directory to attach to (default: the cgroup v2 mount)")
@@ -318,7 +354,19 @@ func cmdRun(args []string) error {
 	}
 
 	var out *export.JSONL
+	var st *store.Store
 	table := io.Writer(os.Stdout)
+	if *storeDir != "" && *jsonl != "" {
+		return errors.New("use either --jsonl or --store, not both")
+	}
+	if *storeDir != "" {
+		st, err = store.Open(*storeDir, *retention)
+		if err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+		defer st.Close()
+		out = export.NewJSONL(st)
+	}
 	switch *jsonl {
 	case "":
 	case "-":
@@ -334,8 +382,14 @@ func cmdRun(args []string) error {
 
 	var reg metrics.Registry
 	col := newCollector(red, out, &reg)
-	if out != nil {
+	if st != nil {
+		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
+	}
+	{
 		meta := inventory.Meta{Time: time.Now(), Sources: []string{"wire"}}
+		runID := make([]byte, 8)
+		rand.Read(runID)
+		meta.Run = hex.EncodeToString(runID)
 		meta.Host, _ = os.Hostname()
 		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 			meta.Kernel = strings.TrimSpace(string(b))
@@ -347,7 +401,10 @@ func cmdRun(args []string) error {
 			}
 		}
 		sort.Strings(meta.Sources)
-		col.write(out.Meta(meta))
+		col.meta = meta
+		if out != nil {
+			col.write(out.Meta(meta))
+		}
 	}
 
 	var res attribution.Resolver
@@ -504,7 +561,7 @@ func cmdRun(args []string) error {
 	}
 	<-pollDone
 	if col.writeErr != nil {
-		return fmt.Errorf("write %s: %w", *jsonl, col.writeErr)
+		return fmt.Errorf("write capture: %w", col.writeErr)
 	}
 	if !*quiet {
 		if st, err := src.Stats(); err == nil && st.Drops > 0 {
@@ -544,13 +601,14 @@ type capture struct {
 	gaps       []string
 }
 
-func loadCapture(path string) (*capture, error) {
-	f, err := os.Open(path)
+// loadCapture reads a capture file, or every day file of a store directory
+// that can hold records at or after since (zero means everything).
+func loadCapture(path string, since time.Time) (*capture, error) {
+	files, err := store.Files(path, since)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // the file is already redacted
+	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // captures are already redacted
 	var reg metrics.Registry
 	c := &capture{col: newCollector(red, nil, &reg)}
 	var first, last time.Time
@@ -562,39 +620,79 @@ func loadCapture(path string) (*capture, error) {
 			last = t
 		}
 	}
-	// A capture holds several versions of a kernel, library or operation
-	// record as it grows; the collector keeps the fullest of each.
-	skipped, err := export.ReadJSONL(f, export.Handlers{
-		Meta: func(m inventory.Meta) { c.meta = m },
-		Handshake: func(h inventory.Handshake) {
-			span(h.Time)
-			c.handshakes = append(c.handshakes, h)
-			c.col.handshake(h)
-		},
-		Kernel: func(k inventory.KernelUse) {
-			span(k.Time)
-			if prev, ok := c.col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
-				c.col.kernel[kcrypto.Key(k)] = k
-			}
-		},
-		Library: func(l inventory.Library) { span(l.Time); c.col.libraries([]inventory.Library{l}, false) },
-		LibraryOp: func(o inventory.LibraryOp) {
-			span(o.Time)
+	// Library operation counts are cumulative within one run of the agent and
+	// are rewritten as they grow: keep the largest per run, then add runs.
+	run := ""
+	opsByRun := map[string]map[string]inventory.LibraryOp{}
+	skipped := 0
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		n, err := export.ReadJSONL(f, export.Handlers{
+			Meta: func(m inventory.Meta) { c.meta, run = m, m.Run },
+			Handshake: func(h inventory.Handshake) {
+				if h.Time.Before(since) {
+					return
+				}
+				span(h.Time)
+				c.handshakes = append(c.handshakes, h)
+				c.col.handshake(h)
+			},
+			// Kernel and library records describe state, which is rewritten
+			// as it changes; the collector keeps the fullest of each.
+			Kernel: func(k inventory.KernelUse) {
+				span(k.Time)
+				if prev, ok := c.col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
+					c.col.kernel[kcrypto.Key(k)] = k
+				}
+			},
+			Library: func(l inventory.Library) { span(l.Time); c.col.libraries([]inventory.Library{l}, false) },
+			LibraryOp: func(o inventory.LibraryOp) {
+				span(o.Time)
+				if opsByRun[run] == nil {
+					opsByRun[run] = map[string]inventory.LibraryOp{}
+				}
+				if prev, ok := opsByRun[run][libOpKey(o)]; !ok || o.Count >= prev.Count {
+					opsByRun[run][libOpKey(o)] = o
+				}
+			},
+		})
+		f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		skipped += n
+	}
+	for _, ops := range opsByRun {
+		for k, o := range ops {
 			c.col.probes = true
-			c.col.libraryOps([]inventory.LibraryOp{o})
-		},
-	})
-	if err != nil {
-		return nil, err
+			if prev, ok := c.col.libOps[k]; ok {
+				o = prev.Merge(o)
+			}
+			c.col.libOps[k] = o
+		}
 	}
 	if !first.IsZero() {
 		c.window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
 	}
 	c.gaps = coverageGaps
+	if len(opsByRun) > 0 && !since.IsZero() {
+		c.gaps = append([]string{"library operation counts are totals since each agent start, not just since the requested time"}, c.gaps...)
+	}
 	if skipped > 0 {
 		c.gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, path)}, c.gaps...)
 	}
 	return c, nil
+}
+
+// sinceFlag turns "--since 24h" into a point in time; zero means no limit.
+func sinceFlag(d time.Duration) time.Time {
+	if d <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(-d)
 }
 
 // evaluate runs every observation in the capture through the profiles.
@@ -635,17 +733,18 @@ func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 func cmdReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	format := fs.String("format", "table", "output format: table or cbom (CycloneDX 1.6 JSON)")
+	since := fs.Duration("since", 0, "only handshakes from the last DURATION, e.g. 24h (default: everything)")
 	var policies listFlag
 	fs.Var(&policies, "policy", "also list findings for this profile: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return errors.New("usage: ariadne report [--format table|cbom] [--policy NAME] FILE.jsonl")
+		return errors.New("usage: ariadne report [--format table|cbom] [--policy NAME] [--since DURATION] CAPTURE")
 	}
 	profiles, err := loadProfiles(policies)
 	if err != nil {
 		return err
 	}
-	c, err := loadCapture(fs.Arg(0))
+	c, err := loadCapture(fs.Arg(0), sinceFlag(*since))
 	if err != nil {
 		return err
 	}
@@ -675,6 +774,7 @@ func cmdVerify(args []string) (passed bool, err error) {
 	fs.Var(&policies, "policy", "profile to evaluate: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
 	fs.Var(&expects, "expect", "expectation, e.g. 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service' (repeatable)")
 	failOn := fs.String("fail-on", "high", "fail when a finding has this severity or worse: info, low, medium, high, critical")
+	since := fs.Duration("since", 0, "only handshakes from the last DURATION, e.g. 24h (default: everything)")
 	fields := fs.Bool("fields", false, "list the fields rules and expectations can use, then exit")
 	fs.Parse(args)
 	if *fields {
@@ -687,7 +787,7 @@ func cmdVerify(args []string) (passed bool, err error) {
 		return true, nil
 	}
 	if fs.NArg() != 1 || len(policies)+len(expects) == 0 {
-		return false, errors.New("usage: ariadne verify [--policy NAME]... [--expect EXPR]... [--fail-on SEVERITY] FILE.jsonl (at least one --policy or --expect)")
+		return false, errors.New("usage: ariadne verify [--policy NAME]... [--expect EXPR]... [--fail-on SEVERITY] [--since DURATION] CAPTURE (at least one --policy or --expect)")
 	}
 	threshold := policy.SeverityRank(*failOn)
 	if threshold < 0 {
@@ -705,7 +805,7 @@ func cmdVerify(args []string) (passed bool, err error) {
 		}
 		exps = append(exps, e)
 	}
-	c, err := loadCapture(fs.Arg(0))
+	c, err := loadCapture(fs.Arg(0), sinceFlag(*since))
 	if err != nil {
 		return false, err
 	}

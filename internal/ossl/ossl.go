@@ -352,6 +352,10 @@ func closeAll(ls []link.Link) {
 	}
 }
 
+// Layout names the struct layout family the probes would use for a libcrypto
+// file ("1.1" or "3"), or "" if the file is not an OpenSSL they support.
+func Layout(path string) string { return layouts[detectFlavor(path)].name }
+
 // detectFlavor reports 3 for an OpenSSL 3 libcrypto, 1 for 1.1, 0 otherwise.
 // BoringSSL and AWS-LC share function names but not struct layouts, so they
 // are refused.
@@ -461,7 +465,7 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		out = append(out, inventory.LibraryOp{
 			Time: now, Workload: a.w, Library: "openssl", Layout: mk.layout, Op: mk.op, Algorithm: mk.alg,
 			Quantum: a.quantum, Count: a.count, MeanMicros: round(mean),
-			P50Micros: quantile(a.hist[:], a.count, 0.50), P99Micros: quantile(a.hist[:], a.count, 0.99),
+			P50Micros: inventory.Log2Quantile(a.hist[:], a.count, 0.50), P99Micros: inventory.Log2Quantile(a.hist[:], a.count, 0.99),
 			ProbeOverheadMicros: round(overhead), LatencyReliable: mean >= 5*overhead,
 			Log2NS: trim(a.hist[:]),
 		})
@@ -477,20 +481,6 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		return x.Algorithm < y.Algorithm
 	})
 	return out, nil
-}
-
-// quantile returns the upper bound, in microseconds, of the log2 bucket that
-// contains the q-th quantile.
-func quantile(hist []uint64, total uint64, q float64) float64 {
-	want := uint64(math.Ceil(q * float64(total)))
-	var cum uint64
-	for i, n := range hist {
-		cum += n
-		if cum >= want && n > 0 {
-			return round(math.Ldexp(1, i+1) / 1e3)
-		}
-	}
-	return 0
 }
 
 func trim(h []uint64) []uint64 {
