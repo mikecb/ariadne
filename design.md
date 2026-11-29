@@ -1,10 +1,10 @@
 # Ariadne — Design
 
-Status: draft v0.7 (2026-11-29). M0 to M4 are done. M5 is partly done: the
-store, `doctor`, packaging and ARM64 builds exist; testing on other kernels,
-other distributions' OpenSSL builds and real ARM64 hardware does not. M0
-changed several decisions; see `spike/RESULTS.md`. §5, §6 and §8 to §11
-describe what was built.
+Status: draft v0.8 (2026-11-29). M0 to M5 are built, and CI passes on
+Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64). Outstanding:
+other distributions and their OpenSSL builds, kernels older than 6.8, an
+RPM, and any run against production workloads. M0 changed several decisions;
+see `spike/RESULTS.md`. §5, §6 and §8 to §11 describe what was built.
 
 ## 1. Goal
 
@@ -250,7 +250,7 @@ AF_XDP).
 
 As built in M2. The original plan relied on hooking kernel functions. The
 development host refuses fentry and LSM programs and has no kprobes, so that
-path could not be run at all; the primary mechanism is now one that needs no
+path could not run there (it does in CI); the primary mechanism is now one that needs no
 BPF.
 
 | Area | How | Tested against |
@@ -260,7 +260,7 @@ BPF.
 | WireGuard | sysfs `DEVTYPE=wireguard`; fixed algorithm suite, classical key agreement | Fixtures only |
 | dm-crypt | sysfs for the mapping, then the LUKS1/LUKS2 header on the backing device for cipher, key size and KDF | Headers created by `cryptsetup`, checked against `luksDump`; sysfs layout from fixtures |
 | FIPS mode | `/proc/sys/crypto/fips_enabled` | Fixtures only |
-| Allocation events | fentry on `crypto_alloc_*` and subsystem marker functions (kTLS, AF_ALG, ...), counted in-kernel by algorithm and task. Opt-in (`--kernel-events`) | **Never run**: the program type cannot be loaded on the development host. Only the refusal path is tested |
+| Allocation events | fentry on `crypto_alloc_*` and subsystem marker functions (kTLS, AF_ALG, ...), counted in-kernel by algorithm and task. Opt-in (`--kernel-events`) | CI on kernels 6.8 and 7.0: the hooks attach and a certificate verification shows up as an RSA allocation. Refused on the development VM. No real workload |
 
 Consequences and limits:
 
@@ -455,19 +455,29 @@ with each source, plus a table in the CBOM exporter).
 ## 11. Platform, build and packaging
 
 - **Tested:** developed on x86_64, kernel 6.18, Ubuntu 24.04, in one cloud
-  VM. CI (see below) adds GitHub-hosted runners: Ubuntu 22.04 and 24.04 on
-  x86_64 and Ubuntu 24.04 on ARM64. See the pull request for what passes
-  where.
-- **Builds, never run:** ARM64. The wire and kernel programs are
-  architecture-independent. The OpenSSL probe program is built per
-  architecture and its ARM64 object reads the right argument registers, but
-  it has not executed on ARM64, and the OpenSSL struct offsets are unchecked
-  there; the agent says so when probes are enabled on ARM64.
+  VM. CI runs the whole suite, including the root tests that load the BPF
+  programs, on GitHub-hosted runners:
+
+  | Machine | Kernel | Attribution | Probe hit | Kernel events |
+  |---|---|---|---|---|
+  | Ubuntu 22.04, x86_64 | 6.8 | connect/accept hooks | ~1.4 µs | attach |
+  | Ubuntu 24.04, x86_64 | 7.0 | not recorded | not recorded | not recorded |
+  | Ubuntu 24.04, ARM64 | 7.0 | not recorded | ~1 µs | attach |
+  | Development VM, x86_64 | 6.18 | direct | 27–38 µs | refused |
+
+  The first CI run found that the capture program did not load on kernel
+  6.8 (§5.2), which is now fixed and tested there. Not tried: RHEL-family
+  and Debian systems, kernels older than 6.8, real server software, and any
+  production load.
+- **ARM64:** capture, kernel crypto and the OpenSSL probes pass their tests
+  on the ARM64 runner, against Ubuntu 24.04's OpenSSL 3.0.13. The 1.1 layout
+  is unchecked on ARM64, and the agent still labels probe results there as
+  unverified.
 - **Requires:** BTF and a cgroup v2 mount. There is no TC fallback and no
   kprobe fallback for kernel events. The minimum kernel version is unknown;
   the features used suggest 5.8 or later for capture.
-- **OpenSSL builds checked:** 1.1.1w and 3.5.4 built from source, and
-  Ubuntu 24.04's 3.0.13. Libraries are recognised by soname
+- **OpenSSL builds checked:** 1.1.1w and 3.5.4 built from source, Ubuntu
+  24.04's 3.0.13 (x86_64 and ARM64) and Ubuntu 22.04's 3.0.2. Libraries are recognised by soname
   (`libcrypto.so.3`, `libcrypto.so.1.1`); anything else, including a future
   `libcrypto.so.4`, is refused rather than assumed compatible. The probe
   test runs against every build under `ARIADNE_OPENSSL_DIR`.
@@ -479,8 +489,8 @@ with each source, plus a table in the CBOM exporter).
   unit passes `systemd-analyze verify`, but the service has never been
   started under systemd. There is no RPM.
 - **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
-  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner. It has never run.
-  When it does, it is the first test on a second kernel and on ARM64.
+  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner, and builds the
+  packages. It passes.
 
 ## 12. Milestones
 
@@ -491,7 +501,7 @@ with each source, plus a table in the CBOM exporter).
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
 | M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
-| M5 | Partly done. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI workflow. Outstanding: running that CI, other distributions' OpenSSL builds, real ARM64, RPM |
+| M5 | Done except as noted. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI passing on three runners. Outstanding: other distributions' OpenSSL builds, kernels older than 6.8, RPM |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
@@ -505,8 +515,9 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    different layout would produce `unidentified` records (visible) or, if the
    bytes happen to look like a name, a wrong one (not visible). Testing more
    distro builds, and ARM64, is outstanding.
-1a. **Uprobe cost on cloud VMs is 26–35 µs per hit** (M0, one VM type; bare
-   metal not yet measured). Library probes are therefore opt-in, which means
+1a. **Uprobe cost varies thirtyfold between hosts**: 26–35 µs per hit on
+   the development VM, about 1 µs on the CI runners. Which is typical of
+   production hosts is unknown, so the agent measures it. Library probes are therefore opt-in, which means
    v1's default inventory cannot name the TLS 1.3 authentication algorithm or
    see non-protocol crypto (file encryption, token signing) in userspace.
    That gap must be stated in every report. Cheaper mechanisms (USDT, a
@@ -514,7 +525,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 1b. **Kernel function hooks are not available everywhere.** The development
    host refuses fentry and LSM programs. Anything that depends on them
    (kernel allocation events, and any future kernel-side attribution) has to
-   stay optional, and has not been validated on any kernel yet.
+   stay optional. The accept hook used for attribution on older kernels is
+   one such dependency.
 2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record

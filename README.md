@@ -4,13 +4,15 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: all five milestones built; tested on one machine.** Ariadne inventories TLS and SSH handshakes seen
+**Status: all five milestones built; tested on four machines.** Ariadne inventories TLS and SSH handshakes seen
 on the wire, cryptography in use inside the kernel, which crypto libraries
 running processes have loaded, and, for workloads you opt in, public-key
 operations inside OpenSSL. It checks a capture against policy profiles and
-exports a CycloneDX CBOM. Everything has been developed and tested on a
-single x86_64 VM (kernel 6.18, Ubuntu 24.04); other kernels, other
-distributions and ARM64 are untested.
+exports a CycloneDX CBOM. It was developed on one x86_64 VM (kernel 6.18,
+Ubuntu 24.04), and CI runs the full suite, including the tests that load the
+eBPF programs, on Ubuntu 22.04 (kernel 6.8) and 24.04 on x86_64 and on
+Ubuntu 24.04 on ARM64. Nothing else has been tried: no RHEL-family or Debian
+systems, no kernel older than 6.8, and no production workload.
 
 ## What it does today
 
@@ -82,8 +84,8 @@ path to use your own, and `ariadne verify --fields` lists what rules can
 match on.
 
 OpenSSL probes are off unless you select workloads, because they are not
-free: about 30 µs per probed call on a cloud VM. Ariadne measures that cost at
-startup and removes its probes from any process where they exceed
+free: between about 1 µs and 30 µs per probed call on the machines tried so
+far. Ariadne measures that cost at startup and removes its probes from any process where they exceed
 `--probe-budget` (default 0.5% of one CPU).
 
 Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
@@ -120,13 +122,19 @@ itself has not yet been run under systemd.
   started are not seen.
 - A handshake is attributed to the process that sent its first bytes.
 - OpenSSL probes rely on three private struct offsets, checked on 1.1.1w,
-  3.0.13 and 3.5.4 on x86_64 only. Latency figures include probe overhead,
-  which on a VM is larger than most classical operations; the report marks
-  those. Symmetric ciphers, digests and key sizes are not reported.
+  3.0.2, 3.0.13 and 3.5.4 on x86_64 and on Ubuntu 24.04's build on ARM64.
+  Other distributions' builds are unchecked. Latency figures include probe
+  overhead, which varies a lot by host: about 1 µs per probed call on the
+  CI machines, about 30 µs on the development VM, where it exceeds most
+  classical operations. `ariadne doctor` measures it, and the report marks
+  affected figures. Symmetric ciphers, digests and key sizes are not
+  reported.
+- On kernels before about 6.10 the process behind a connection is recorded
+  when it connects or is accepted, so connections opened before the agent
+  started have no process there.
 - Kernel crypto is polled, so a transform that lives for less than the poll
-  interval is missed. `--kernel-events` hooks allocations instead, but that
-  path has never run on a real kernel: the development host refuses the
-  program type.
+  interval is missed. `--kernel-events` hooks allocations instead; it is
+  experimental, and has only run in CI tests, not against a real workload.
 - IPsec, WireGuard and dm-crypt detection is tested against fixtures, not
   live tunnels or volumes.
 - IPsec is off by default, because listing SAs makes the kernel send their

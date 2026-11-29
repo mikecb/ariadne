@@ -332,7 +332,7 @@ func cmdRun(args []string) error {
 	quiet := fs.Bool("quiet", false, "do not print the report")
 	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, WireGuard, dm-crypt)")
 	ipsec := fs.Bool("ipsec", false, "also list IPsec security associations; the kernel returns their keys with the listing, which Ariadne discards but does briefly hold in memory")
-	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental, not yet validated on a live kernel)")
+	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental; not available on every host, see \"ariadne doctor\")")
 	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
 	var selectors []ossl.Selector
