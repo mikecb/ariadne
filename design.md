@@ -35,6 +35,9 @@ often, and with whom — not what is merely installed or configured.
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | OpenSSL (`libssl`/`libcrypto`) uprobes; wire-level TLS and SSH handshakes; kernel crypto. |
 | Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
+| Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
+| Privacy defaults | SNI kept, peer addresses hashed. |
+| Retention | 7 days by default, configurable. |
 | Performance scope | Operation counts, latency histograms for asymmetric operations, handshake duration and handshake size. No CPU profiling. |
 
 ## 3. Background
@@ -259,7 +262,7 @@ negotiated a classical group and whether they offered a PQ one.
   `ariadne_tls_handshake_bytes`, plus agent self-metrics. Labels are bounded:
   workload, algorithm, role — never peer address or SNI.
 - State: SQLite (pure-Go driver, keeps the binary static) under
-  `/var/lib/ariadne`, with configurable retention.
+  `/var/lib/ariadne`. Retention defaults to 7 days and is configurable.
 
 CBOM mapping: algorithms and protocols become `cryptographic-asset`
 components; workloads become components that depend on them; runtime evidence
@@ -322,9 +325,6 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    measurement in M0 before promising absolute numbers.
 5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
    the final IR 8547, CNSA 2.0 and current OMB guidance.
-6. Open: licence (BPF C must be GPL-compatible; Apache-2.0 for Go is the usual
-   split), whether SNI should default to kept or hashed, and retention default.
-
 ## References
 
 - CycloneDX 1.7 release: https://cyclonedx.org/news/cyclonedx-v1.7-released
