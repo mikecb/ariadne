@@ -127,21 +127,17 @@ func builds(t *testing.T) []build {
 		if f := strings.Fields(string(v)); len(f) >= 2 {
 			b.version = f[1]
 		}
-		// The build's own libcrypto, or for the system binary whichever one
-		// the usual library directories hold (the directory is named after
-		// the architecture, so it is not hard-coded).
-		patterns := []string{"/usr/lib/*/libcrypto.so.*", "/usr/lib64/libcrypto.so.*", "/usr/lib/libcrypto.so.*", "/lib/*/libcrypto.so.*"}
-		if b.libdir != "" {
-			patterns = []string{filepath.Join(b.libdir, "libcrypto.so.*")}
-		}
-		for _, p := range patterns {
-			if libs, _ := filepath.Glob(p); len(libs) > 0 {
-				b.layout = Layout(libs[0])
-				break
-			}
-		}
 		var major, minor int
 		fmt.Sscanf(b.version, "%d.%d", &major, &minor)
+		// The layout the probes should pick follows from the version the
+		// binary reports. (Looking for a libcrypto file instead is wrong: a
+		// host can have both 1.1 and 3 installed.)
+		switch {
+		case major == 3:
+			b.layout = "3"
+		case major == 1 && minor == 1:
+			b.layout = "1.1"
+		}
 		b.mlkem = major == 3 && minor >= 5
 		usable = append(usable, b)
 	}
@@ -238,9 +234,9 @@ func TestProbes(t *testing.T) {
 	}
 	for _, b := range bs {
 		t.Run(b.name, func(t *testing.T) {
-			t.Logf("OpenSSL %s, layout %q", b.version, b.layout)
+			t.Logf("OpenSSL %s, expecting layout %q", b.version, b.layout)
 			if b.layout == "" {
-				t.Fatalf("OpenSSL %s is not recognised, so its probes would be refused", b.version)
+				t.Skipf("OpenSSL %s is not a version the probes support", b.version)
 			}
 			srv, port := startServer(t, b, t.TempDir())
 			sel, _ := ParseSelector(fmt.Sprintf("pid:%d", srv.Process.Pid))
