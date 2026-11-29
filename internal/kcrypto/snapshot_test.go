@@ -171,8 +171,12 @@ func TestSnapshotMissingEverything(t *testing.T) {
 // also checks that a transform held by a mounted filesystem shows up and
 // disappears again.
 func TestSnapshotLive(t *testing.T) {
-	// IPsec is opted in here to exercise the netlink call; this host has no SAs.
-	s := Snapshotter{IPsec: IPsecNetlink}
+	// As root, IPsec is opted in to exercise the netlink call (listing SAs
+	// needs CAP_NET_ADMIN). Unprivileged, the default sources must still work.
+	var s Snapshotter
+	if os.Geteuid() == 0 {
+		s.IPsec = IPsecNetlink
+	}
 	if _, errs := s.Snapshot(time.Now()); len(errs) != 0 {
 		t.Errorf("live snapshot errors: %v", errs)
 	}
