@@ -1,0 +1,882 @@
+// Command ariadne observes the cryptography actually used on a Linux host.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/mikecb/ariadne/internal/attribution"
+	"github.com/mikecb/ariadne/internal/cbom"
+	"github.com/mikecb/ariadne/internal/export"
+	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/kcrypto"
+	"github.com/mikecb/ariadne/internal/libscan"
+	"github.com/mikecb/ariadne/internal/metrics"
+	"github.com/mikecb/ariadne/internal/ossl"
+	"github.com/mikecb/ariadne/internal/policy"
+	"github.com/mikecb/ariadne/internal/store"
+	"github.com/mikecb/ariadne/internal/wire"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `ariadne observes the cryptography actually used on this host.
+
+Usage:
+  ariadne run [flags] [-- command [args...]]   capture until interrupted, for a duration,
+                                               or while a command runs
+  ariadne report [flags] CAPTURE               summarise a capture as a table or a CycloneDX CBOM
+  ariadne verify [flags] CAPTURE               check a capture against policy profiles and
+                                               expectations; exits 1 if it does not pass
+  ariadne doctor                               check what this host supports and what probes cost
+  ariadne version
+
+CAPTURE is a file written by "run --jsonl" or a directory written by "run --store".
+
+Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
+and CAP_NET_ADMIN) and a cgroup v2 mount.
+`
+
+// Things no current source can see, stated on every report so the inventory
+// is not mistaken for complete.
+var coverageGaps = []string{
+	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
+	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
+	"QUIC, STARTTLS-style upgrades, and connections established before the capture started",
+	"IPsec key exchange (done by a userspace IKE daemon), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "run":
+		err = cmdRun(os.Args[2:])
+	case "report":
+		err = cmdReport(os.Args[2:])
+	case "verify":
+		passed, verr := cmdVerify(os.Args[2:])
+		if verr != nil {
+			fmt.Fprintln(os.Stderr, "ariadne:", verr)
+			os.Exit(2) // could not check, as opposed to checked and failed
+		}
+		if !passed {
+			os.Exit(1)
+		}
+	case "doctor":
+		if !cmdDoctor(os.Args[2:]) {
+			os.Exit(1)
+		}
+	case "version", "--version":
+		fmt.Println("ariadne", version)
+	case "-h", "--help", "help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ariadne:", err)
+		os.Exit(1)
+	}
+}
+
+// collector merges observations from all sources. Sources run on their own
+// goroutines, so every method locks.
+type collector struct {
+	mu       sync.Mutex
+	red      *inventory.Redactor
+	out      *export.JSONL
+	writeErr error
+
+	agg     inventory.Aggregator
+	kernel  map[string]inventory.KernelUse
+	libs    map[string]inventory.Library
+	libOps  map[string]inventory.LibraryOp
+	probes  bool
+	meta    inventory.Meta
+	notices map[string]bool // problems worth stating on the report, deduplicated
+
+	mHandshakes, mLatency, mHelloBytes, mKernel, mLibs, mOps, mOpSeconds *metrics.Metric
+}
+
+func newCollector(red *inventory.Redactor, out *export.JSONL, reg *metrics.Registry) *collector {
+	return &collector{
+		red: red, out: out,
+		kernel: map[string]inventory.KernelUse{}, libs: map[string]inventory.Library{}, notices: map[string]bool{},
+		libOps: map[string]inventory.LibraryOp{},
+		mOps: reg.Counter("ariadne_library_ops_total", "Public-key operations inside a probed crypto library.",
+			"workload", "library", "op", "algorithm", "quantum"),
+		mOpSeconds: reg.Counter("ariadne_library_op_seconds_total", "Time spent in those operations, including probe overhead.",
+			"workload", "library", "op", "algorithm", "quantum"),
+		mHandshakes: reg.Counter("ariadne_handshakes_total", "TLS and SSH handshakes observed on the wire.",
+			"workload", "protocol", "role", "version", "kex", "kex_quantum", "cipher"),
+		mLatency: reg.Histogram("ariadne_tls_hello_latency_seconds", "Time from first ClientHello byte to first ServerHello byte.",
+			[]float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5}, "workload", "role", "kex"),
+		mHelloBytes: reg.Histogram("ariadne_tls_client_hello_bytes", "ClientHello message size.",
+			[]float64{256, 512, 768, 1024, 1536, 2048, 4096, 8192}, "role", "client_offers_pq"),
+		mKernel: reg.Gauge("ariadne_kernel_crypto_users", "Live users of an algorithm or object inside the kernel at the last poll.",
+			"subsystem", "object", "use", "algorithm"),
+		mLibs: reg.Gauge("ariadne_crypto_library_processes", "Processes of a workload with a crypto library loaded at the last scan.",
+			"workload", "library"),
+	}
+}
+
+func (c *collector) write(err error) {
+	if err != nil && c.writeErr == nil {
+		c.writeErr = err
+	}
+}
+
+// reemit writes everything a reader needs to interpret a capture file on its
+// own: the capture description and the current cumulative records. It is
+// called, with the lock held, when the store starts a new day's file.
+func (c *collector) reemit() {
+	if c.out == nil {
+		return
+	}
+	c.write(c.out.Meta(c.meta))
+	for _, k := range c.kernel {
+		c.write(c.out.Kernel(k))
+	}
+	for _, l := range c.libs {
+		c.write(c.out.Library(l))
+	}
+	for _, o := range c.libOps {
+		c.write(c.out.LibraryOp(o))
+	}
+}
+
+func (c *collector) notice(format string, a ...any) {
+	c.mu.Lock()
+	c.notices[fmt.Sprintf(format, a...)] = true
+	c.mu.Unlock()
+}
+
+func (c *collector) handshake(h inventory.Handshake) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.red.Apply(&h)
+	c.agg.Add(h)
+	if c.out != nil {
+		c.write(c.out.Handshake(h))
+	}
+	w := h.Workload.Name()
+	switch {
+	case h.TLS != nil:
+		t := h.TLS
+		c.mHandshakes.Add(1, w, h.Protocol, h.Role, t.Version, t.Group, h.KexQuantum, t.CipherSuite)
+		if t.HelloLatencyMS > 0 {
+			c.mLatency.Observe(t.HelloLatencyMS/1000, w, h.Role, t.Group)
+		}
+		if t.ClientHelloBytes > 0 {
+			c.mHelloBytes.Observe(float64(t.ClientHelloBytes), h.Role, fmt.Sprint(h.ClientOffersPQ))
+		}
+	case h.SSH != nil:
+		c.mHandshakes.Add(1, w, h.Protocol, h.Role, "2.0", h.SSH.Kex, h.KexQuantum, h.SSH.CipherC2S)
+	}
+}
+
+// kernelPoll takes one complete view of kernel crypto. A record is written
+// when it is new or has more users than ever seen before, so the capture file
+// keeps the high-water mark without repeating itself.
+func (c *collector) kernelPoll(uses []inventory.KernelUse) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mKernel.Reset()
+	for _, u := range uses {
+		k := kcrypto.Key(u)
+		prev, seen := c.kernel[k]
+		if !seen || u.Count > prev.Count {
+			if seen {
+				u.Time = prev.Time // keep first-seen
+			}
+			c.kernel[k] = u
+			if c.out != nil {
+				c.write(c.out.Kernel(u))
+			}
+		}
+		if u.Subsystem == "fips-mode" {
+			continue
+		}
+		users := float64(max(u.Count, 1))
+		if len(u.Algorithms) == 0 {
+			c.mKernel.Set(users, u.Subsystem, u.Object, "", "")
+		}
+		for _, a := range u.Algorithms {
+			c.mKernel.Set(users, u.Subsystem, u.Object, a.Use, a.Name)
+		}
+	}
+}
+
+// libraries merges library records. A full scan (fullScan) also replaces the
+// gauge; single-process records seen in between only add to the inventory.
+func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if fullScan {
+		c.mLibs.Reset()
+	}
+	for _, l := range libs {
+		name := l.Workload.Name()
+		for _, lib := range l.Libraries {
+			if fullScan {
+				c.mLibs.Set(float64(l.Processes), name, lib)
+			}
+		}
+		prev, seen := c.libs[name]
+		merged := l
+		if seen {
+			set := map[string]bool{}
+			for _, x := range append(prev.Libraries, l.Libraries...) {
+				set[x] = true
+			}
+			merged.Libraries = merged.Libraries[:0:0]
+			for x := range set {
+				merged.Libraries = append(merged.Libraries, x)
+			}
+			sort.Strings(merged.Libraries)
+			merged.Processes, merged.Time = max(prev.Processes, l.Processes), prev.Time
+		}
+		if !seen || len(merged.Libraries) > len(prev.Libraries) {
+			if c.out != nil {
+				c.write(c.out.Library(merged))
+			}
+		}
+		c.libs[name] = merged
+	}
+}
+
+func libOpKey(o inventory.LibraryOp) string {
+	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm
+}
+
+// libraryOps takes cumulative operation records. A record is written when
+// its count has grown, so the last line for a key in a capture is its total.
+func (c *collector) libraryOps(ops []inventory.LibraryOp) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, o := range ops {
+		k := libOpKey(o)
+		prev, seen := c.libOps[k]
+		if seen && o.Count <= prev.Count {
+			continue
+		}
+		if seen {
+			o.Time = prev.Time
+		}
+		c.libOps[k] = o
+		if c.out != nil {
+			c.write(c.out.LibraryOp(o))
+		}
+		name := o.Workload.Name()
+		c.mOps.Set(float64(o.Count), name, o.Library, o.Op, o.Algorithm, o.Quantum)
+		c.mOpSeconds.Set(o.MeanMicros*float64(o.Count)/1e6, name, o.Library, o.Op, o.Algorithm, o.Quantum)
+	}
+}
+
+func (c *collector) report(window string, gaps []string) export.Report {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := export.Report{Usages: c.agg.Usages(), Window: window, ProbesOn: c.probes}
+	for _, o := range c.libOps {
+		r.LibraryOps = append(r.LibraryOps, o)
+	}
+	sort.Slice(r.LibraryOps, func(i, j int) bool { return libOpKey(r.LibraryOps[i]) < libOpKey(r.LibraryOps[j]) })
+	for _, k := range c.kernel {
+		r.Kernel = append(r.Kernel, k)
+	}
+	sort.Slice(r.Kernel, func(i, j int) bool { return kcrypto.Key(r.Kernel[i]) < kcrypto.Key(r.Kernel[j]) })
+	for _, l := range c.libs {
+		r.Libraries = append(r.Libraries, l)
+	}
+	sort.Slice(r.Libraries, func(i, j int) bool { return r.Libraries[i].Workload.Name() < r.Libraries[j].Workload.Name() })
+	for n := range c.notices {
+		r.Gaps = append(r.Gaps, n)
+	}
+	sort.Strings(r.Gaps)
+	r.Gaps = append(r.Gaps, gaps...)
+	return r
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	duration := fs.Duration("duration", 0, "stop after this long (default: until interrupted or the command exits)")
+	jsonl := fs.String("jsonl", "", "write one JSON object per observation to this file (\"-\" for stdout)")
+	storeDir := fs.String("store", "", "keep captures in this directory, one file per day, deleting old ones (for running as a service)")
+	retention := fs.Duration("retention", 7*24*time.Hour, "with --store, delete capture files older than this (0 keeps everything)")
+	peers := fs.String("peers", inventory.PeersHashed, "remote addresses: full, hashed or none")
+	stateDir := fs.String("state-dir", "/var/lib/ariadne", "directory for the address-hashing salt")
+	cgroup := fs.String("cgroup", "", "cgroup v2 directory to attach to (default: the cgroup v2 mount)")
+	idle := fs.Duration("idle", 3*time.Second, "how long to wait for the rest of a handshake")
+	quiet := fs.Bool("quiet", false, "do not print the report")
+	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, WireGuard, dm-crypt)")
+	ipsec := fs.Bool("ipsec", false, "also list IPsec security associations; the kernel returns their keys with the listing, which Ariadne discards but does briefly hold in memory")
+	kernelEvents := fs.Bool("kernel-events", false, "also hook kernel crypto allocation functions (experimental; not available on every host, see \"ariadne doctor\")")
+	libs := fs.Bool("libraries", true, "list crypto libraries loaded by running processes")
+	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
+	var selectors []ossl.Selector
+	fs.Func("openssl-probe", "probe OpenSSL public-key operations in matching workloads: unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N or all (repeatable; default: none)", func(v string) error {
+		s, err := ossl.ParseSelector(v)
+		selectors = append(selectors, s)
+		return err
+	})
+	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
+	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
+	fs.Parse(args)
+
+	red, err := inventory.NewRedactor(*peers, nil)
+	if err != nil {
+		return err
+	}
+	if red.Mode == inventory.PeersHashed {
+		red.Salt = loadSalt(*stateDir)
+	}
+
+	var out *export.JSONL
+	var st *store.Store
+	table := io.Writer(os.Stdout)
+	if *storeDir != "" && *jsonl != "" {
+		return errors.New("use either --jsonl or --store, not both")
+	}
+	if *storeDir != "" {
+		st, err = store.Open(*storeDir, *retention)
+		if err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+		defer st.Close()
+		out = export.NewJSONL(st)
+	}
+	switch *jsonl {
+	case "":
+	case "-":
+		out, table = export.NewJSONL(os.Stdout), os.Stderr
+	default:
+		f, err := os.OpenFile(*jsonl, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		out = export.NewJSONL(f)
+	}
+
+	var reg metrics.Registry
+	col := newCollector(red, out, &reg)
+	if st != nil {
+		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
+	}
+	{
+		meta := inventory.Meta{Time: time.Now(), Sources: []string{"wire"}}
+		runID := make([]byte, 8)
+		rand.Read(runID)
+		meta.Run = hex.EncodeToString(runID)
+		meta.Host, _ = os.Hostname()
+		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			meta.Kernel = strings.TrimSpace(string(b))
+		}
+		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
+			"libraries": *libs, "openssl-probes": len(selectors) > 0} {
+			if on {
+				meta.Sources = append(meta.Sources, name)
+			}
+		}
+		sort.Strings(meta.Sources)
+		col.meta = meta
+		if out != nil {
+			col.write(out.Meta(meta))
+		}
+	}
+
+	var res attribution.Resolver
+	scanner := libscan.Scanner{Resolve: res.Lookup}
+	// A process is inspected the moment its first handshake bytes are seen:
+	// clients are often gone before the next periodic scan.
+	resolve := func(pid int, comm string) inventory.Workload {
+		w := res.Lookup(pid, comm)
+		if *libs {
+			if l, ok := scanner.Process(pid, w, time.Now()); ok {
+				col.libraries([]inventory.Library{l}, false)
+			}
+		}
+		return w
+	}
+	src, err := wire.Open(wire.Options{CgroupPath: *cgroup, Idle: *idle, Resolve: resolve})
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	switch src.Attribution {
+	case wire.AttributionClientOnly:
+		col.notice("the process behind accepted (server-side) connections: this kernel only allows attributing outgoing connections")
+	case wire.AttributionNone:
+		col.notice("the process behind any connection: this kernel allows no attribution method, so handshakes are listed without a workload")
+	}
+	wireStat := reg.Counter("ariadne_wire_kernel_total", "Kernel-side counters of the wire source.", "counter")
+	reg.OnScrape(func() {
+		if st, err := src.Stats(); err == nil {
+			wireStat.Set(float64(st.Packets), "tcp_packets_seen")
+			wireStat.Set(float64(st.TrackedFlows), "flow_directions_tracked")
+			wireStat.Set(float64(st.Events), "events_sent")
+			wireStat.Set(float64(st.Drops), "events_dropped")
+		}
+	})
+
+	var events *kcrypto.Events
+	if *kernel && *kernelEvents {
+		events, err = kcrypto.OpenEvents()
+		if err != nil {
+			col.notice("kernel crypto allocation events: %v", err)
+		} else {
+			defer events.Close()
+		}
+	}
+
+	var probes *ossl.Manager
+	if len(selectors) > 0 {
+		probes, err = ossl.Open(ossl.Options{Selectors: selectors, Budget: *budget / 100, Resolve: res.Lookup})
+		if err != nil {
+			return fmt.Errorf("OpenSSL probes: %w", err)
+		}
+		defer probes.Close()
+		col.probes = true
+		if !probes.LayoutsChecked {
+			col.notice("OpenSSL probe results on this architecture are unverified: the struct layouts they depend on were only checked on amd64")
+		}
+		if !probes.Calibrated {
+			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
+		}
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes enabled; one probe hit costs about %s on this host\n", probes.HitCost.Round(time.Microsecond))
+		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
+		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying OpenSSL probes.")
+		hitCost.Set(probes.HitCost.Seconds())
+		reg.OnScrape(func() {
+			col.mu.Lock() // Poll runs under the same lock
+			n := probes.Probed()
+			col.mu.Unlock()
+			probed.Set(float64(n))
+		})
+	}
+
+	if *metricsAddr != "" {
+		ln, err := net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			return fmt.Errorf("metrics: %w", err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", &reg)
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go srv.Serve(ln)
+		defer srv.Close()
+		fmt.Fprintf(os.Stderr, "ariadne: metrics on http://%s/metrics\n", ln.Addr())
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if *duration > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, *duration)
+		defer cancel()
+	}
+	var cmdErr error
+	if fs.NArg() > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		cmd := exec.CommandContext(ctx, fs.Arg(0), fs.Args()[1:]...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
+		go func() {
+			cmdErr = cmd.Run()
+			// Give the kernel a moment to deliver the last handshake.
+			time.Sleep(300 * time.Millisecond)
+			cancel()
+		}()
+	}
+
+	// Kernel and library state is polled: once now, on every tick, and once
+	// more at the end so short captures still see what changed.
+	var snap kcrypto.Snapshotter
+	if *ipsec {
+		snap.IPsec = kcrypto.IPsecNetlink
+	}
+	poll := func() {
+		now := time.Now()
+		if *kernel {
+			uses, errs := snap.Snapshot(now)
+			for _, e := range errs {
+				col.notice("kernel %v", e)
+			}
+			if events != nil {
+				if ev, err := events.Read(now); err == nil {
+					uses = append(uses, ev...)
+				} else {
+					col.notice("kernel crypto allocation events: %v", err)
+				}
+			}
+			col.kernelPoll(uses)
+		}
+		if *libs {
+			col.libraries(scanner.Scan(now), true)
+		}
+		if probes != nil {
+			col.mu.Lock()
+			ops, notices := probes.Poll(now)
+			col.mu.Unlock()
+			for _, n := range notices {
+				col.notice("%s", n)
+			}
+			col.libraryOps(ops)
+		}
+	}
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		t := time.NewTicker(*interval)
+		defer t.Stop()
+		poll()
+		for {
+			select {
+			case <-ctx.Done():
+				poll()
+				return
+			case <-t.C:
+				poll()
+			}
+		}
+	}()
+
+	start := time.Now()
+	fmt.Fprintf(os.Stderr, "ariadne: capturing TLS and SSH handshakes (cgroup %s)\n", src.Cgroup)
+	if err := src.Run(ctx, col.handshake); err != nil {
+		return err
+	}
+	<-pollDone
+	if col.writeErr != nil {
+		return fmt.Errorf("write capture: %w", col.writeErr)
+	}
+	if !*quiet {
+		if st, err := src.Stats(); err == nil && st.Drops > 0 {
+			col.notice("%d kernel events were dropped (ring buffer full); some handshakes are missing or partial", st.Drops)
+		}
+		gaps := coverageGaps
+		if !*kernel {
+			gaps = append([]string{"kernel crypto (disabled with --kernel=false)"}, gaps...)
+		}
+		if *kernel && !*ipsec {
+			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
+		}
+		if probes != nil {
+			gaps = append([]string{fmt.Sprintf("OpenSSL operations in opted-in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes", *interval)}, gaps...)
+		}
+		if *kernel && events == nil {
+			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)
+		}
+		window := fmt.Sprintf("%s starting %s", time.Since(start).Round(time.Second), start.Format(time.RFC3339))
+		if err := export.Table(table, col.report(window, gaps)); err != nil {
+			return err
+		}
+	}
+	var exit *exec.ExitError
+	if cmdErr != nil && !errors.As(cmdErr, &exit) && ctx.Err() == nil {
+		return fmt.Errorf("command: %w", cmdErr)
+	}
+	return nil
+}
+
+// capture is a JSONL file read back into memory.
+type capture struct {
+	col        *collector
+	meta       inventory.Meta
+	handshakes []inventory.Handshake
+	window     string
+	gaps       []string
+}
+
+// loadCapture reads a capture file, or every day file of a store directory
+// that can hold records at or after since (zero means everything).
+func loadCapture(path string, since time.Time) (*capture, error) {
+	files, err := store.Files(path, since)
+	if err != nil {
+		return nil, err
+	}
+	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // captures are already redacted
+	var reg metrics.Registry
+	c := &capture{col: newCollector(red, nil, &reg)}
+	var first, last time.Time
+	span := func(t time.Time) {
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+		if t.After(last) {
+			last = t
+		}
+	}
+	// Library operation counts are cumulative within one run of the agent and
+	// are rewritten as they grow: keep the largest per run, then add runs.
+	run := ""
+	opsByRun := map[string]map[string]inventory.LibraryOp{}
+	skipped := 0
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		n, err := export.ReadJSONL(f, export.Handlers{
+			Meta: func(m inventory.Meta) { c.meta, run = m, m.Run },
+			Handshake: func(h inventory.Handshake) {
+				if h.Time.Before(since) {
+					return
+				}
+				span(h.Time)
+				c.handshakes = append(c.handshakes, h)
+				c.col.handshake(h)
+			},
+			// Kernel and library records describe state, which is rewritten
+			// as it changes; the collector keeps the fullest of each.
+			Kernel: func(k inventory.KernelUse) {
+				span(k.Time)
+				if prev, ok := c.col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
+					c.col.kernel[kcrypto.Key(k)] = k
+				}
+			},
+			Library: func(l inventory.Library) { span(l.Time); c.col.libraries([]inventory.Library{l}, false) },
+			LibraryOp: func(o inventory.LibraryOp) {
+				span(o.Time)
+				if opsByRun[run] == nil {
+					opsByRun[run] = map[string]inventory.LibraryOp{}
+				}
+				if prev, ok := opsByRun[run][libOpKey(o)]; !ok || o.Count >= prev.Count {
+					opsByRun[run][libOpKey(o)] = o
+				}
+			},
+		})
+		f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		skipped += n
+	}
+	for _, ops := range opsByRun {
+		for k, o := range ops {
+			c.col.probes = true
+			if prev, ok := c.col.libOps[k]; ok {
+				o = prev.Merge(o)
+			}
+			c.col.libOps[k] = o
+		}
+	}
+	if !first.IsZero() {
+		c.window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
+	}
+	c.gaps = coverageGaps
+	if len(opsByRun) > 0 && !since.IsZero() {
+		c.gaps = append([]string{"library operation counts are totals since each agent start, not just since the requested time"}, c.gaps...)
+	}
+	if skipped > 0 {
+		c.gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, path)}, c.gaps...)
+	}
+	return c, nil
+}
+
+// sinceFlag turns "--since 24h" into a point in time; zero means no limit.
+func sinceFlag(d time.Duration) time.Time {
+	if d <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(-d)
+}
+
+// evaluate runs every observation in the capture through the profiles.
+func (c *capture) evaluate(profiles []*policy.Profile) *policy.Evaluator {
+	e := policy.NewEvaluator(profiles...)
+	for _, h := range c.handshakes {
+		e.Add(policy.FromHandshake(h))
+	}
+	r := c.col.report("", nil)
+	for _, k := range r.Kernel {
+		for _, f := range policy.FromKernel(k) {
+			e.Add(f)
+		}
+	}
+	for _, o := range r.LibraryOps {
+		e.Add(policy.FromLibraryOp(o))
+	}
+	return e
+}
+
+func loadProfiles(names []string) ([]*policy.Profile, error) {
+	var out []*policy.Profile
+	for _, n := range names {
+		p, err := policy.Load(n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
+
+func cmdReport(args []string) error {
+	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	format := fs.String("format", "table", "output format: table or cbom (CycloneDX 1.6 JSON)")
+	since := fs.Duration("since", 0, "only handshakes from the last DURATION, e.g. 24h (default: everything)")
+	var policies listFlag
+	fs.Var(&policies, "policy", "also list findings for this profile: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("usage: ariadne report [--format table|cbom] [--policy NAME] [--since DURATION] CAPTURE")
+	}
+	profiles, err := loadProfiles(policies)
+	if err != nil {
+		return err
+	}
+	c, err := loadCapture(fs.Arg(0), sinceFlag(*since))
+	if err != nil {
+		return err
+	}
+	r := c.col.report(c.window, c.gaps)
+	switch *format {
+	case "cbom":
+		return cbom.Write(os.Stdout, cbom.Input{Meta: c.meta, Usages: r.Usages, Kernel: r.Kernel, Libraries: r.Libraries,
+			LibraryOps: r.LibraryOps, Window: c.window, Gaps: c.gaps})
+	case "table":
+		if err := export.Table(os.Stdout, r); err != nil {
+			return err
+		}
+		if len(profiles) > 0 {
+			fmt.Println("\nPOLICY FINDINGS")
+			export.Findings(os.Stdout, c.evaluate(profiles).Findings())
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown format %q (want table or cbom)", *format)
+}
+
+// cmdVerify reports whether the capture passes. An error means it could not
+// be checked at all.
+func cmdVerify(args []string) (passed bool, err error) {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	var policies, expects listFlag
+	fs.Var(&policies, "policy", "profile to evaluate: "+strings.Join(policy.Shipped(), ", ")+", or a file (repeatable)")
+	fs.Var(&expects, "expect", "expectation, e.g. 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service' (repeatable)")
+	failOn := fs.String("fail-on", "high", "fail when a finding has this severity or worse: info, low, medium, high, critical")
+	since := fs.Duration("since", 0, "only handshakes from the last DURATION, e.g. 24h (default: everything)")
+	fields := fs.Bool("fields", false, "list the fields rules and expectations can use, then exit")
+	fs.Parse(args)
+	if *fields {
+		for _, kind := range []string{"handshake", "kernel", "library-op"} {
+			fmt.Printf("kind=%s\n", kind)
+			for _, f := range policy.FieldDocs[kind] {
+				fmt.Printf("  %-18s %s\n", f[0], f[1])
+			}
+		}
+		return true, nil
+	}
+	if fs.NArg() != 1 || len(policies)+len(expects) == 0 {
+		return false, errors.New("usage: ariadne verify [--policy NAME]... [--expect EXPR]... [--fail-on SEVERITY] [--since DURATION] CAPTURE (at least one --policy or --expect)")
+	}
+	threshold := policy.SeverityRank(*failOn)
+	if threshold < 0 {
+		return false, fmt.Errorf("unknown severity %q", *failOn)
+	}
+	profiles, err := loadProfiles(policies)
+	if err != nil {
+		return false, err
+	}
+	var exps []*policy.Expectation
+	for _, s := range expects {
+		e, err := policy.ParseExpectation(s)
+		if err != nil {
+			return false, err
+		}
+		exps = append(exps, e)
+	}
+	c, err := loadCapture(fs.Arg(0), sinceFlag(*since))
+	if err != nil {
+		return false, err
+	}
+	ev := c.evaluate(profiles)
+	passed = true
+
+	if len(profiles) > 0 {
+		findings := ev.Findings()
+		export.Findings(os.Stdout, findings)
+		failing := 0
+		for _, f := range findings {
+			if policy.SeverityRank(f.Rule.Severity) >= threshold {
+				failing++
+			}
+		}
+		if failing > 0 {
+			passed = false
+			fmt.Printf("FAIL  %d finding(s) at severity %s or above\n", failing, *failOn)
+		} else {
+			fmt.Printf("PASS  no findings at severity %s or above\n", *failOn)
+		}
+	}
+	for _, e := range exps {
+		o := e.Check(ev.Facts())
+		switch {
+		case o.Selected == 0:
+			passed = false
+			fmt.Printf("FAIL  %s\n      nothing in the capture matches the where clause, so this could not be checked\n", e.Source)
+		case o.OK:
+			fmt.Printf("PASS  %s\n      %.2f%% (%d of %d)\n", e.Source, o.Percent, o.Meeting, o.Selected)
+		default:
+			passed = false
+			fmt.Printf("FAIL  %s\n      %.2f%% (%d of %d)\n", e.Source, o.Percent, o.Meeting, o.Selected)
+		}
+		if !o.OK || o.Meeting < o.Selected {
+			for i, s := range o.Residual {
+				if i == 10 {
+					fmt.Printf("      ... and %d more\n", len(o.Residual)-10)
+					break
+				}
+				fmt.Printf("      %6d  %s\n", s.Count, s.Name)
+			}
+		}
+	}
+	if c.window != "" {
+		fmt.Printf("Observation window: %s. A pass covers only what was observed in it.\n", c.window)
+	}
+	return passed, nil
+}
+
+// loadSalt returns a persistent random salt so hashed addresses stay
+// comparable across runs. If the state directory is not writable the salt
+// lasts for this run only.
+func loadSalt(dir string) []byte {
+	path := filepath.Join(dir, "salt")
+	if b, err := os.ReadFile(path); err == nil && len(b) >= 16 {
+		return b
+	}
+	salt := make([]byte, 32)
+	rand.Read(salt)
+	if os.MkdirAll(dir, 0o700) != nil || os.WriteFile(path, salt, 0o600) != nil {
+		fmt.Fprintf(os.Stderr, "ariadne: cannot store salt in %s; hashed addresses will not match other runs\n", dir)
+	}
+	return salt
+}

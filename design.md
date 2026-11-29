@@ -1,6 +1,10 @@
 # Ariadne — Design
 
-Status: draft v0.1 (2026-11-29). Nothing is implemented yet.
+Status: draft v0.8 (2026-11-29). M0 to M5 are built, and CI passes on
+Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64). Outstanding:
+other distributions and their OpenSSL builds, kernels older than 6.8, an
+RPM, and any run against production workloads. M0 changed several decisions;
+see `spike/RESULTS.md`. §5, §6 and §8 to §11 describe what was built.
 
 ## 1. Goal
 
@@ -33,7 +37,7 @@ often, and with whom — not what is merely installed or configured.
 |---|---|
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
-| v1 sources | OpenSSL (`libssl`/`libcrypto`) uprobes; wire-level TLS and SSH handshakes; kernel crypto. |
+| v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libssl`/`libcrypto`) uprobes, opt-in per workload. |
 | Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
@@ -69,9 +73,11 @@ primary documents before release.
 ML-KEM client share is ~1.2 KB, so ClientHello now often spans two TCP
 segments — this affects both the capture design and the performance story.
 
-**Probe cost.** A uprobe costs on the order of 1–2 µs per hit; a uretprobe
-more. That is negligible for a handshake or a signature and ruinous for a
-per-record cipher call. This drives the "cold path only" rule in §5.
+**Probe cost.** A uprobe is commonly quoted at 1–2 µs per hit. The M0 spike
+measured 26–35 µs on a mainstream cloud VM, so virtualised hosts — the common
+case — cost more than ten times that; bare metal is still to be measured. Even the low figure is ruinous for a
+per-record cipher call, and the high one is significant for a handshake. This
+drives the "cold path only" rule in §5 and the per-host budget in §10.
 
 ## 4. Architecture
 
@@ -90,7 +96,7 @@ per-record cipher call. This drives the "cold path only" rule in §5.
             │  attribution ─ pid → exe, build-id, systemd unit, container    │
             │  aggregator ── usage records, first/last seen, counts          │
             │  classifier ── algorithm registry + policy profiles            │
-            │  store (SQLite) → exporters: CBOM, JSONL, Prometheus, CLI      │
+            │  store (daily files) → exporters: CBOM, JSONL, Prometheus, CLI │
             └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -111,41 +117,68 @@ Principles:
 
 ### 5.1 OpenSSL (uprobes)
 
-Targets OpenSSL 1.1.1 and 3.0–3.6, as a shared library or as exported symbols
-in an executable (e.g. Node.js). Uprobes attach per file inode, so discovery
-(§6) finds every distinct copy, including those inside container filesystems.
+As built in M3 (`internal/ossl`, `bpf/ossl.bpf.c`). Tested against OpenSSL
+1.1.1w, 3.0.13 (Ubuntu) and 3.5.4 on x86_64.
 
-| Probe point | Yields |
-|---|---|
-| `SSL_do_handshake` entry / return | Handshake duration and outcome per thread; sets an "in handshake" flag for the thread |
-| `EVP_PKEY_sign`, `EVP_DigestSign*`, `EVP_PKEY_verify`, `EVP_DigestVerify*` | Signature algorithm, count, latency |
-| `EVP_PKEY_derive`, `EVP_PKEY_encapsulate`, `EVP_PKEY_decapsulate` | Key agreement / KEM algorithm, count, latency |
-| `EVP_PKEY_keygen` / `EVP_PKEY_generate` | Key generation algorithm and size, count, latency |
-| `EVP_CipherInit_ex*`, `EVP_EncryptInit_ex*`, `EVP_DecryptInit_ex*`, `EVP_DigestInit_ex*` | Symmetric cipher / digest setup, count only |
-| `EVP_*_fetch` (3.x; algorithm name is a string argument) | Algorithm names without struct access, including provider-only algorithms |
-| Deprecated low-level entry points (`RSA_*`, `AES_set_*_key`, `SHA*_Init`, `DES_*`, `MD5_*`) | Legacy API usage, count only |
+**Opt-in and per process.** Nothing is probed unless a workload is selected
+(`--openssl-probe unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N |
+all`). Probes are attached to each selected process individually, so no other
+process that maps the same library pays for them. New processes are picked up
+on the poll interval; one that starts and exits within an interval is missed.
 
-Not probed: `EVP_*Update`, `SSL_read`, `SSL_write`, or anything that carries
-payload.
+**What is probed.** Thirteen public-key entry points in libcrypto, entry and
+return: key generation, key agreement, encapsulation and decapsulation,
+signing, verification, and public-key encryption and decryption. Symmetric
+ciphers, digests and their init functions are not probed at all: M0 counted
+108–336 init calls and 264–577 update calls per handshake.
 
-**Algorithm identification** is the fragile part. Order of preference:
+**What is recorded.** Per workload, operation and algorithm: a count and a
+log2 latency histogram, aggregated in the kernel and polled.
 
-1. String arguments (fetch functions) — stable ABI.
-2. The leading `int nid`/`type` field of `EVP_CIPHER`, `EVP_MD` and `EVP_PKEY`,
-   which has been stable across 1.1.1 and 3.x.
-3. Deeper struct fields (e.g. `EVP_PKEY_CTX` → key, key size, provider key
-   names), via an offset table keyed by library build-id, generated from
-   distro debuginfo in CI. Unknown build → degrade to (1) and (2) and record
-   reduced fidelity.
+- Only the outermost call on a thread is recorded. OpenSSL nests these calls
+  (a hybrid KEM is three encapsulations and a derivation; `keygen` calls
+  `generate`), and recording each would count the same work several times.
+- Calls made with a NULL output buffer are skipped. OpenSSL's own callers ask
+  for the output length that way before every real call, which otherwise
+  doubles every count.
+- `EVP_PKEY_generate` is counted only for key generation, not parameter
+  generation.
+- KDFs and MACs that travel through the same entry points (HKDF and TLS1-PRF
+  through `EVP_PKEY_derive` on 1.1.1, HMAC through signing) are relabelled
+  `kdf` and `mac` rather than reported as key agreement or signatures.
 
-Operations on a thread that is inside `SSL_do_handshake` are tagged as
-handshake operations. This recovers what the wire cannot show in TLS 1.3 — the
-authentication algorithm (certificate and CertificateVerify are encrypted) —
-at process granularity, without reading `SSL` internals.
+**Algorithm identification.** Private struct layouts, in a two-entry table:
 
-Milestone 0 is a spike to confirm which of these symbols fire for libssl's
-internal calls on each supported version, and how provider-native keys (ML-KEM,
-ML-DSA in 3.5+) present in `EVP_PKEY`.
+| Family | Read | Checked on |
+|---|---|---|
+| OpenSSL 3 | `EVP_PKEY_CTX.keytype` (a name string, offset 24); `EVP_MD_CTX.pctx` at offset 40 | 3.0.13, 3.5.4 |
+| OpenSSL 1.1 | `EVP_PKEY_CTX.pmeth->pkey_id` (a numeric ID, both at offset 0); `EVP_MD_CTX.pctx` at offset 32 | 1.1.1w |
+
+The OpenSSL 3 name is what makes PQ algorithms visible: M0 found the numeric
+key type is -1 for ML-DSA, while `keytype` reads `ML-DSA-65` and
+`X25519MLKEM768` directly. A value that does not look like an algorithm name
+is reported as `unidentified`, never passed through, so a layout mismatch is
+visible rather than silent. BoringSSL and AWS-LC export the same function
+names with different layouts and are refused. The per-build offset table from
+debuginfo that earlier drafts planned turned out not to be needed for these
+fields; it would be for key sizes, which are not reported.
+
+**Cost control.**
+
+- The cost of one probe hit is measured at startup by probing a function in
+  the agent itself (27–38 µs on the development VM).
+- Each process's probe hits are counted. If hits x cost exceeds the budget
+  (`--probe-budget`, default 0.5% of one CPU), probes are removed from that
+  process, it is not re-probed, and the report says so.
+- Each record carries an estimate of the probe time inside the measurement:
+  one hit's worth, plus two for every nested probed call. On the development
+  VM that is ~30 µs for a signature and ~270 µs for a hybrid encapsulation,
+  whose real cost is far smaller. Records where the operation is under five
+  times the estimate are flagged as unreliable.
+
+**Not built.** Symmetric cipher and digest inventory, key sizes, a handshake
+bracket (ruled out in M0), detection of deprecated low-level API use, and
+ARM64 offsets.
 
 ### 5.2 Wire-level TLS and SSH
 
@@ -154,23 +187,55 @@ binaries that §5.1 cannot see.
 
 - **Attach point:** `cgroup_skb` ingress and egress on the root cgroup (v2).
   Covers every local socket including containers, never forwarded traffic, and
-  the programs always return "allow". TC is the fallback where cgroup v2 is
-  unavailable.
-- **Capture:** per-socket state in an LRU map keyed by socket cookie. For each
-  direction, copy only the first payload bytes (default 16 KB cap, with TCP
-  sequence numbers) to the ring buffer while the stream looks like a TLS
-  handshake record or SSH banner/KEXINIT. Stop at ChangeCipherSpec /
-  first application-data record / SSH NEWKEYS. Flows that do not match in the
-  first bytes are dropped from tracking immediately.
-- **Attribution:** socket cookie → pid via `sock:inet_sock_set_state` and
-  accept/connect hooks, because ingress runs in softirq context.
-- **Reassembly and parsing** in Go.
+  the programs always return "allow". The v2 mount point is discovered from
+  the mount table (hybrid hosts put it at `/sys/fs/cgroup/unified`). TC is the
+  fallback where cgroup v2 is unavailable (not built).
+- **Capture:** per-socket, per-direction state in an LRU map keyed by socket
+  cookie. The first payload decides once whether the flow is TLS, SSH or
+  ignored. For TLS the program walks record headers in order — including
+  headers that straddle packets — and stops at the first record that is not a
+  handshake record, so application-data records are never copied; at most
+  16 KB per direction. For SSH it copies the first 3 KB per direction (banner
+  and KEXINIT; anything after is public key-exchange data or ciphertext and is
+  discarded in userspace). A missed segment ends capture for that direction.
+- **Attribution**, by one of two methods chosen at startup:
+  - *Direct* (kernel about 6.10 and later): the capture program asks which
+    task is running when the first handshake bytes leave the socket.
+    Handshake messages are written by the application, so this is the owning
+    process. It is an inference, untested under load or with socket hand-off
+    between processes.
+  - *Connect and accept hooks* (older kernels, where a packet program may
+    not ask for the running task): the task is recorded when a socket
+    connects (`cgroup/connect4`, `connect6`) or is accepted (fexit on
+    `inet_csk_accept`), and looked up by socket cookie. If the accept hook
+    cannot attach, only outgoing connections get a process.
+
+  The first CI run found the direct method is rejected on kernel 6.8, which
+  the original design had not anticipated. `doctor` and every report say
+  which method is in use and what it leaves out. Userspace resolves the pid
+  to executable, uid, cgroup, systemd unit and container ID immediately,
+  because clients can be short-lived.
+- **Role:** from the ClientHello direction for TLS. For SSH, from the socket's
+  own SYN if it was seen, then KEXINIT role markers, then port numbers
+  (flagged as a guess).
+- **Same-host connections** produce two records, one per socket. They are not
+  merged: each is a different workload's usage in a different role.
+- **Reassembly and parsing** in Go; a socket is reported when both directions
+  have finished, or after an idle timeout with what was captured, marked
+  partial.
+- **Timing:** time from first ClientHello byte to first ServerHello byte, and
+  ClientHello size. Full handshake duration and total handshake bytes are not
+  measurable on the wire for TLS 1.3 and are not reported.
 
 | Protocol | Extracted |
 |---|---|
 | TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, handshake bytes and duration |
 | TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters |
 | SSH | Offered and negotiated KEX, host-key, cipher, MAC and compression algorithms (negotiation is deterministic from both KEXINITs); software version banner |
+
+Because §5.1 cannot bracket a handshake, the wire view is the authoritative
+per-connection record and the default-on source; library probes enrich it at
+process level.
 
 Client-offered lists are kept deliberately: "which peers do not offer a PQ
 group" is the core migration-planning question.
@@ -183,32 +248,59 @@ AF_XDP).
 
 ### 5.3 Kernel crypto
 
-| Area | Events | Startup snapshot |
-|---|---|---|
-| Crypto API | fentry/kprobe on `crypto_alloc_*` (algorithm name string; allocation is the cold path) | `/proc/crypto` (available, not used) |
-| AF_ALG | `bind` on `AF_ALG` sockets: type and algorithm name requested by userspace | — |
-| kTLS | `setsockopt(SOL_TLS, TLS_TX/RX)`: version and cipher | — |
-| IPsec | XFRM state add/update | Netlink SA dump: encryption, auth, AEAD algorithms and key lengths |
-| WireGuard | Interface creation | Netlink device list (fixed suite; recorded as classical key exchange, PSK presence noted) |
-| dm-crypt / LUKS | Target creation | Device-mapper table: cipher spec and key size |
-| fscrypt | Policy set | Best-effort per-mount policy |
+As built in M2. The original plan relied on hooking kernel functions. The
+development host refuses fentry and LSM programs and has no kprobes, so that
+path could not run there (it does in CI); the primary mechanism is now one that needs no
+BPF.
 
-Kernel allocations are attributed to the calling task where meaningful and to
-the subsystem (xfrm, dm-crypt, tls) otherwise.
+| Area | How | Tested against |
+|---|---|---|
+| Crypto API | `/proc/crypto` reference counts, polled. An algorithm with a count above 1 has live transforms; the count is reported as users. | A live kernel (btrfs mount holding a BLAKE2 transform appears, then disappears on unmount) |
+| IPsec | Off by default (`--ipsec`). Netlink dump of security associations: ESP/AH algorithms and key lengths | Empty result on a live kernel only; no host with an SA was available |
+| WireGuard | sysfs `DEVTYPE=wireguard`; fixed algorithm suite, classical key agreement | Fixtures only |
+| dm-crypt | sysfs for the mapping, then the LUKS1/LUKS2 header on the backing device for cipher, key size and KDF | Headers created by `cryptsetup`, checked against `luksDump`; sysfs layout from fixtures |
+| FIPS mode | `/proc/sys/crypto/fips_enabled` | Fixtures only |
+| Allocation events | fentry on `crypto_alloc_*` and subsystem marker functions (kTLS, AF_ALG, ...), counted in-kernel by algorithm and task. Opt-in (`--kernel-events`) | CI on kernels 6.8 and 7.0: the hooks attach and a certificate verification shows up as an RSA allocation. Refused on the development VM. No real workload |
+
+Consequences and limits:
+
+- Polling sees transforms that are alive at a poll. Short-lived ones, and
+  which process asked for one, need allocation events.
+- A template such as `gcm(aes)` holds references on its components, so a
+  component can show as used only because something built on it is.
+- dm-crypt: the device-mapper table is never read, because it returns the
+  volume key. Plain (non-LUKS) mappings and detached headers therefore report
+  no cipher.
+- IPsec is opt-in because the kernel's netlink reply includes SA key bytes
+  and cannot be asked to omit them. Only the algorithm name and key length are used; the key
+  bytes are overwritten immediately and never stored or exported. With `--ipsec`
+  this is the one place key material enters the agent's memory. IKE runs in userspace and
+  is not observed.
+- WireGuard pre-shared keys (which add PQ resistance) and fscrypt are not
+  inspected.
 
 ## 6. Discovery and coverage
 
-- At startup scan `/proc/*/maps` and executables; afterwards follow
-  `sched:sched_process_exec` plus a periodic rescan (catches `dlopen`).
-- Resolve library files through `/proc/<pid>/root` so container copies are
-  found; attach once per inode; record build-id and version.
-- Identify crypto implementations Ariadne does **not** probe — Go binaries
-  (buildinfo), BoringSSL/AWS-LC symbols, GnuTLS, NSS, libgcrypt, wolfSSL,
-  libsodium, JVMs — and emit a `coverage_gap` record per workload. Their
-  protocol crypto is still visible through §5.2.
+As built in M2 (`internal/libscan`):
 
-Workload identity: executable path and build-id, command name, uid, systemd
-unit, cgroup path, and container ID parsed from the cgroup path when present.
+- Every process's memory map is checked for known crypto shared libraries
+  (OpenSSL, GnuTLS, NSS, libgcrypt, libsodium, wolfSSL, Mbed TLS, Nettle,
+  Botan, s2n, the JVM), and its executable for Go build information and for
+  statically linked OpenSSL, BoringSSL, AWS-LC, GnuTLS or wolfSSL symbols.
+- Scans run at start, on an interval, and at the end. A process is also
+  inspected the moment its first handshake is seen, because clients are often
+  gone before the next scan.
+- Results are grouped by workload and reported as "loaded, calls not
+  observed". Their protocol crypto is still visible through §5.2.
+- Not detected: Rust TLS stacks (no stable marker), stripped static binaries,
+  and libraries loaded and unloaded between scans.
+
+When the opt-in OpenSSL probes arrive (M3) this scan is also how library files
+are found: paths are resolved through `/proc/<pid>/root` so container copies
+are included, and probes attach once per inode.
+
+Workload identity: executable path, command name, uid, cgroup path, systemd
+unit, and container ID parsed from the cgroup path when present.
 
 ## 7. Data model
 
@@ -234,40 +326,99 @@ observed during the window", not "not used".
 
 ## 8. Policy and verification
 
-Policies are YAML profiles evaluated against usage records. Shipped profiles:
-`pqc-readiness` (IR 8547-aligned), `cnsa-2.0`, `fips-approved`, and
-`baseline-hygiene` (TLS < 1.2, SHA-1 signatures, RSA < 2048, 3DES, RC4, MD5).
-Rules match on registry attributes and record fields and produce findings with
-severity and an optional deadline date.
+As built in M4 (`internal/policy`).
+
+**Facts.** Every observation is flattened into named fields (`kind`,
+`protocol`, `role`, `workload`, `endpoint`, `version`, `kex`, `kex_quantum`,
+`cipher`, `forward_secrecy`, `auth_key`, `auth_bits`, `algorithm`, `op`, ...).
+`ariadne verify --fields` prints the full list. A handshake or kernel object
+weighs 1; a library record weighs its operation count.
+
+**Profiles** are YAML files of rules. A rule has an ID, title, severity
+(`info` to `critical`), optional deadline and advice, and conditions:
+`match` (field equals any of the patterns), `not` (field equals none of them)
+and `below` (numeric field under a limit). Patterns are case-insensitive with
+`*` and `?`. Unknown keys and unknown fields are errors, so a typo cannot
+quietly produce a rule that matches everything or nothing.
+
+Shipped profiles:
+
+| Profile | Covers |
+|---|---|
+| `pqc-readiness` | Quantum-vulnerable key exchange in TLS and SSH, TLS versions that cannot do PQ, clients that did not offer PQ, classical library operations, WireGuard, classical certificates |
+| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, LUKS1 and weak disk cipher modes |
+| `cnsa-2.0` | Anything other than ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 where Ariadne can see it |
+
+Each profile states its basis and limits. Severities are Ariadne's own
+prioritisation. The 2035 deadline in `pqc-readiness` follows NIST IR 8547;
+`cnsa-2.0` carries no dates. **None of the profiles has been reviewed against
+the primary documents by anyone but the author, and none is a compliance
+assessment.** A `fips-approved` profile was planned and is not shipped: the
+approved list is too easy to get subtly wrong.
+
+**Verification.**
 
 ```
-ariadne verify --policy pqc-readiness --window 7d \
-    --expect 'tls.group in pq_hybrid >= 99% where unit=nginx.service'
+ariadne verify --policy pqc-readiness --fail-on high \
+    --expect 'kex_quantum=pq-hybrid >= 99% where kind=handshake,workload=nginx.service' \
+    capture.jsonl
 ```
 
-`verify` exits non-zero on violation so it can gate a rollout or run from cron.
-For migration verification the output lists the residual: which peers still
-negotiated a classical group and whether they offered a PQ one.
+- Exit 0 if every expectation holds and no finding is at or above
+  `--fail-on`; 1 if not; 2 if the check could not be run.
+- An expectation is a share: facts meeting the left-hand conditions, out of
+  those selected by `where`. A failing or imperfect one lists the residual —
+  who did not meet it, and with what value.
+- An expectation whose `where` selects nothing fails. Not having observed the
+  service is not evidence that it migrated.
+- It reads a capture file, so capture and verification can be separate steps.
 
 ## 9. Interfaces
 
-- `ariadne run` — daemon. `ariadne scan --duration 10m` — one-shot.
-- `ariadne report` — table summary; `--format cbom` (CycloneDX 1.7 JSON),
-  `--format jsonl`.
-- `ariadne verify` — policy evaluation (§8). `ariadne doctor` — kernel
-  feature, privilege and coverage check.
-- Prometheus endpoint (off by default, loopback when enabled):
-  `ariadne_crypto_ops_total`, `ariadne_crypto_op_duration_seconds`,
-  `ariadne_tls_handshakes_total`, `ariadne_tls_handshake_duration_seconds`,
-  `ariadne_tls_handshake_bytes`, plus agent self-metrics. Labels are bounded:
-  workload, algorithm, role — never peer address or SNI.
-- State: SQLite (pure-Go driver, keeps the binary static) under
-  `/var/lib/ariadne`. Retention defaults to 7 days and is configurable.
+- `ariadne run` — capture until interrupted, for `--duration`, or while a
+  command runs. Prints the report; `--jsonl` writes the capture.
+- `ariadne report FILE` — the same report from a capture; `--policy` adds
+  findings; `--format cbom` writes a CBOM.
+- `ariadne verify FILE` — policy evaluation (§8).
+- Prometheus endpoint (`--metrics-addr`, off by default):
+  `ariadne_handshakes_total`, `ariadne_tls_hello_latency_seconds`,
+  `ariadne_tls_client_hello_bytes`, `ariadne_kernel_crypto_users`,
+  `ariadne_crypto_library_processes`, `ariadne_library_ops_total`, and
+  wire-source counters. Labels never include peer addresses or server names,
+  and each metric is capped at 2000 series.
+- Capture file: JSON lines, each tagged with a `type` (`meta`, `handshake`,
+  `kernel`, `library`, `library-op`). Cumulative records are rewritten as
+  they grow; readers keep the fullest.
 
-CBOM mapping: algorithms and protocols become `cryptographic-asset`
-components; workloads become components that depend on them; runtime evidence
-(counts, first/last seen, window) goes in evidence/properties under an
-`ariadne:` namespace.
+**CBOM** (`internal/cbom`): CycloneDX 1.6 JSON. Workloads are application
+components; each distinct algorithm and protocol is a `cryptographic-asset`;
+dependencies link a workload to what it was observed using. Algorithms carry
+a primitive and, for public-key algorithms, a NIST quantum security level (0
+for classical, the category for ML-KEM and ML-DSA; none is asserted for
+symmetric algorithms). Counts, roles, endpoints, first and last seen, the
+observation window and the coverage gaps go into `ariadne:` properties,
+because CycloneDX has no fields for runtime evidence. Output from a real
+capture validates against the official 1.6 schema
+(`scripts/validate-cbom.py`). 1.6 rather than 1.7 because that is the schema
+it was validated against.
+
+**Store** (`internal/store`, `--store DIR`): one capture file per UTC day,
+deleted after `--retention` (default seven days). It replaces the SQLite
+database this design first proposed: a day file is an ordinary capture, so
+`report` and `verify` read a store directory exactly as they read a file
+(with `--since` to limit the period), and retention is deleting whole files.
+Each day's file starts with the capture description and the current
+cumulative records, so it can be read after older days are gone. Library
+operation counts are totals per agent run; readers add runs together. A
+`--since` report therefore still shows operation totals since each agent
+start, and says so.
+
+**`ariadne doctor`** reports whether capture works, whether kernel events
+and OpenSSL probes are available, what a probe hit costs on this host, and
+which libcrypto builds the probes recognise.
+
+Not built: a single overridable algorithm registry (classification lives
+with each source, plus a table in the CBOM exporter).
 
 ## 10. Safety, privacy and overhead
 
@@ -276,36 +427,81 @@ components; workloads become components that depend on them; runtime evidence
   application data. This is enforced in BPF, not only in userspace.
 - **Peer metadata** (remote address, SNI, certificate subject) is sensitive.
   Modes: `full`, `hashed`, `none`; default `hashed` for addresses, SNI kept.
-- **Privileges:** runs as root or with `CAP_BPF`, `CAP_PERFMON`,
-  `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`. No outbound network connections in v1.
+- **Privileges**, measured by dropping capabilities on the development
+  host: handshake capture needs `CAP_BPF`, `CAP_NET_ADMIN` and
+  `CAP_PERFMON`; attribution needs `CAP_SYS_PTRACE` and
+  `CAP_DAC_READ_SEARCH`; OpenSSL probes additionally need `CAP_SYS_ADMIN`
+  (on kernel 6.18; not checked elsewhere). The packaged service runs with
+  the first five only, so enabling probes means granting one more. The
+  agent makes no outbound network connections.
 - **Overhead budget:** under 1% of one core and under 100 MB RSS on a typical
-  host; under 5 µs added per probed operation. Latency numbers include probe
-  overhead, so they are for relative comparison (before/after, algorithm A vs
-  B); `doctor` measures and reports the per-host probe cost.
-- **Circuit breaker:** if ring-buffer drops or agent CPU exceed thresholds,
-  switch count-only probes to sampling, then detach the hottest probes, and
-  record the degradation in the inventory.
+  host. Library probes are opt-in (§5.1). For opted-in workloads, per-hit
+  probe cost is measured at startup (and by `doctor`), not assumed: M0 saw
+  26–35 µs on a cloud VM against 1–2 µs in the literature. At that cost the
+  default probe set adds roughly 0.2–1 ms to each handshake. The agent
+  multiplies measured cost by observed hit rate per process and keeps probes
+  within a configured budget (default 0.5% of the process's CPU time),
+  disabling the init set first and the asymmetric set last. The wire and
+  kernel sources do not use uprobes and are unaffected.
+- Latency numbers include probe overhead, so they are for relative comparison
+  (before/after, algorithm A vs B). Where measured per-hit cost is comparable
+  to the operation being timed, latency is reported as unreliable.
+- **Degradation:** OpenSSL probes are removed from a process that exceeds
+  the probe budget (§5.1). Ring-buffer drops in the wire source are counted,
+  exported as a metric and stated on the report; nothing sheds load
+  automatically there, and the agent does not limit its own CPU use.
 - Maps are bounded (LRU); all BPF programs are detached on exit.
 
-## 11. Platform requirements
+## 11. Platform, build and packaging
 
-- Linux x86_64 and arm64, kernel 5.15+ with BTF (RHEL 9, Ubuntu 22.04,
-  Debian 12 and later). fentry where available, kprobe fallback.
-- cgroup v2 for the preferred wire attach point; TC fallback.
-- Build: clang/LLVM for BPF objects, `bpf2go`, Go toolchain. CI runs the BPF
-  programs against a kernel matrix in VMs and against a matrix of OpenSSL
-  versions in containers.
+- **Tested:** developed on x86_64, kernel 6.18, Ubuntu 24.04, in one cloud
+  VM. CI runs the whole suite, including the root tests that load the BPF
+  programs, on GitHub-hosted runners:
+
+  | Machine | Kernel | Attribution | Probe hit | Kernel events |
+  |---|---|---|---|---|
+  | Ubuntu 22.04, x86_64 | 6.8 | connect/accept hooks | ~1.4 µs | attach |
+  | Ubuntu 24.04, x86_64 | 7.0 | not recorded | not recorded | not recorded |
+  | Ubuntu 24.04, ARM64 | 7.0 | not recorded | ~1 µs | attach |
+  | Development VM, x86_64 | 6.18 | direct | 27–38 µs | refused |
+
+  The first CI run found that the capture program did not load on kernel
+  6.8 (§5.2), which is now fixed and tested there. Not tried: RHEL-family
+  and Debian systems, kernels older than 6.8, real server software, and any
+  production load.
+- **ARM64:** capture, kernel crypto and the OpenSSL probes pass their tests
+  on the ARM64 runner, against Ubuntu 24.04's OpenSSL 3.0.13. The 1.1 layout
+  is unchecked on ARM64, and the agent still labels probe results there as
+  unverified.
+- **Requires:** BTF and a cgroup v2 mount. There is no TC fallback and no
+  kprobe fallback for kernel events. The minimum kernel version is unknown;
+  the features used suggest 5.8 or later for capture.
+- **OpenSSL builds checked:** 1.1.1w and 3.5.4 built from source, Ubuntu
+  24.04's 3.0.13 (x86_64 and ARM64) and Ubuntu 22.04's 3.0.2. Libraries are recognised by soname
+  (`libcrypto.so.3`, `libcrypto.so.1.1`); anything else, including a future
+  `libcrypto.so.4`, is refused rather than assumed compatible. The probe
+  test runs against every build under `ARIADNE_OPENSSL_DIR`.
+- **Build:** Go only. Generated BPF objects are committed; `make generate`
+  needs clang and is only for changing `bpf/*.c`.
+- **Packaging:** `make deb` builds amd64 and arm64 packages with a static
+  binary, a systemd unit and `/etc/ariadne/ariadne.env`. The service is not
+  enabled on install. The package was installed and purged cleanly and the
+  unit passes `systemd-analyze verify`, but the service has never been
+  started under systemd. There is no RPM.
+- **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
+  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner, and builds the
+  packages. It passes.
 
 ## 12. Milestones
 
 | # | Deliverable |
 |---|---|
-| M0 | Spike: OpenSSL symbol and struct validation across 1.1.1, 3.0, 3.5; uprobe cost measurement; cgroup_skb capture proof |
-| M1 | Wire TLS + SSH inventory, attribution, JSONL and CLI report |
-| M2 | OpenSSL probes, latency histograms, Prometheus |
-| M3 | Kernel crypto events and snapshotters; coverage-gap detection |
-| M4 | Algorithm registry, policy profiles, `verify`, CBOM export |
-| M5 | Hardening: circuit breaker, kernel/OpenSSL CI matrix, packaging (deb/rpm, systemd unit) |
+| M0 | Done — see `spike/RESULTS.md`. OpenSSL symbol validation on 1.1.1, 3.0, 3.5; uprobe cost; cgroup_skb capture proof |
+| M1 | Done. Wire TLS + SSH inventory, attribution, JSONL and CLI report |
+| M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
+| M3 | Done. Opt-in per-process OpenSSL probes, latency histograms, self-calibrated probe budget |
+| M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
+| M5 | Done except as noted. Built: store and retention, `doctor`, deb packaging and systemd unit, ARM64 builds, CI passing on three runners. Outstanding: other distributions' OpenSSL builds, kernels older than 6.8, RPM |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, QUIC, STARTTLS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
@@ -314,17 +510,39 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 
 ## 13. Risks and open questions
 
-1. **OpenSSL internals drift.** Struct offsets and internal call paths change
-   between releases and distro builds. Mitigated by the tiered identification
-   in §5.1 and the build-id offset table; M0 decides how much tier 3 is needed.
+1. **OpenSSL internals drift.** The probes read three private struct fields.
+   They are checked on three builds only, all x86_64. A distro build with a
+   different layout would produce `unidentified` records (visible) or, if the
+   bytes happen to look like a name, a wrong one (not visible). Testing more
+   distro builds, and ARM64, is outstanding.
+1a. **Uprobe cost varies thirtyfold between hosts**: 26–35 µs per hit on
+   the development VM, about 1 µs on the CI runners. Which is typical of
+   production hosts is unknown, so the agent measures it. Library probes are therefore opt-in, which means
+   v1's default inventory cannot name the TLS 1.3 authentication algorithm or
+   see non-protocol crypto (file encryption, token signing) in userspace.
+   That gap must be stated in every report. Cheaper mechanisms (USDT, a
+   provider shim, newer-kernel uprobe optimisations) are worth a later spike.
+1b. **Kernel function hooks are not available everywhere.** The development
+   host refuses fentry and LSM programs. Anything that depends on them
+   (kernel allocation events, and any future kernel-side attribution) has to
+   stay optional. The accept hook used for attribution on older kernels is
+   one such dependency.
 2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
    probes). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
-4. **Latency distortion** from probes on fast operations (tens of µs). Needs
-   measurement in M0 before promising absolute numbers.
-5. **Policy accuracy.** Deadlines in shipped profiles must be verified against
-   the final IR 8547, CNSA 2.0 and current OMB guidance.
+   M1 tests cover segmented handshakes and record headers split across
+   packets, but only with Go's and OpenSSL's TLS stacks, on loopback.
+4. **Latency distortion.** On a cloud VM the probe costs more than most
+   classical operations and several times more than a hybrid KEM once nested
+   hits are counted. Library latencies there are useful for slow operations
+   (ML-DSA and RSA signing) and for large relative changes, not as
+   measurements. The overhead estimate is itself approximate: return probes
+   are assumed to cost the same as entry probes.
+5. **Policy accuracy.** The shipped profiles encode the author's reading of
+   IR 8547, CNSA 2.0 and common deprecations. They need review by someone
+   who owns compliance before anyone relies on a PASS.
+
 ## References
 
 - CycloneDX 1.7 release: https://cyclonedx.org/news/cyclonedx-v1.7-released

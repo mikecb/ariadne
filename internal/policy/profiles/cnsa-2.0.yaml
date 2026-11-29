@@ -1,0 +1,47 @@
+name: cnsa-2.0
+description: Deviations from the NSA Commercial National Security Algorithm Suite 2.0 for what Ariadne can observe.
+basis: >-
+  CNSA 2.0 calls for ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 or SHA-512.
+  This profile flags observed use of anything else in key establishment,
+  signatures and bulk encryption. It does not cover firmware signing
+  (LMS/XMSS), does not encode the per-category transition dates, and is not
+  an assessment tool. Confirm against the current NSA advisory.
+rules:
+  - id: kex-not-mlkem1024
+    title: Key exchange does not include ML-KEM-1024
+    severity: high
+    match: {kind: handshake, kex: ["?*"]}
+    not: {kex: ["*MLKEM1024*", "*mlkem1024*"]}
+  - id: kex-unknown
+    title: Key exchange could not be observed
+    severity: info
+    match: {kind: handshake, kex: ""}
+  - id: cipher-not-aes256
+    title: Bulk cipher is not AES-256
+    severity: high
+    match: {kind: handshake, cipher: ["?*"]}
+    not: {cipher: ["*AES_256*", "*AES256*", "aes256-*"]}
+  - id: tls-hash-not-sha384
+    title: TLS cipher suite hash is weaker than SHA-384
+    severity: medium
+    match: {kind: handshake, protocol: tls, cipher: ["*SHA256", "*-SHA", "*MD5"]}
+  - id: tls-version-not-13
+    title: TLS version below 1.3
+    severity: high
+    match: {kind: handshake, protocol: tls, version: ["TLSv1.2", "TLSv1.1", "TLSv1.0", "SSLv3"]}
+  - id: library-kem-not-mlkem1024
+    title: Library key establishment is not ML-KEM-1024
+    severity: high
+    match: {kind: library-op, op: [key-agreement, encapsulate, decapsulate, encrypt, decrypt]}
+    not: {algorithm: ["ML-KEM-1024", "*MLKEM1024"]}
+  - id: library-signature-not-mldsa87
+    title: Library signatures are not ML-DSA-87
+    severity: high
+    match: {kind: library-op, op: [sign, verify]}
+    not: {algorithm: ["ML-DSA-87"]}
+  - id: disk-key-under-256
+    title: Disk encryption key provides less than 256-bit AES
+    severity: medium
+    advice: An XTS key is two AES keys, so AES-256-XTS needs a 512-bit key.
+    match: {kind: kernel, subsystem: dm-crypt, use: cipher, algorithm: ["*xts*"]}
+    below: {key_bits: 512}
