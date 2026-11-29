@@ -54,17 +54,29 @@ type wireFlowState struct {
 	Hdr          [8]uint8
 }
 
+type wireOwner struct {
+	_       structs.HostLayout
+	PidTgid uint64
+	Comm    [16]int8
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	wireMapActiveOpen   = "active_open"
-	wireMapEvents       = "events"
-	wireMapFlows        = "flows"
-	wireMapStats        = "stats"
-	wireProgWireEgress  = "wire_egress"
-	wireProgWireIngress = "wire_ingress"
-	wireVarUnusedEvent  = "unused_event"
+	wireMapActiveOpen     = "active_open"
+	wireMapEvents         = "events"
+	wireMapFlows          = "flows"
+	wireMapOwners         = "owners"
+	wireMapStats          = "stats"
+	wireProgOwnAccept2    = "own_accept2"
+	wireProgOwnAccept4    = "own_accept4"
+	wireProgOwnConnect4   = "own_connect4"
+	wireProgOwnConnect6   = "own_connect6"
+	wireProgWireEgress    = "wire_egress"
+	wireProgWireIngress   = "wire_ingress"
+	wireVarHaveSkbCurrent = "have_skb_current"
+	wireVarUnusedEvent    = "unused_event"
 )
 
 // loadWire returns the embedded CollectionSpec for wire.
@@ -109,6 +121,10 @@ type wireSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type wireProgramSpecs struct {
+	OwnAccept2  *ebpf.ProgramSpec `ebpf:"own_accept2"`
+	OwnAccept4  *ebpf.ProgramSpec `ebpf:"own_accept4"`
+	OwnConnect4 *ebpf.ProgramSpec `ebpf:"own_connect4"`
+	OwnConnect6 *ebpf.ProgramSpec `ebpf:"own_connect6"`
 	WireEgress  *ebpf.ProgramSpec `ebpf:"wire_egress"`
 	WireIngress *ebpf.ProgramSpec `ebpf:"wire_ingress"`
 }
@@ -120,6 +136,7 @@ type wireMapSpecs struct {
 	ActiveOpen *ebpf.MapSpec `ebpf:"active_open"`
 	Events     *ebpf.MapSpec `ebpf:"events"`
 	Flows      *ebpf.MapSpec `ebpf:"flows"`
+	Owners     *ebpf.MapSpec `ebpf:"owners"`
 	Stats      *ebpf.MapSpec `ebpf:"stats"`
 }
 
@@ -127,7 +144,8 @@ type wireMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type wireVariableSpecs struct {
-	UnusedEvent *ebpf.VariableSpec `ebpf:"unused_event"`
+	HaveSkbCurrent *ebpf.VariableSpec `ebpf:"have_skb_current"`
+	UnusedEvent    *ebpf.VariableSpec `ebpf:"unused_event"`
 }
 
 // wireObjects contains all objects after they have been loaded into the kernel.
@@ -153,6 +171,7 @@ type wireMaps struct {
 	ActiveOpen *ebpf.Map `ebpf:"active_open"`
 	Events     *ebpf.Map `ebpf:"events"`
 	Flows      *ebpf.Map `ebpf:"flows"`
+	Owners     *ebpf.Map `ebpf:"owners"`
 	Stats      *ebpf.Map `ebpf:"stats"`
 }
 
@@ -161,6 +180,7 @@ func (m *wireMaps) Close() error {
 		m.ActiveOpen,
 		m.Events,
 		m.Flows,
+		m.Owners,
 		m.Stats,
 	)
 }
@@ -169,19 +189,28 @@ func (m *wireMaps) Close() error {
 //
 // It can be passed to loadWireObjects or ebpf.CollectionSpec.LoadAndAssign.
 type wireVariables struct {
-	UnusedEvent *ebpf.Variable `ebpf:"unused_event"`
+	HaveSkbCurrent *ebpf.Variable `ebpf:"have_skb_current"`
+	UnusedEvent    *ebpf.Variable `ebpf:"unused_event"`
 }
 
 // wirePrograms contains all programs after they have been loaded into the kernel.
 //
 // It can be passed to loadWireObjects or ebpf.CollectionSpec.LoadAndAssign.
 type wirePrograms struct {
+	OwnAccept2  *ebpf.Program `ebpf:"own_accept2"`
+	OwnAccept4  *ebpf.Program `ebpf:"own_accept4"`
+	OwnConnect4 *ebpf.Program `ebpf:"own_connect4"`
+	OwnConnect6 *ebpf.Program `ebpf:"own_connect6"`
 	WireEgress  *ebpf.Program `ebpf:"wire_egress"`
 	WireIngress *ebpf.Program `ebpf:"wire_ingress"`
 }
 
 func (p *wirePrograms) Close() error {
 	return _WireClose(
+		p.OwnAccept2,
+		p.OwnAccept4,
+		p.OwnConnect4,
+		p.OwnConnect6,
 		p.WireEgress,
 		p.WireIngress,
 	)

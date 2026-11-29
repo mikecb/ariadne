@@ -198,13 +198,23 @@ binaries that §5.1 cannot see.
   16 KB per direction. For SSH it copies the first 3 KB per direction (banner
   and KEXINIT; anything after is public key-exchange data or ciphertext and is
   discarded in userspace). A missed segment ends capture for that direction.
-- **Attribution:** the task in whose context the first handshake bytes leave
-  the socket, read at egress. Handshake messages are written by the
-  application, so this is the owning process; it avoids extra kernel hooks and
-  was correct in every M1 test, but it is an inference, not a lookup, and has
-  not been tested under load or with socket hand-off between processes.
-  Userspace resolves the pid to executable, uid, cgroup, systemd unit and
-  container ID immediately, because clients can be short-lived.
+- **Attribution**, by one of two methods chosen at startup:
+  - *Direct* (kernel about 6.10 and later): the capture program asks which
+    task is running when the first handshake bytes leave the socket.
+    Handshake messages are written by the application, so this is the owning
+    process. It is an inference, untested under load or with socket hand-off
+    between processes.
+  - *Connect and accept hooks* (older kernels, where a packet program may
+    not ask for the running task): the task is recorded when a socket
+    connects (`cgroup/connect4`, `connect6`) or is accepted (fexit on
+    `inet_csk_accept`), and looked up by socket cookie. If the accept hook
+    cannot attach, only outgoing connections get a process.
+
+  The first CI run found the direct method is rejected on kernel 6.8, which
+  the original design had not anticipated. `doctor` and every report say
+  which method is in use and what it leaves out. Userspace resolves the pid
+  to executable, uid, cgroup, systemd unit and container ID immediately,
+  because clients can be short-lived.
 - **Role:** from the ClientHello direction for TLS. For SSH, from the socket's
   own SYN if it was seen, then KEXINIT role markers, then port numbers
   (flagged as a guess).
@@ -444,8 +454,10 @@ with each source, plus a table in the CBOM exporter).
 
 ## 11. Platform, build and packaging
 
-- **Tested:** x86_64, kernel 6.18, Ubuntu 24.04, in one cloud VM. That is
-  the whole list.
+- **Tested:** developed on x86_64, kernel 6.18, Ubuntu 24.04, in one cloud
+  VM. CI (see below) adds GitHub-hosted runners: Ubuntu 22.04 and 24.04 on
+  x86_64 and Ubuntu 24.04 on ARM64. See the pull request for what passes
+  where.
 - **Builds, never run:** ARM64. The wire and kernel programs are
   architecture-independent. The OpenSSL probe program is built per
   architecture and its ARM64 object reads the right argument registers, but

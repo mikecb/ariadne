@@ -67,8 +67,19 @@ func cmdDoctor(args []string) bool {
 		line("FAIL", "TLS/SSH handshake capture", err.Error())
 		ok = false
 	} else {
+		how := src.Attribution
 		src.Close()
 		line("ok", "TLS/SSH handshake capture", "programs load and attach at "+cg)
+		switch how {
+		case wire.AttributionPacket:
+			line("ok", "process attribution", "direct (kernel lets the capture program see the sending task)")
+		case wire.AttributionHooks:
+			line("ok", "process attribution", "through connect and accept hooks (older kernel)")
+		case wire.AttributionClientOnly:
+			line("warn", "process attribution", "outgoing connections only; accepted connections will have no process")
+		default:
+			line("warn", "process attribution", "unavailable; handshakes will be listed without a process")
+		}
 	}
 
 	var snap kcrypto.Snapshotter

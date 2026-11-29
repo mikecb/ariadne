@@ -17,6 +17,8 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
@@ -33,7 +35,24 @@ type Options struct {
 	Idle time.Duration
 	// Resolve maps a process to a workload.
 	Resolve func(pid int, comm string) inventory.Workload
+	// ForceHookAttribution uses the connect and accept hooks even where the
+	// kernel supports the direct method. For tests.
+	ForceHookAttribution bool
 }
+
+// How a socket's owning process is determined.
+const (
+	// AttributionPacket asks for the running task while handling the socket's
+	// outgoing packets. Needs a kernel of about 6.10 or later.
+	AttributionPacket = "packet"
+	// AttributionHooks records the task at connect and accept time.
+	AttributionHooks = "connect-accept"
+	// AttributionClientOnly means only the connect hook attached: accepted
+	// (server-side) connections have no process.
+	AttributionClientOnly = "connect-only"
+	// AttributionNone means no method is available on this kernel.
+	AttributionNone = "none"
+)
 
 // Stats are kernel-side counters.
 type Stats struct {
@@ -45,14 +64,23 @@ type Stats struct {
 
 // Source is an attached wire source.
 type Source struct {
-	objs   wireObjects
-	links  []link.Link
-	reader *ringbuf.Reader
-	opts   Options
-	tap    func(Event) // test hook: sees every decoded event
+	coll  *ebpf.Collection
+	extra []*ebpf.Collection
+	// ownersSpec describes the map the fallback programs share with the
+	// capture programs.
+	ownersSpec *ebpf.MapSpec
+	links      []link.Link
+	reader     *ringbuf.Reader
+	opts       Options
+	tap        func(Event) // test hook: sees every decoded event
 	// Cgroup is the directory the programs are attached to.
 	Cgroup string
+	// Attribution is one of the Attribution constants.
+	Attribution string
 }
+
+// fallbackProgs are loaded separately, and only where they are needed.
+var fallbackProgs = []string{"own_connect4", "own_connect6", "own_accept4", "own_accept2"}
 
 // FindCgroup2 returns the first cgroup v2 mount point.
 func FindCgroup2() (string, error) {
@@ -96,28 +124,107 @@ func Open(opts Options) (*Source, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
-	s := &Source{opts: opts, Cgroup: opts.CgroupPath}
-	if err := loadWireObjects(&s.objs, nil); err != nil {
+	s := &Source{opts: opts, Cgroup: opts.CgroupPath, Attribution: AttributionPacket}
+	spec, err := loadWire()
+	if err != nil {
+		return nil, fmt.Errorf("load BPF programs: %w", err)
+	}
+	direct := !opts.ForceHookAttribution && features.HaveProgramHelper(ebpf.CGroupSKB, asm.FnGetCurrentPidTgid) == nil
+	if err := spec.Variables["have_skb_current"].Set(boolU32(direct)); err != nil {
+		return nil, fmt.Errorf("load BPF programs: %w", err)
+	}
+	fallback := map[string]*ebpf.ProgramSpec{}
+	for _, name := range fallbackProgs {
+		fallback[name] = spec.Programs[name]
+		delete(spec.Programs, name)
+	}
+	s.ownersSpec = spec.Maps["owners"].Copy()
+	if s.coll, err = ebpf.NewCollection(spec); err != nil {
 		return nil, fmt.Errorf("load BPF programs: %w", err)
 	}
 	for _, a := range []struct {
-		t ebpf.AttachType
-		p *ebpf.Program
-	}{{ebpf.AttachCGroupInetIngress, s.objs.WireIngress}, {ebpf.AttachCGroupInetEgress, s.objs.WireEgress}} {
-		l, err := link.AttachCgroup(link.CgroupOptions{Path: opts.CgroupPath, Attach: a.t, Program: a.p})
+		t    ebpf.AttachType
+		prog string
+	}{{ebpf.AttachCGroupInetIngress, "wire_ingress"}, {ebpf.AttachCGroupInetEgress, "wire_egress"}} {
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: opts.CgroupPath, Attach: a.t, Program: s.coll.Programs[a.prog]})
 		if err != nil {
 			s.Close()
 			return nil, fmt.Errorf("attach to cgroup %s: %w", opts.CgroupPath, err)
 		}
 		s.links = append(s.links, l)
 	}
-	rd, err := ringbuf.NewReader(s.objs.Events)
+	if !direct {
+		s.attachFallback(fallback)
+	}
+	rd, err := ringbuf.NewReader(s.coll.Maps["events"])
 	if err != nil {
 		s.Close()
 		return nil, err
 	}
 	s.reader = rd
 	return s, nil
+}
+
+func boolU32(b bool) uint32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// loadFallback loads one fallback program against the shared owners map.
+func (s *Source) loadFallback(ps *ebpf.ProgramSpec) (*ebpf.Program, error) {
+	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{"owners": s.ownersSpec.Copy()},
+		Programs: map[string]*ebpf.ProgramSpec{ps.Name: ps},
+	}
+	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+		MapReplacements: map[string]*ebpf.Map{"owners": s.coll.Maps["owners"]},
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.extra = append(s.extra, coll)
+	return coll.Programs[ps.Name], nil
+}
+
+// attachFallback attaches whatever part of connect/accept attribution this
+// kernel allows, and records how far it got. Failing here never fails the
+// source: handshakes are still captured, just without a process.
+func (s *Source) attachFallback(progs map[string]*ebpf.ProgramSpec) {
+	s.Attribution = AttributionNone
+	connected := 0
+	for name, at := range map[string]ebpf.AttachType{"own_connect4": ebpf.AttachCGroupInet4Connect, "own_connect6": ebpf.AttachCGroupInet6Connect} {
+		p, err := s.loadFallback(progs[name])
+		if err != nil {
+			continue
+		}
+		l, err := link.AttachCgroup(link.CgroupOptions{Path: s.Cgroup, Attach: at, Program: p})
+		if err != nil {
+			continue
+		}
+		s.links = append(s.links, l)
+		connected++
+	}
+	if connected == 0 {
+		return
+	}
+	s.Attribution = AttributionClientOnly
+	// The accept hook has one program per kernel function signature; the
+	// verifier rejects the one that does not fit.
+	for _, name := range []string{"own_accept4", "own_accept2"} {
+		p, err := s.loadFallback(progs[name])
+		if err != nil {
+			continue
+		}
+		l, err := link.AttachTracing(link.TracingOptions{Program: p})
+		if err != nil {
+			continue
+		}
+		s.links = append(s.links, l)
+		s.Attribution = AttributionHooks
+		return
+	}
 }
 
 // Close detaches the programs and releases all kernel resources.
@@ -128,7 +235,12 @@ func (s *Source) Close() {
 	for _, l := range s.links {
 		l.Close()
 	}
-	s.objs.Close()
+	for _, c := range s.extra {
+		c.Close()
+	}
+	if s.coll != nil {
+		s.coll.Close()
+	}
 }
 
 // Stats reads the kernel-side counters.
@@ -136,7 +248,7 @@ func (s *Source) Stats() (Stats, error) {
 	var out [4]uint64
 	for i := range out {
 		var perCPU []uint64
-		if err := s.objs.Stats.Lookup(uint32(i), &perCPU); err != nil {
+		if err := s.coll.Maps["stats"].Lookup(uint32(i), &perCPU); err != nil {
 			return Stats{}, err
 		}
 		for _, v := range perCPU {

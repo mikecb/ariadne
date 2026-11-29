@@ -124,13 +124,38 @@ func TestSource(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	src, err := Open(Options{Idle: time.Second, Resolve: func(pid int, comm string) inventory.Workload {
+	// Both ways of finding a socket's process: whichever this kernel picks
+	// by itself, and the connect/accept hooks used on kernels that cannot
+	// ask for the running task from a packet program.
+	t.Run("default", func(t *testing.T) { testSource(t, false) })
+	t.Run("hook-attribution", func(t *testing.T) { testSource(t, true) })
+}
+
+func testSource(t *testing.T, forceHooks bool) {
+	src, err := Open(Options{Idle: time.Second, ForceHookAttribution: forceHooks, Resolve: func(pid int, comm string) inventory.Workload {
 		return inventory.Workload{PID: pid, Comm: comm}
 	}})
 	if err != nil {
 		t.Fatalf("%+v", err)
 	}
 	defer src.Close()
+	t.Logf("attribution: %s", src.Attribution)
+	if forceHooks && src.Attribution == AttributionPacket {
+		t.Fatal("hook attribution was requested but the direct method is in use")
+	}
+	// wantPID says whether a handshake in this role must carry our pid.
+	wantPID := func(role string) bool {
+		switch src.Attribution {
+		case AttributionPacket, AttributionHooks:
+			return true
+		case AttributionClientOnly:
+			return role == "client"
+		}
+		return false
+	}
+	if src.Attribution == AttributionNone {
+		t.Error("no way to attribute sockets to processes on this kernel")
+	}
 
 	var mu sync.Mutex
 	var got []inventory.Handshake
@@ -232,8 +257,11 @@ func TestSource(t *testing.T) {
 			if h.Protocol != "tls" || h.TLS.Version != tc.version || h.TLS.SNI != tc.sni || h.KexQuantum != tc.quantum || h.ClientOffersPQ != tc.offersPQ {
 				t.Errorf("%s: %+v tls %+v", name, h, h.TLS)
 			}
-			if h.Workload.PID != os.Getpid() {
+			if wantPID(role) && h.Workload.PID != os.Getpid() {
 				t.Errorf("%s: attributed to pid %d (%s), want %d", name, h.Workload.PID, h.Workload.Comm, os.Getpid())
+			}
+			if !wantPID(role) && h.Workload.PID != 0 {
+				t.Errorf("%s: attributed to pid %d although no method covers this role", name, h.Workload.PID)
 			}
 			if tc.wantNoPartial && len(h.Partial) != 0 {
 				t.Errorf("%s: partial %v", name, h.Partial)
@@ -252,7 +280,7 @@ func TestSource(t *testing.T) {
 			!strings.HasPrefix(h.SSH.ClientBanner, "SSH-2.0-Go") || slices.Contains(h.Partial, "role-guessed") {
 			t.Errorf("ssh/%s: %+v ssh %+v", role, h, h.SSH)
 		}
-		if h.Workload.PID != os.Getpid() {
+		if wantPID(role) && h.Workload.PID != os.Getpid() {
 			t.Errorf("ssh/%s: pid %d", role, h.Workload.PID)
 		}
 	}

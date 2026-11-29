@@ -425,6 +425,12 @@ func cmdRun(args []string) error {
 		return err
 	}
 	defer src.Close()
+	switch src.Attribution {
+	case wire.AttributionClientOnly:
+		col.notice("the process behind accepted (server-side) connections: this kernel only allows attributing outgoing connections")
+	case wire.AttributionNone:
+		col.notice("the process behind any connection: this kernel allows no attribution method, so handshakes are listed without a workload")
+	}
 	wireStat := reg.Counter("ariadne_wire_kernel_total", "Kernel-side counters of the wire source.", "counter")
 	reg.OnScrape(func() {
 		if st, err := src.Stats(); err == nil {

@@ -97,6 +97,24 @@ struct {
 	__type(value, __u8);
 } active_open SEC(".maps");
 
+/* Whether this kernel lets a cgroup_skb program ask which task is running
+ * (about 6.10 onwards). Set by the loader after probing. When it cannot, the
+ * owner of a socket is learned from the connect and accept hooks below. */
+volatile const __u32 have_skb_current = 1;
+
+struct owner {
+	__u64 pid_tgid;
+	char comm[16];
+};
+
+/* Socket cookie -> the task that connected or accepted it. Fallback only. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, __u64);
+	__type(value, struct owner);
+} owners SEC(".maps");
+
 enum { S_PACKETS, S_TRACKED, S_EVENTS, S_DROPS, S_MAX };
 
 struct {
@@ -146,8 +164,16 @@ static __always_inline void fill_hdr(struct event_hdr *h, const struct pkt *p, _
 	h->pid_tgid = 0;
 	__builtin_memset(h->comm, 0, sizeof(h->comm));
 	if (dir == DIR_EGRESS) {
-		h->pid_tgid = bpf_get_current_pid_tgid();
-		bpf_get_current_comm(h->comm, sizeof(h->comm));
+		if (have_skb_current) {
+			h->pid_tgid = bpf_get_current_pid_tgid();
+			bpf_get_current_comm(h->comm, sizeof(h->comm));
+		} else {
+			struct owner *o = bpf_map_lookup_elem(&owners, &p->cookie);
+			if (o) {
+				h->pid_tgid = o->pid_tgid;
+				__builtin_memcpy(h->comm, o->comm, sizeof(h->comm));
+			}
+		}
 	}
 }
 
@@ -391,6 +417,64 @@ SEC("cgroup_skb/egress")
 int wire_egress(struct __sk_buff *skb)
 {
 	return handle(skb, DIR_EGRESS);
+}
+
+/*
+ * Fallback attribution for kernels where cgroup_skb programs cannot ask for
+ * the current task. These run in the context of the process making the
+ * system call, once per connection, and are only attached when needed.
+ */
+static __always_inline void remember_owner(__u64 cookie)
+{
+	struct owner o = {};
+
+	if (!cookie)
+		return;
+	o.pid_tgid = bpf_get_current_pid_tgid();
+	bpf_get_current_comm(o.comm, sizeof(o.comm));
+	bpf_map_update_elem(&owners, &cookie, &o, BPF_ANY);
+}
+
+SEC("cgroup/connect4")
+int own_connect4(struct bpf_sock_addr *ctx)
+{
+	remember_owner(bpf_get_socket_cookie(ctx));
+	return 1;
+}
+
+SEC("cgroup/connect6")
+int own_connect6(struct bpf_sock_addr *ctx)
+{
+	remember_owner(bpf_get_socket_cookie(ctx));
+	return 1;
+}
+
+/*
+ * inet_csk_accept() returns the new socket. Its argument count changed in
+ * 6.10 (four before, two after), and the return value sits after the last
+ * argument, so there is one program per shape; the loader uses whichever the
+ * kernel accepts.
+ */
+struct sock;
+
+SEC("fexit/inet_csk_accept")
+int own_accept4(__u64 *ctx)
+{
+	struct sock *sk = (struct sock *)ctx[4];
+
+	if (sk)
+		remember_owner(bpf_get_socket_cookie(sk));
+	return 0;
+}
+
+SEC("fexit/inet_csk_accept")
+int own_accept2(__u64 *ctx)
+{
+	struct sock *sk = (struct sock *)ctx[2];
+
+	if (sk)
+		remember_owner(bpf_get_socket_cookie(sk));
+	return 0;
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
