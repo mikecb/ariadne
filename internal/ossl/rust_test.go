@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -18,34 +19,79 @@ import (
 	"github.com/mikecb/ariadne/internal/libscan"
 )
 
-func TestRustPath(t *testing.T) {
+// rustMatch reports whether a function spec, as namedTargets write them,
+// names a symbol, and the variant marker it would get.
+func rustMatch(spec, sym string) (bool, string) {
+	path, full, ok := rustName(sym)
+	if !ok {
+		return false, ""
+	}
+	spec, token, _ := strings.Cut(spec, "|")
+	if !globRe(spec).MatchString(path) || !strings.Contains(full, token) {
+		return false, ""
+	}
+	if m := variantMarker(full); m > 0 {
+		return true, namedMarkers[m-1].name
+	}
+	return true, ""
+}
+
+func TestRustName(t *testing.T) {
+	const legacyHash = "17h0123456789abcdefE"
 	for _, c := range []struct {
-		path, symbol string
+		spec, symbol string
 		want         bool
+		variant      string
 	}{
-		{"ring::ec::suite_b::ecdh::p256_ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p256_ecdh", true},
-		{"ring::ec::suite_b::ecdh::p256_ecdh", "_ZN4ring2ec7suite_b4ecdh9p256_ecdh17h0123456789abcdefE", true},
-		{"ring::ec::suite_b::ecdh::p256_ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p384_ecdh", false},
-		{"ring::ec::suite_b::ecdh::ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p256_ecdh", false},
-		{"ring::ec::suite_b::verify_jacobian_point_is_on_the_curve", "_RNvNtNtCskn6yFXVp0ZS_4ring2ec7suite_b42verify_affine_point_is_on_the_curve_scaled.llvm.8929109820464811974", false},
-		{"<ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair>::sign", "_RNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB5_12EcdsaKeyPair4sign", true},
-		{"<ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair>::sign", "_ZN4ring2ec7suite_b5ecdsa7signing12EcdsaKeyPair4sign17h0123456789abcdefE", true},
-		{"<ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair>::sign", "_RNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB5_12EcdsaKeyPair3new", false},
+		{"ring::ec::suite_b::ecdh::p256_ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p256_ecdh", true, ""},
+		{"ring::ec::suite_b::ecdh::p256_ecdh", "_ZN4ring2ec7suite_b4ecdh9p256_ecdh" + legacyHash, true, ""},
+		{"ring::ec::suite_b::ecdh::p256_ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p384_ecdh", false, ""},
+		{"ring::ec::suite_b::ecdh::ecdh", "_RNvNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b4ecdh9p256_ecdh", false, ""},
+		{"ring::ec::suite_b::verify_jacobian_point_is_on_the_curve", "_RNvNtNtCskn6yFXVp0ZS_4ring2ec7suite_b42verify_affine_point_is_on_the_curve_scaled.llvm.8929109820464811974", false, ""},
+		// An inherent method, in both manglings.
+		{"ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair::sign", "_RNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB5_12EcdsaKeyPair4sign", true, ""},
+		{"ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair::sign", "_ZN4ring2ec7suite_b5ecdsa7signing12EcdsaKeyPair4sign" + legacyHash, true, ""},
+		{"ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair::sign", "_RNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB5_12EcdsaKeyPair3new", false, ""},
 		// A closure inside the function is not the function.
-		{"<ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair>::sign", "_RNCNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB7_12EcdsaKeyPair4sign0B9_", false},
-		{"<ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair>::sign", "_ZN4ring2ec7suite_b5ecdsa7signing12EcdsaKeyPair4sign28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE", false},
+		{"ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair::sign", "_RNCNvMs1_NtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa7signingNtB7_12EcdsaKeyPair4sign0B9_", false, ""},
+		{"ring::ec::suite_b::ecdsa::signing::EcdsaKeyPair::sign", "_ZN4ring2ec7suite_b5ecdsa7signing12EcdsaKeyPair4sign28_$u7b$$u7b$closure$u7d$$u7d$" + legacyHash, false, ""},
+		// A trait method.
 		{"<ring::ec::suite_b::ecdsa::verification::EcdsaVerificationAlgorithm as ring::signature::VerificationAlgorithm>::verify",
-			"_RNvXNtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa12verificationNtB2_26EcdsaVerificationAlgorithmNtNtBa_9signature21VerificationAlgorithm6verify", true},
+			"_RNvXNtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa12verificationNtB2_26EcdsaVerificationAlgorithmNtNtBa_9signature21VerificationAlgorithm6verify", true, ""},
 		{"<ring::ec::suite_b::ecdsa::verification::EcdsaVerificationAlgorithm as ring::signature::VerificationAlgorithm>::verify",
-			"_ZN106_$LT$ring..ec..suite_b..ecdsa..verification..EcdsaVerificationAlgorithm$u20$as$u20$ring..signature..VerificationAlgorithm$GT$6verify17h0123456789abcdefE", true},
+			"_ZN125_$LT$ring..ec..suite_b..ecdsa..verification..EcdsaVerificationAlgorithm$u20$as$u20$ring..signature..VerificationAlgorithm$GT$6verify" + legacyHash, true, ""},
 		{"<ring::ec::curve25519::ed25519::verification::EdDSAParameters as ring::signature::VerificationAlgorithm>::verify",
-			"_RNvXNtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa12verificationNtB2_26EcdsaVerificationAlgorithmNtNtBa_9signature21VerificationAlgorithm6verify", false},
+			"_RNvXNtNtNtNtCskn6yFXVp0ZS_4ring2ec7suite_b5ecdsa12verificationNtB2_26EcdsaVerificationAlgorithmNtNtBa_9signature21VerificationAlgorithm6verify", false, ""},
+		// Generic functions: the newer mangling names the curve or
+		// parameter set, the older one does not.
+		{"elliptic_curve::scalar::nonzero::NonZeroScalar::random",
+			"_RINvMNtNtCsejnZxrJjyll_14elliptic_curve6scalar7nonzeroINtB3_13NonZeroScalarNtCs1abrsTf8fFf_4p3848NistP384E6randomNtNtCs39nzazunpCx_9rand_core2os5OsRngECs35KfaMvKT6B_10rustcrypto", true, "P-384"},
+		{"elliptic_curve::scalar::nonzero::NonZeroScalar::random", "_ZN14elliptic_curve6scalar7nonzero22NonZeroScalar$LT$C$GT$6random" + legacyHash, true, ""},
+		{"elliptic_curve::ecdh::diffie_hellman",
+			"_RINvNtCsejnZxrJjyll_14elliptic_curve4ecdh14diffie_hellmanNtCs9DrJTdiWuNF_4p2568NistP256INtNtNtB4_6scalar7nonzero13NonZeroScalarBT_ERINtNtCsdjugAoclEC2_10primeorder6affine11AffinePointBT_EECs35KfaMvKT6B_10rustcrypto", true, "P-256"},
+		{"<* as ecdsa::hazmat::SignPrimitive>::try_sign_prehashed_rfc6979",
+			"_RINvYNtNtNtCs9DrJTdiWuNF_4p25610arithmetic6scalar6ScalarINtNtCshQKzKTuw7zM_5ecdsa6hazmat13SignPrimitiveNtB9_8NistP256E26try_sign_prehashed_rfc6979NtNtCsgqZXwf9z0Ya_4sha26Sha256ECs35KfaMvKT6B_10rustcrypto", true, "P-256"},
+		{"ecdsa::hazmat::SignPrimitive::try_sign_prehashed_rfc6979", "_ZN5ecdsa6hazmat13SignPrimitive26try_sign_prehashed_rfc6979" + legacyHash, true, ""},
+		{"ml_kem::pke::EncryptionKey::encrypt", "_RNvMs_NtCscKGuw37Nwso_6ml_kem3pkeINtB4_13EncryptionKeyNtB6_14MlKem768ParamsE7encryptCs35KfaMvKT6B_10rustcrypto", true, "768"},
+		// A required part of the full name.
+		{"<x25519_dalek::x25519::PublicKey as core::convert::From>::from|Secret",
+			"_ZN117_$LT$x25519_dalek..x25519..PublicKey$u20$as$u20$core..convert..From$LT$$RF$x25519_dalek..x25519..StaticSecret$GT$$GT$4from" + legacyHash, true, ""},
+		{"<x25519_dalek::x25519::PublicKey as core::convert::From>::from|Secret",
+			"_ZN99_$LT$x25519_dalek..x25519..PublicKey$u20$as$u20$core..convert..From$LT$$u5b$u8$u3b$$u20$32$u5d$$GT$$GT$4from" + legacyHash, false, ""},
+		// Not Rust.
+		{"ring::ec::suite_b::ecdh::p256_ecdh", "_ZN4ring2ec7suite_b4ecdh9p256_ecdhE", false, ""},
 	} {
-		if got := parseRustPath(c.path).match(c.symbol); got != c.want {
-			t.Errorf("%s against %s: %v", c.path, c.symbol, got)
+		got, variant := rustMatch(c.spec, c.symbol)
+		if got != c.want || variant != c.variant {
+			path, full, _ := rustName(c.symbol)
+			t.Errorf("%s against %s (%q, %q): %v %q", c.spec, c.symbol, path, full, got, variant)
 		}
 	}
 }
+
+// legacyVariant is what a name gets of a curve or parameter set, which
+// the older mangling leaves out.
+var legacyVariant = regexp.MustCompile(`-(P-\d+|\d+)$`)
 
 // TestRustProbes runs Rust programs that perform a known number of each
 // public-key operation, one per crypto library, and compares the counts.
@@ -87,6 +133,9 @@ func TestRustProbes(t *testing.T) {
 		// a handshake needs, whatever else rustls chooses to do.
 		want    map[string]uint64
 		atLeast bool
+		// pure: library is "" and each operation is in its own crate,
+		// which is where any curve or parameter set comes from.
+		pure bool
 	}{
 		{bin: "awslc", library: "aws-lc", want: map[string]uint64{
 			// Two parties generate a key for each agreement.
@@ -104,6 +153,19 @@ func TestRustProbes(t *testing.T) {
 			"keygen EC-P-384": 6, "key-agreement ECDH-P-384": 3, "keygen ECDSA-P-384": 3, "sign ECDSA-P-384": 3, "verify ECDSA-P-384": 3,
 			"keygen ED25519": 3, "sign ED25519": 3, "verify ED25519": 3,
 			"sign RSA": 3, "verify RSA": 3,
+		}},
+		{bin: "rustcrypto", pure: true, want: map[string]uint64{
+			"keygen X25519": 3, "key-agreement X25519": 3,
+			// Each ECDSA key, and each party to an agreement.
+			"keygen EC-P-256": 9, "key-agreement ECDH-P-256": 3, "sign ECDSA-P-256": 3, "verify ECDSA-P-256": 3,
+			"keygen EC-P-384": 9, "key-agreement ECDH-P-384": 3, "sign ECDSA-P-384": 3, "verify ECDSA-P-384": 3,
+			"keygen ED25519": 3, "sign ED25519": 3, "verify ED25519": 3,
+			"keygen ML-KEM-768": 3, "encapsulate ML-KEM-768": 3, "decapsulate ML-KEM-768": 3,
+			"keygen ML-KEM-1024": 3, "encapsulate ML-KEM-1024": 3, "decapsulate ML-KEM-1024": 3,
+			// PKCS #1 v1.5 and PSS signatures; PKCS #1 v1.5 and OAEP
+			// encryption, of which only OAEP decryption has a function
+			// of its own.
+			"keygen RSA": 1, "sign RSA": 6, "verify RSA": 6, "encrypt RSA": 6, "decrypt RSA": 3,
 		}},
 		// Three handshakes between a rustls client and server in one
 		// process: each side agrees a key, the server signs, the client
@@ -137,20 +199,52 @@ func TestRustProbes(t *testing.T) {
 						t.Errorf("a stripped program was taken for %+v", lib)
 					}
 					// It is still reported as having the library.
-					crate := map[string]string{"aws-lc": "rust/aws-lc-rs", "ring": "rust/ring"}[c.library]
+					crate := map[string]string{"aws-lc": "rust/aws-lc-rs", "ring": "rust/ring", "": "rust/rsa"}[c.library]
 					if libs := new(libscan.Scanner).Executable(copy); !slices.Contains(libs, crate) {
 						t.Errorf("libraries found in the stripped program: %v", libs)
 					}
 					return
 				}
 				lib := detect(bin)
-				if lib.flavor != flavorNamed || lib.versions[c.library] == "" {
-					t.Fatalf("not recognised: %+v", lib)
+				want := c.want
+				if c.pure {
+					crates := []string{"ecdsa", "ed25519-dalek", "elliptic-curve", "ml-kem", "rsa", "x25519-dalek"}
+					var found []string
+					for l := range lib.versions {
+						found = append(found, l)
+					}
+					sort.Strings(found)
+					if lib.flavor != flavorNamed || !slices.Equal(found, crates) {
+						t.Fatalf("not recognised: %+v", lib)
+					}
+					// Every crate is there to see in its functions'
+					// symbols.
+					libs := new(libscan.Scanner).Executable(bin)
+					for _, c := range []string{"rust/ecdsa", "rust/ed25519-dalek", "rust/ml-kem", "rust/rsa", "rust/x25519-dalek"} {
+						if !slices.Contains(libs, c) {
+							t.Errorf("libscan found %v, not %s", libs, c)
+						}
+					}
+					// The older mangling does not name a curve.
+					legacy := true
+					for _, s := range lib.symbols {
+						legacy = legacy && !strings.HasPrefix(s, "_R")
+					}
+					if legacy {
+						want = map[string]uint64{}
+						for k, n := range c.want {
+							want[legacyVariant.ReplaceAllString(k, "")] += n
+						}
+					}
+				} else {
+					if lib.flavor != flavorNamed || lib.versions[c.library] == "" {
+						t.Fatalf("not recognised: %+v", lib)
+					}
+					if c.arg == "" && len(lib.versions) != 1 {
+						t.Errorf("libraries found: %v", lib.versions)
+					}
 				}
-				if c.arg == "" && len(lib.versions) != 1 {
-					t.Errorf("libraries found: %v", lib.versions)
-				}
-				t.Logf("%s %s: %d functions and %d markers to probe", c.library, lib.versions[c.library], len(lib.offsets), len(lib.markOffsets))
+				t.Logf("%v: %d functions and %d markers to probe", lib.versions, len(lib.offsets), len(lib.markOffsets))
 
 				arg := keyFile
 				if c.arg != "" {
@@ -196,14 +290,21 @@ func TestRustProbes(t *testing.T) {
 				t.Logf("%d probe hits", hits)
 				got := map[string]uint64{}
 				for _, o := range ops {
-					if o.Library != c.library || o.Layout != lib.versions[c.library] || o.Untimed || o.MeanMicros <= 0 || o.Quantum == "" {
+					library := c.library
+					if c.pure {
+						library = o.Library
+					}
+					// Counted where part of the operation was inlined.
+					untimed := c.pure && o.Op == "encrypt" && o.Algorithm == "RSA"
+					if _, ok := lib.versions[o.Library]; !ok || o.Library != library || o.Layout != lib.versions[o.Library] ||
+						o.Untimed != untimed || !untimed && o.MeanMicros <= 0 || o.Quantum == "" {
 						t.Errorf("record: %+v", o)
 					}
 					got[o.Op+" "+o.Algorithm] = o.Count
 				}
 				if c.atLeast {
 					t.Logf("recorded: %v", got)
-					for k, n := range c.want {
+					for k, n := range want {
 						if got[k] < n {
 							t.Errorf("%-28s counted %d, at least %d performed", k, got[k], n)
 						}
@@ -211,18 +312,18 @@ func TestRustProbes(t *testing.T) {
 					return
 				}
 				var keys []string
-				for k := range c.want {
+				for k := range want {
 					keys = append(keys, k)
 				}
 				for k := range got {
-					if _, ok := c.want[k]; !ok {
+					if _, ok := want[k]; !ok {
 						keys = append(keys, k)
 					}
 				}
 				sort.Strings(keys)
 				for _, k := range keys {
-					if got[k] != c.want[k] {
-						t.Errorf("%-28s counted %d, performed %d", k, got[k], c.want[k])
+					if got[k] != want[k] {
+						t.Errorf("%-28s counted %d, performed %d", k, got[k], want[k])
 					}
 				}
 			})

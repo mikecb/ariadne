@@ -764,6 +764,7 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		totalNS uint64
 		nested  uint64
 		hist    [32]uint64
+		untimed bool // a contributor was counted, not timed
 	}
 	merged := map[key]*acc{}
 	var k osslAggKey
@@ -776,8 +777,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		}
 		var mk key
 		var quantum string
+		var untimed bool
 		if k.Flavor == flavorNamed {
-			library, alg, nop, ok := namedAlgorithm(k.Nid)
+			library, alg, nop, u, ok := namedAlgorithm(k.Nid)
+			untimed = u
 			if !ok {
 				continue
 			}
@@ -801,6 +804,7 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			a = &acc{w: w, quantum: quantum}
 			merged[mk] = a
 		}
+		a.untimed = a.untimed || untimed
 		a.count += v.Count
 		a.totalNS += v.TotalNs
 		a.nested += v.Nested
@@ -816,9 +820,9 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		if a.count == 0 {
 			continue
 		}
-		if mk.library == "go" {
-			// Counted at entry only: there are no durations.
-			out = append(out, inventory.LibraryOp{Time: now, Workload: a.w, Library: "go", Layout: mk.layout,
+		if mk.library == "go" || a.untimed {
+			// Counted at entry only, at least in part: no durations.
+			out = append(out, inventory.LibraryOp{Time: now, Workload: a.w, Library: mk.library, Layout: mk.layout,
 				Op: mk.op, Algorithm: mk.alg, Quantum: a.quantum, Count: a.count, Untimed: true})
 			continue
 		}

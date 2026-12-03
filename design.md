@@ -40,7 +40,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5), as are aws-lc-rs and ring in Rust programs (§5.6). |
+| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -429,12 +429,17 @@ something.
 ### 5.6 Rust programs (uprobes)
 
 Built in `internal/ossl` (`rustbin.go`), on the same manager as §5.1 and
-§5.4. It covers aws-lc-rs and ring, the two crypto providers of rustls.
+§5.4. It covers aws-lc-rs and ring, the two crypto providers of rustls,
+and the pure-Rust public-key crates: RustCrypto's (`elliptic-curve` with
+`p256` and the other curves, `ecdsa`, `rsa`, `ml-kem`) and the dalek ones
+(`ed25519-dalek`, `x25519-dalek`).
 
 - **Detection.** Symbols with the prefix each library's build puts on its C
   code, `aws_lc_0_47_0_` or `ring_core_0_17_14_`, which also gives the
-  version reported. There is no fallback for a stripped executable: Rust
-  has nothing like Go's function table.
+  version reported. A pure-Rust crate is found by its functions alone, and
+  its version from its source paths in the executable's read-only data,
+  where they are (often not). There is no fallback for a stripped
+  executable: Rust has nothing like Go's function table.
 - **Named functions.** As for Go, the algorithm comes from which function
   was called. Unlike Go, return probes are safe, so calls are timed, and
   the rule of §5.1 that only the outermost probed call on a thread is
@@ -445,12 +450,22 @@ Built in `internal/ossl` (`rustbin.go`), on the same manager as §5.1 and
   - ring: mostly Rust functions, such as
     `ring::ec::suite_b::ecdh::p256_ecdh`. ring's algorithms are tables of
     function pointers, so these cannot have been inlined away.
-- **Rust names without a demangler.** Both of Rust's manglings spell a path
-  as its identifiers, each preceded by its length. A function is recognised
-  by those appearing in order with its own name last, which also leaves out
-  closures. This handles plain functions, methods and trait methods; it
-  does not handle generic functions, which is what the pure-Rust crates
-  would need.
+  - pure-Rust crates: the crate's generic functions, compiled into the
+    calling program once per type, such as
+    `elliptic_curve::ecdh::diffie_hellman::<p256::NistP256, ...>`, and
+    trait methods such as `<rsa::oaep::Oaep as PaddingScheme>::encrypt`.
+    Where a build inlined one, the next one listed may still be there
+    (ML-KEM encapsulation falls back to the K-PKE encryption inside it,
+    which a decapsulation also calls but, being nested, is not counted).
+    PKCS #1 v1.5 encryption is often inlined whole except for its padding
+    function, which is then probed at entry and counted without a time
+    (cookie bit 43); a record that includes such counts is marked untimed.
+- **Rust names.** Symbols are demangled (`ianlancetaylor/demangle`, both
+  the legacy and v0 schemes) and reduced to a path without type arguments,
+  `<X<T>>::f` written `X::f`, so one spec matches both manglings. A spec
+  can use `*` for a part (an implementing type) and require text in the
+  full name (`|Secret` for `From<&StaticSecret>`). Only symbols mentioning
+  a probed crate are demangled. Closures do not match.
 - **Curves.** Where one function serves every curve:
   - ring has a function per curve further down (a scalar multiplication,
     a scalar inversion). These are probed at entry as *markers*: a marker
@@ -462,20 +477,29 @@ Built in `internal/ossl` (`rustbin.go`), on the same manager as §5.1 and
     map of where that process keeps AWS-LC's built-in curves, which the
     loader fills from the symbol table and the process's load address.
     One pointer is read; an unknown one leaves the algorithm as `ECDSA`.
-- **Checked** on x86_64 with aws-lc-rs 1.19 and ring 0.17.14, built by Rust
-  1.90 (legacy mangling) and 1.97 (v0): exact counts from a program doing a
-  known number of each operation, and from three full handshakes between a
+  - In a pure-Rust crate, the v0 mangling (Rust 1.97's default, not 1.90's)
+    keeps a generic function's type arguments, so the curve (`NistP256`)
+    or ML-KEM parameter set (`MlKem768Params`) is read from its name when
+    probes are placed and carried in the cookie (bits 48-63). The legacy
+    mangling drops them, and such operations are reported as `ECDSA`,
+    `ML-KEM`.
+- **Checked** on x86_64 with aws-lc-rs 1.19, ring 0.17.14, and `p256`/`p384`
+  0.13, `ecdsa` 0.16, `rsa` 0.9, `ml-kem` 0.2, `ed25519-dalek` 2 and
+  `x25519-dalek` 2, built by Rust 1.90 (legacy mangling) and 1.97 (v0):
+  exact counts from a program doing a known number of each operation (for
+  the pure-Rust one, without curves under the legacy mangling), and from
+  three full handshakes between a
   rustls 0.23 client and server on each provider, with the ML-KEM hybrid
   group on aws-lc-rs. A stripped copy must be left alone and still be
   listed by §6. CI runs the same on ARM64.
 - **Limits.** Stripped programs. Other versions of either library were not
   tried, and AWS-LC's internal function names can change. The FIPS build of
-  AWS-LC and the `boring` crate were not tried. The pure-Rust crates
-  (RustCrypto, dalek) are detected and not probed: their operations are
-  generic functions compiled into the calling crate, which needs real
-  demangling, and how much survives inlining there is not known. Symmetric
-  ciphers, digests and key sizes are not reported. A hybrid key exchange
-  is reported as its parts.
+  AWS-LC and the `boring` crate were not tried. In the pure-Rust crates
+  what is inlined depends on the build (in the ones checked, PKCS #1 v1.5
+  decryption is not seen, and its encryption is counted untimed); an
+  Ed25519 key loaded from bytes counts as generated; ML-DSA, SLH-DSA and
+  `k256`'s ECDSA were not tried. Symmetric ciphers, digests and key sizes
+  are not reported. A hybrid key exchange is reported as its parts.
 
 ## 6. Discovery and coverage
 
@@ -494,8 +518,11 @@ As built in M2 (`internal/libscan`):
   messages name its source files (`.../ring-0.17.14/src/...`), and those
   strings survive stripping. An executable's read-only data is searched for
   the source paths of rustls, ring, aws-lc-rs and the pure-Rust public-key
-  crates, and reported as `rust/<crate>`. A build with its paths remapped
-  is missed, except for ring and aws-lc-rs where it has symbols.
+  crates, and reported as `rust/<crate>`. Where there is a symbol table,
+  crates are also found from their functions' symbols, which catches the
+  many crates (`ecdsa`, `p256`, the dalek ones) whose paths are not in the
+  data. A stripped build with its paths remapped is missed, except for
+  ring and aws-lc-rs.
 - Not detected: stripped static binaries of C libraries,
   and libraries loaded and unloaded between scans.
 
@@ -742,8 +769,8 @@ with each source, plus a table in the CBOM exporter).
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
-| After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), aws-lc-rs and ring probes in Rust programs (§5.6) |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, the pure-Rust crypto crates, GnuTLS/NSS, OTLP export |
+| After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6) |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,

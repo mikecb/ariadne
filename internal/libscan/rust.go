@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -23,7 +24,8 @@ const maxRodata = 256 << 20
 // crate's panic messages name its source files,
 // ".../ring-0.17.14/src/ec/suite_b.rs", and those strings survive stripping.
 // The C parts of ring and aws-lc-rs are also recognised by the prefix on
-// their symbols, for a build that had its paths trimmed.
+// their symbols, for a build that had its paths trimmed, and any crate by
+// the Rust symbols of its functions, where there is a symbol table.
 func rustLibs(f *elf.File, symbols map[string]bool) []string {
 	found := map[string]bool{}
 	if sec := f.Section(".rodata"); sec != nil && sec.Size <= maxRodata {
@@ -41,6 +43,10 @@ func rustLibs(f *elf.File, symbols map[string]bool) []string {
 			found["aws-lc-fips-sys"] = true
 		case strings.HasPrefix(name, "aws_lc_") && !found["aws-lc-fips-sys"]:
 			found["aws-lc-rs"] = true
+		case strings.HasPrefix(name, "_R") || strings.HasPrefix(name, "_ZN"):
+			if c := crateOf(name); c != "" {
+				found[c] = true
+			}
 		}
 	}
 	out := make([]string, 0, len(found))
@@ -75,4 +81,28 @@ func cratesIn(data []byte) (out []string) {
 		}
 	}
 	return out
+}
+
+// crateSymbols are the crates of rustCrates as a function symbol starts its
+// path: in the newer mangling "_" (ending the crate's hash), then the
+// name's length and the name with "_" for "-"; in the older, "_ZN" then
+// the same.
+var crateSymbols = func() (out []struct{ v0, legacy, crate string }) {
+	for _, c := range rustCrates {
+		id := strings.ReplaceAll(c, "-", "_")
+		id = strconv.Itoa(len(id)) + id
+		out = append(out, struct{ v0, legacy, crate string }{"_" + id, "_ZN" + id, c})
+	}
+	return out
+}()
+
+// crateOf returns the crate of rustCrates that a Rust symbol's path is in.
+func crateOf(sym string) string {
+	v0 := strings.HasPrefix(sym, "_R")
+	for _, c := range crateSymbols {
+		if v0 && strings.Contains(sym, c.v0) || !v0 && strings.HasPrefix(sym, c.legacy) {
+			return c.crate
+		}
+	}
+	return ""
 }

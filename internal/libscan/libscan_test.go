@@ -102,3 +102,19 @@ func TestCratesIn(t *testing.T) {
 		t.Errorf("got %v", got)
 	}
 }
+
+func TestCrateOf(t *testing.T) {
+	for sym, want := range map[string]string{
+		"_RNvMs3_NtCs4Isv26DdZ9m_12x25519_dalek6x25519NtB5_12StaticSecret14diffie_hellman":                  "x25519-dalek",
+		"_ZN12x25519_dalek6x2551912StaticSecret14diffie_hellman17h2df6db4e800e5e5cE":                        "x25519-dalek",
+		"_RINvNtCshQKzKTuw7zM_5ecdsa6hazmat15sign_prehashedNtCs9DrJTdiWuNF_4p2568NistP256ECs35KfaMvKT6B_1x": "ecdsa",
+		"_ZN5ecdsa6hazmat13SignPrimitive26try_sign_prehashed_rfc697917hef053b339049dce8E":                   "ecdsa",
+		"_ZN4core3ptr13drop_in_place17h0123456789abcdefE":                                                   "",
+		"_RNvNtCs1234_14my_ecdsa_tool4main":                                                                 "",
+		"_ZN14my_ecdsa_tool5ecdsa4sign17h0123456789abcdefE":                                                 "",
+	} {
+		if got := crateOf(sym); got != want {
+			t.Errorf("%s: %q, want %q", sym, got, want)
+		}
+	}
+}

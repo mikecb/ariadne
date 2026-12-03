@@ -47,7 +47,10 @@
  * the operation it is called from. Without bit 42, bits 8-15 can name an
  * argument (1-6) that is an AWS-LC EC_KEY: its first field points at the
  * key's curve, and the loader has listed where each process's built-in
- * curves are.
+ * curves are. Bits 48-63 can hold a marker already known from the
+ * function's name, such as the curve in a generic Rust function's type
+ * arguments. With bit 43 set the call is counted on entry and not timed,
+ * for a function that is only part of an operation.
  */
 #define FLAVOR_GO 16
 #define FLAVOR_NAMED 17
@@ -166,6 +169,23 @@ static __always_inline int entry(struct pt_regs *ctx)
 		}
 		return 0;
 	}
+	if (((cookie >> 16) & 0xff) == FLAVOR_NAMED && ((cookie >> 43) & 1)) {
+		if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+			c->nested += 1; /* part of the operation being timed */
+			return 0;
+		}
+		struct agg_key k = { .tgid = id >> 32, .op = op, .flavor = FLAVOR_NAMED };
+		k.nid = ((cookie >> 24) & 0xffff) | (__s32)((cookie >> 48) << 16);
+		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
+		if (!v) {
+			static const struct agg_val zero;
+			bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
+			v = bpf_map_lookup_elem(&aggs, &k);
+		}
+		if (v)
+			__sync_fetch_and_add(&v->count, 1);
+		return 0;
+	}
 	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
 		c->depth += 1;
 		c->nested += 1;
@@ -176,6 +196,7 @@ static __always_inline int entry(struct pt_regs *ctx)
 	n.flavor = (cookie >> 16) & 0xff;
 	if (n.flavor == FLAVOR_NAMED) {
 		n.nid = (cookie >> 24) & 0xffff;
+		n.mark = cookie >> 48;
 		/* Every argument is copied out first: indexing the registers
 		 * by a value from the cookie is not something the verifier
 		 * accepts. */
