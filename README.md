@@ -230,6 +230,14 @@ Operations are reported with library `nettle` and the version of
 without GnuTLS. The curve of an ECDSA or ECDH operation comes from the
 key's pointer to one of Nettle's curves.
 
+Where GnuTLS is built with leancrypto, it does ML-KEM (and so the
+X25519MLKEM768 key exchange) and ML-DSA with it, and the probes are also
+on `libleancrypto`'s exports: `lc_kyber_enc`, `lc_dilithium_sign` and the
+rest. Those take the parameter set as an argument or as the first field of
+the key, ciphertext or signature, and it is read from there, so operations
+are reported as `ML-KEM-768`, `ML-DSA-65` and so on, with library
+`leancrypto` and its release. `--gnutls-probes=false` leaves this out too.
+
 NSS does its arithmetic in a library that exports nothing to probe, so the
 probes are on its PK11 interface in `libnss3.so` (`PK11_SignWithMechanism`,
 `PK11_PubDeriveWithKDF`, `PK11_GenerateKeyPair`, `PK11_Encapsulate`, ...),
@@ -242,8 +250,9 @@ version.
 
 What it cannot do:
 
-- GnuTLS's ML-KEM and ML-DSA (done by leancrypto, where GnuTLS is built
-  with it) and its GOST algorithms are not probed.
+- GnuTLS's GOST algorithms are not probed, nor are leancrypto's other
+  algorithms (SLH-DSA, its own hybrids) or a leancrypto linked statically
+  into GnuTLS.
 - In NSS, a signature names no curve (the private key does not carry it in
   a public structure): `sign ECDSA`, where the verification is
   `verify ECDSA-P-256`. NSS 3.98's Kyber is reported as `KYBER768`;
@@ -254,8 +263,13 @@ What it cannot do:
 Checked in CI with the Nettle and NSS of Ubuntu 22.04 and 24.04 (Nettle
 3.9.1 and NSS 3.98 on 24.04), on x86_64 and ARM64: a C program doing a
 known number of each operation gives exact counts with Nettle, and at least
-those counts with NSS. GnuTLS and NSS TLS handshakes have not been checked
-end to end.
+those counts with NSS. So does a GnuTLS server (`gnutls-serv`) and an NSS
+one (`selfserv`) through TLS 1.3 handshakes over X25519 and P-256 with an
+ECDSA certificate and TLS 1.2 handshakes with RSA key transport: their
+key shares, agreements, signatures and RSA decryptions are all counted.
+leancrypto 1.9.1, built from source since Ubuntu's GnuTLS does not use it,
+gives exact counts from a C program calling it as GnuTLS does; a GnuTLS
+built with it has not been run.
 
 ### Java
 

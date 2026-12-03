@@ -52,7 +52,11 @@
  * arguments say whether it computes a public key or an agreement. Bits 48-63 can hold a marker already known from the
  * function's name, such as the curve in a generic Rust function's type
  * arguments. With bit 43 set the call is counted on entry and not timed,
- * for a function that is only part of an operation.
+ * for a function that is only part of an operation. With bit 45 set, the
+ * argument named by bits 8-15 is a leancrypto key, ciphertext or signature
+ * whose first field is its parameter set (1, 2 or 3), and with bit 46 the
+ * argument is the parameter set itself: the marker is then bits 48-63 plus
+ * the set, less one.
  *
  * Flavor 18 is an NSS PK11_* function, timed like an OpenSSL call. Its
  * arguments say the algorithm through NSS's public, ABI-stable structures:
@@ -326,11 +330,17 @@ static __always_inline int entry(struct pt_regs *ctx)
 			/* The key's curve is its first field (AWS-LC, older
 			 * BoringSSL) or its second, after a reference count
 			 * (BoringSSL in C++). */
-			void *key = (void *)args[(cookie >> 8) & 7];
-			if (key)
-				bpf_probe_read_user(fields, sizeof(fields), key);
+			__u64 key = args[(cookie >> 8) & 7];
+			if ((cookie >> 46) & 1)
+				fields[0] = key;
+			else if (key)
+				bpf_probe_read_user(fields, sizeof(fields), (void *)key);
 		}
-		{
+		if ((cookie >> 45) & 3) {
+			/* A leancrypto parameter set: an enum, in the low half. */
+			__u32 set = (__u32)fields[0];
+			n.mark = set >= 1 && set <= 3 ? (__u32)(cookie >> 48) + set - 1 : 0;
+		} else {
 #pragma unroll
 			for (int i = 0; i < 2; i++) {
 				struct group_key gk = { .tgid = id >> 32, .addr = fields[i] };

@@ -84,8 +84,63 @@ func nettleMarkers() (m []namedMarker) {
 	return m
 }
 
-// detectShared describes Nettle's libhogweed or NSS's libnss3, or returns a
-// zero library for any other file.
+// leancryptoTargets are leancrypto's ML-KEM and ML-DSA functions, which
+// GnuTLS uses where it is built with leancrypto. GnuTLS calls the generic
+// ones, which take the parameter set as an argument (key generation) or
+// in the first field of a key, ciphertext or signature; the per-set ones
+// are named by it.
+func leancryptoTargets() (t []namedTarget) {
+	const lc = "leancrypto"
+	set := func(alg string, op uint64, value bool, funcs ...string) namedTarget {
+		return namedTarget{library: lc, algorithm: alg, op: op, curve: true, set: alg, setValue: value, funcs: funcs}
+	}
+	t = append(t,
+		set("ML-KEM", opKeygen, true, "lc_kyber_keypair:4", "lc_kyber_keypair_from_seed:5"),
+		set("ML-KEM", opEncapsulate, false, "lc_kyber_enc:3", "lc_kyber_enc_kdf:4"),
+		set("ML-KEM", opDecapsulate, false, "lc_kyber_dec:3", "lc_kyber_dec_kdf:4"),
+		set("ML-DSA", opKeygen, true, "lc_dilithium_keypair:4", "lc_dilithium_keypair_from_seed:5"),
+		set("ML-DSA", opSign, false, "lc_dilithium_sign:4", "lc_dilithium_sign_ctx:5", "lc_dilithium_sign_final:3"),
+		set("ML-DSA", opVerify, false, "lc_dilithium_verify:4", "lc_dilithium_verify_ctx:5", "lc_dilithium_verify_final:3"),
+	)
+	for _, k := range []string{"512", "768", "1024"} {
+		t = append(t, nt(lc, "ML-KEM-"+k, opKeygen, false, []string{"lc_kyber_" + k + "_keypair"}))
+	}
+	for _, k := range []string{"44", "65", "87"} {
+		f := "lc_dilithium_" + k + "_"
+		t = append(t,
+			nt(lc, "ML-DSA-"+k, opKeygen, false, []string{f + "keypair"}),
+			nt(lc, "ML-DSA-"+k, opSign, false, []string{f + "sign", f + "sign_ctx", f + "sign_final"}),
+			nt(lc, "ML-DSA-"+k, opVerify, false, []string{f + "verify", f + "verify_ctx", f + "verify_final"}))
+	}
+	return t
+}
+
+// leancryptoMarkers are its parameter sets, in the order of its enums
+// (lc_kyber_type, lc_dilithium_type), which start at 1.
+func leancryptoMarkers() (m []namedMarker) {
+	for _, n := range []string{"1024", "768", "512"} {
+		m = append(m, namedMarker{library: "leancrypto", name: n, set: "ML-KEM"})
+	}
+	for _, n := range []string{"87", "65", "44"} {
+		m = append(m, namedMarker{library: "leancrypto", name: n, set: "ML-DSA"})
+	}
+	return m
+}
+
+// setMarkers is where each parameter set's markers start, numbered from 1
+// as the kernel side has them.
+var setMarkers = func() map[string]int {
+	out := map[string]int{}
+	for i, m := range namedMarkers {
+		if m.set != "" && out[m.set] == 0 {
+			out[m.set] = i + 1
+		}
+	}
+	return out
+}()
+
+// detectShared describes Nettle's libhogweed, leancrypto or NSS's libnss3,
+// or returns a zero library for any other file.
 func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bool)) library {
 	names, _ := f.DynString(elf.DT_SONAME)
 	if len(names) == 0 {
@@ -93,14 +148,19 @@ func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 	}
 	switch {
 	case strings.HasPrefix(names[0], "libhogweed.so"):
-		return detectNettle(f, path, offset)
+		return detectExports(f, path, offset, "nettle", "libhogweed.so.")
+	case strings.HasPrefix(names[0], "libleancrypto"):
+		return detectExports(f, path, offset, "leancrypto", "")
 	case names[0] == "libnss3.so":
 		return detectNSS(f, offset)
 	}
 	return library{}
 }
 
-func detectNettle(f *elf.File, path string, offset func(addr uint64) (uint64, bool)) (lib library) {
+// detectExports finds one library's named targets among a shared library's
+// exports, and its markers' objects. Its version is taken from the file's
+// name after prefix, or after ".so." without one.
+func detectExports(f *elf.File, path string, offset func(addr uint64) (uint64, bool), name, prefix string) (lib library) {
 	syms, _ := f.DynamicSymbols()
 	funcs, objects := map[string]uint64{}, map[string]uint64{}
 	for _, s := range syms {
@@ -116,16 +176,16 @@ func detectNettle(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 	}
 	taken := map[uint64]bool{}
 	for i, t := range namedTargets {
-		if t.library != "nettle" {
+		if t.library != name {
 			continue
 		}
 		for _, want := range t.funcs {
-			name, arg, _ := strings.Cut(want, ":")
+			fn, arg, _ := strings.Cut(want, ":")
 			keyArg, _ := strconv.ParseUint(arg, 10, 8)
-			if addr, ok := funcs[name]; ok {
+			if addr, ok := funcs[fn]; ok {
 				if off, ok := offset(addr); ok && !taken[off] {
 					taken[off] = true
-					lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, namedCookie(i, keyArg, 0))
+					lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, fn), append(lib.offsets, off), append(lib.cookies, namedCookie(i, keyArg, 0))
 				}
 			}
 		}
@@ -134,27 +194,33 @@ func detectNettle(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 		return library{}
 	}
 	for i, mk := range namedMarkers {
-		if addr, ok := objects[mk.object]; ok && mk.library == "nettle" {
+		if addr, ok := objects[mk.object]; ok && mk.library == name && mk.object != "" {
 			if lib.objects == nil {
 				lib.objects = map[uint64]uint32{}
 			}
 			lib.objects[addr] = uint32(i + 1)
 		}
 	}
-	// The file's name carries libhogweed's own version, which moves with
-	// Nettle's (6.8 is Nettle 3.9). The soname carries only its ABI.
-	// A process's maps name the file itself, not the link to it; a path
-	// given by hand may be the link. (Not resolved whole: under
-	// /proc/PID/root that would leave the process's root.)
+	// The file's name carries the library's version: libhogweed's own,
+	// which moves with Nettle's (6.8 is Nettle 3.9), and leancrypto's
+	// release. The soname carries only the ABI. A process's maps name the
+	// file itself, not the link to it; a path given by hand may be the
+	// link. (Not resolved whole: under /proc/PID/root that would leave the
+	// process's root.)
 	base := filepath.Base(path)
 	if target, err := os.Readlink(path); err == nil {
 		base = filepath.Base(target)
 	}
-	version := strings.TrimPrefix(base, "libhogweed.so.")
+	version := ""
+	if prefix != "" {
+		version = strings.TrimPrefix(base, prefix)
+	} else if _, v, ok := strings.Cut(base, ".so."); ok {
+		version = v
+	}
 	if !regexp.MustCompile(`^\d+(\.\d+)*$`).MatchString(version) {
 		version = ""
 	}
-	lib.flavor, lib.versions, lib.shared = flavorNamed, map[string]string{"nettle": version}, true
+	lib.flavor, lib.versions, lib.shared = flavorNamed, map[string]string{name: version}, true
 	lib.base = firstLoad(f)
 	return lib
 }
