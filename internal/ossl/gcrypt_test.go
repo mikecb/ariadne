@@ -25,7 +25,8 @@ func TestDetectGcrypt(t *testing.T) {
 	for _, s := range lib.symbols {
 		probed[s] = true
 	}
-	for _, want := range []string{"gcry_pk_genkey", "gcry_pk_sign", "gcry_pk_verify", "gcry_pk_encrypt", "gcry_pk_decrypt", "gcry_pk_hash_sign", "gcry_ecc_mul_point"} {
+	// gcry_pk_hash_sign is from 1.10 (Ubuntu 22.04 has 1.9).
+	for _, want := range []string{"gcry_pk_genkey", "gcry_pk_sign", "gcry_pk_verify", "gcry_pk_encrypt", "gcry_pk_decrypt", "gcry_ecc_mul_point"} {
 		if !probed[want] {
 			t.Errorf("%s not probed", want)
 		}
@@ -125,10 +126,14 @@ func gcryptProbes(t *testing.T, bin string, kem bool) {
 	t.Helper()
 	want := map[string]uint64{
 		"keygen RSA": 1, "sign RSA": 3, "verify RSA": 3, "encrypt RSA": 2, "decrypt RSA": 2,
-		"keygen EC-P-256": 1, "sign ECDSA-P-256": 3 + 1, "verify ECDSA-P-256": 3 + 1, "key-agreement ECDH-P-256": 2,
+		"keygen EC-P-256": 1, "sign ECDSA-P-256": 3, "verify ECDSA-P-256": 3, "key-agreement ECDH-P-256": 2,
 		"keygen ED25519": 1, "sign ED25519": 2, "verify ED25519": 2,
 		// gcry_pk_genkey, then gcry_ecc_mul_point.
 		"keygen X25519": 1 + 2, "key-agreement X25519": 2 + 2,
+	}
+	if out, _ := exec.Command(bin, "hash").Output(); strings.TrimSpace(string(out)) == "yes" {
+		want["sign ECDSA-P-256"]++
+		want["verify ECDSA-P-256"]++
 	}
 	if out, _ := exec.Command(bin, "kem").Output(); strings.TrimSpace(string(out)) == "yes" {
 		want["keygen ML-KEM-768"], want["encapsulate ML-KEM-768"], want["decapsulate ML-KEM-768"] = 1, 2, 2

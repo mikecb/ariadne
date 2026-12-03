@@ -1,12 +1,14 @@
 // Performs a known number of each public-key operation through libgcrypt,
 // as GnuPG calls it, once told to on stdin. Given "kem", says whether this
-// libgcrypt has its KEM interface (1.11) and exits.
+// libgcrypt has its KEM interface (1.11) and exits; given "hash", whether it
+// has gcry_pk_hash_sign (1.10).
 #include <stdio.h>
 #include <string.h>
 
 #include <gcrypt.h>
 
 #define HAVE_KEM (GCRYPT_VERSION_NUMBER >= 0x010b00)
+#define HAVE_HASH_SIGN (GCRYPT_VERSION_NUMBER >= 0x010a00)
 
 static int fail(const char *what, gcry_error_t err) {
 	fprintf(stderr, "%s failed: %s\n", what, gcry_strerror(err));
@@ -81,13 +83,15 @@ static int run(void) {
 	}
 	gcry_sexp_release(data), gcry_sexp_release(pub), gcry_sexp_release(priv);
 
-	// P-256: 1 keygen, 3 + 1 sign, 3 + 1 verify, 2 agreements.
+	// P-256: 1 keygen, 3 sign, 3 verify (and 1 each through
+	// gcry_pk_hash_sign), 2 agreements.
 	if (genkey("(genkey(ecc(curve nistp256)))", &pub, &priv))
 		return 1;
 	CHECK("gcry_sexp_build", gcry_sexp_build(&data, NULL, "(data(flags raw)(value %b))", 32, hash));
 	if (signs(pub, priv, data, 3))
 		return 1;
 	gcry_sexp_release(data);
+#if HAVE_HASH_SIGN
 	gcry_md_hd_t hd;
 	CHECK("gcry_md_open", gcry_md_open(&hd, GCRY_MD_SHA256, 0));
 	gcry_md_write(hd, "message", 7);
@@ -96,6 +100,7 @@ static int run(void) {
 	CHECK("gcry_pk_hash_verify", gcry_pk_hash_verify(sig, "(data(flags raw)(hash %s %b))", pub, hd, NULL));
 	gcry_sexp_release(sig);
 	gcry_md_close(hd);
+#endif
 	if (ecdh(pub, priv))
 		return 1;
 	gcry_sexp_release(pub), gcry_sexp_release(priv);
@@ -136,6 +141,10 @@ static int run(void) {
 int main(int argc, char **argv) {
 	if (argc > 1 && strcmp(argv[1], "kem") == 0) {
 		puts(HAVE_KEM ? "yes" : "no");
+		return 0;
+	}
+	if (argc > 1 && strcmp(argv[1], "hash") == 0) {
+		puts(HAVE_HASH_SIGN ? "yes" : "no");
 		return 0;
 	}
 	if (!gcry_check_version(GCRYPT_VERSION))

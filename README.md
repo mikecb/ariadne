@@ -300,8 +300,8 @@ What it cannot do:
   which is not read: `sign RSA`.
 - A program that links libgcrypt statically is not probed.
 
-Checked in CI with the libgcrypt of Ubuntu 22.04 and 24.04 (1.10.3 on
-24.04), on x86_64 and ARM64, and with libgcrypt 1.11.0 built from source
+Checked in CI with the libgcrypt of Ubuntu 22.04 and 24.04 (1.9.4 and
+1.10.3; the `hash_` variants are from 1.10), on x86_64 and ARM64, and with libgcrypt 1.11.0 built from source
 (`scripts/build-libgcrypt.sh`) for ML-KEM: a C program doing a known number
 of each operation, as GnuPG calls them, gives exact counts. A `gpg-agent`,
 probed while `gpg` makes Ed25519, X25519 and P-256 keys, signs and

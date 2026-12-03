@@ -641,7 +641,8 @@ and systemd's journal sealing use it too. `attach` takes each mapped
   which goes into the nid with what kind it is.
 - **Version** from the banner libgcrypt keeps in its read-only data
   ("This is Libgcrypt 1.10.3 ...").
-- **Checked** in CI with Ubuntu 22.04's and 24.04's libgcrypt (1.10.3),
+- **Checked** in CI with Ubuntu 22.04's and 24.04's libgcrypt (1.9.4 and
+  1.10.3; the `hash_` functions are from 1.10),
   on x86_64 and ARM64, and with 1.11.0 built from release tarballs
   (`scripts/build-libgcrypt.sh`) for ML-KEM-768: a C program doing a
   known number of each operation as GnuPG calls them gives exact counts.
