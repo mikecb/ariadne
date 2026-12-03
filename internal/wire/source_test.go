@@ -519,6 +519,11 @@ func testSource(t *testing.T, forceHooks bool) {
 		}
 	}
 	for _, h := range got {
+		// The HTTP server's port is a TCP one: a UDP socket, such as the
+		// QUIC server's, can have the same number.
+		if h.Protocol == "quic" || h.Protocol == "ike" {
+			continue
+		}
 		if strings.HasSuffix(h.Local, fmt.Sprintf(":%d", httpPort)) || strings.HasSuffix(h.Remote, fmt.Sprintf(":%d", httpPort)) {
 			t.Errorf("plain HTTP produced a handshake: %+v", h)
 		}
