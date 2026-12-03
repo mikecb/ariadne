@@ -39,5 +39,6 @@ Description: Inventory of the cryptography actually used on a host
 CONTROL
 
 mkdir -p "$out"
-dpkg-deb --root-owner-group --build "$root" "$out/ariadne_${version}_${arch}.deb" >/dev/null
+# xz, not Ubuntu's default zstd, which dpkg on Debian 11 and earlier cannot read.
+dpkg-deb -Zxz --root-owner-group --build "$root" "$out/ariadne_${version}_${arch}.deb" >/dev/null
 echo "$out/ariadne_${version}_${arch}.deb"

@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/kver"
 )
 
 // Selector chooses workloads to probe.
@@ -96,7 +97,7 @@ type Manager struct {
 	Calibrated     bool
 	CalibrationErr error
 	// LayoutsChecked is false on architectures where the struct offsets the
-	// probes rely on have never been tested.
+	// probes rely on have never been tested: anything but amd64 and arm64.
 	LayoutsChecked bool
 
 	procs    map[int]*proc
@@ -109,6 +110,8 @@ type Manager struct {
 	// processes selected, almost all of them map the same few files.
 	flavors map[fileID]int
 	capped  bool // the process limit has been reported
+	// refused holds the libcrypto paths already reported as unsupported.
+	refused map[string]bool
 }
 
 type fileID struct {
@@ -172,10 +175,11 @@ func Open(opts Options) (*Manager, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
-	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64", procs: map[int]*proc{}, known: map[int]inventory.Workload{},
+	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}}
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
-		return nil, fmt.Errorf("load BPF programs: %w", err)
+		// The probes tell their targets apart by attach cookie, new in 5.15.
+		return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "OpenSSL probes", 5, 15)
 	}
 	if cost, err := m.calibrate(); err == nil {
 		m.HitCost, m.Calibrated = cost, true
@@ -332,7 +336,15 @@ func (m *Manager) rescan(now time.Time) (notices []string) {
 		if err != nil {
 			// A selected process without OpenSSL is not a problem to
 			// report; a failed attach is.
-			if !errors.Is(err, errNoOpenSSL) {
+			var unsup unsupportedError
+			if errors.As(err, &unsup) {
+				// Said once per library, not once per process using it.
+				if !m.refused[unsup.library] {
+					m.refused[unsup.library] = true
+					notices = append(notices, fmt.Sprintf(
+						"OpenSSL probes: %s (first seen in pid %d, %s); operations in processes using it are not observed", err, pid, w.Name()))
+				}
+			} else if !errors.Is(err, errNoOpenSSL) {
 				notices = append(notices, fmt.Sprintf("OpenSSL probes not attached to pid %d (%s): %v", pid, w.Name(), err))
 			}
 			m.skipped[pid] = now
@@ -355,11 +367,20 @@ func (m *Manager) rescan(now time.Time) (notices []string) {
 
 var errNoOpenSSL = errors.New("no OpenSSL libcrypto found")
 
+// unsupportedError is returned for a process that maps a libcrypto the probes
+// refuse: a newer OpenSSL than any checked, BoringSSL, AWS-LC or LibreSSL.
+type unsupportedError struct{ library string }
+
+func (e unsupportedError) Error() string {
+	return e.library + " is not an OpenSSL version the probes support"
+}
+
 // attach finds libcrypto in a process and probes it for that process only.
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
 	// Candidates: mapped libcrypto, then the executable itself (static link).
 	var candidates []string
+	mapped := ""
 	if f, err := os.Open(filepath.Join(root, "maps")); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
@@ -367,6 +388,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			if len(fields) >= 6 && strings.HasPrefix(filepath.Base(fields[5]), "libcrypto.so") {
 				// Through the process's own root, so container copies resolve.
 				candidates = append(candidates, filepath.Join(root, "root", fields[5]))
+				mapped = fields[5]
 				break
 			}
 		}
@@ -408,6 +430,9 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 		}
 		return p, nil
 	}
+	if mapped != "" {
+		return nil, unsupportedError{mapped}
+	}
 	return nil, errNoOpenSSL
 }
 
@@ -418,10 +443,11 @@ func closeAll(ls []link.Link) {
 }
 
 // Layout names the struct layout family the probes would use for a libcrypto
-// file ("1.1" or "3"), or "" if the file is not an OpenSSL they support.
+// file ("1.1", "3" or "4"), or "" if the file is not an OpenSSL they support.
 func Layout(path string) string { return layouts[detectFlavor(path)].name }
 
-// detectFlavor reports 3 for an OpenSSL 3 libcrypto, 1 for 1.1, 0 otherwise.
+// detectFlavor reports 4 for an OpenSSL 4 libcrypto, 3 for OpenSSL 3, 1 for
+// 1.1, and 0 otherwise.
 // BoringSSL and AWS-LC share function names but not struct layouts, so they
 // are refused.
 func detectFlavor(path string) int {
@@ -443,11 +469,13 @@ func detectFlavor(path string) int {
 	if !defined["EVP_PKEY_derive"] || defined["BORINGSSL_self_test"] || defined["AWSLC_version_string"] || defined["awslc_version_string"] {
 		return 0
 	}
-	// A shared library says which ABI it is. Only the two families whose
-	// layouts were checked are accepted; a future libcrypto.so.4 is refused
-	// rather than assumed to look like 3.
+	// A shared library says which ABI it is. Only the families whose layouts
+	// were checked are accepted; a future libcrypto.so.5 is refused rather
+	// than assumed to look like 4.
 	if sonames, _ := f.DynString(elf.DT_SONAME); len(sonames) > 0 {
 		switch sonames[0] {
+		case "libcrypto.so.4":
+			return 4
 		case "libcrypto.so.3":
 			return 3
 		case "libcrypto.so.1.1":
@@ -458,6 +486,12 @@ func detectFlavor(path string) int {
 	// No soname: OpenSSL linked into an executable. Go by its symbols.
 	switch {
 	case defined["EVP_PKEY_CTX_new_from_name"]:
+		// OpenSSL 4 has this too, with a different layout, and no statically
+		// linked 4 has been checked. EVP_MD_meth_new exists in every 3.x and
+		// was removed in 4.0, so its absence means "not known to be 3".
+		if !defined["EVP_MD_meth_new"] {
+			return 0
+		}
 		return 3
 	case defined["OPENSSL_init_crypto"]:
 		return 1

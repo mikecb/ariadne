@@ -26,9 +26,9 @@
 /* Attach cookie, built by the loader:
  *   bits  0-7   operation
  *   bits  8-15  argument kind: 0 = EVP_PKEY_CTX*, 1 = EVP_MD_CTX*
- *   bits 16-23  flavor: 1 = OpenSSL 1.1 layout, 3 = OpenSSL 3 layout
+ *   bits 16-23  flavor: 1 = OpenSSL 1.1 layout, 3 and 4 = OpenSSL 3 and 4 layouts
  *   bits 24-31  offset of EVP_MD_CTX.pctx
- *   bits 32-39  offset of EVP_PKEY_CTX.keytype (flavor 3)
+ *   bits 32-39  offset of EVP_PKEY_CTX.keytype (flavors 3 and 4)
  *   bit  40     the second argument is an output buffer; NULL there means the
  *               caller is only asking for the output length
  *   bit  41     only count when EVP_PKEY_CTX.operation is key generation
@@ -127,7 +127,7 @@ int ossl_entry(struct pt_regs *ctx)
 	if (((cookie >> 8) & 0xff) == 1 && pctx)
 		bpf_probe_read_user(&pctx, sizeof(pctx), pctx + md_pctx_off);
 	if (pctx && ((cookie >> 41) & 1)) {
-		/* EVP_PKEY_CTX.operation is the first field in OpenSSL 3. */
+		/* EVP_PKEY_CTX.operation is the first field in OpenSSL 3 and 4. */
 		__s32 operation = 0;
 		bpf_probe_read_user(&operation, sizeof(operation), pctx);
 		if (operation != EVP_PKEY_OP_KEYGEN)
@@ -135,7 +135,7 @@ int ossl_entry(struct pt_regs *ctx)
 	}
 	if (pctx && !n.skip) {
 		void *p = 0;
-		if (n.flavor == 3) {
+		if (n.flavor >= 3) {
 			/* EVP_PKEY_CTX.keytype: the key management's name. */
 			if (bpf_probe_read_user(&p, sizeof(p), pctx + keytype_off) == 0 && p)
 				bpf_probe_read_user_str(n.name, sizeof(n.name), p);

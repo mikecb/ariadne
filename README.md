@@ -4,14 +4,17 @@ Ariadne observes the cryptography actually used on a Linux host, using eBPF,
 for compliance evidence, post-quantum migration planning and verification, and
 performance visibility. See [design.md](design.md).
 
-**Status: all five milestones built; tested on four machines.** Ariadne inventories TLS, QUIC, SSH and IKE
+**Status: all five milestones built; tested on test machines only.** Ariadne inventories TLS, QUIC, SSH and IKE
 handshakes seen on the wire, cryptography in use inside the kernel, which crypto libraries
 running processes have loaded, and public-key operations inside OpenSSL. It checks a capture against policy profiles and
 exports a CycloneDX CBOM. It was developed on one x86_64 VM (kernel 6.18,
 Ubuntu 24.04), and CI runs the full suite, including the tests that load the
 eBPF programs, on Ubuntu 22.04 (kernel 6.8) and 24.04 on x86_64 and on
-Ubuntu 24.04 on ARM64. Nothing else has been tried: no RHEL-family or Debian
-systems, no kernel older than 6.8, and no production workload.
+Ubuntu 24.04 on ARM64. CI also runs it on kernels 5.8 to 6.5 in QEMU,
+against the OpenSSL of a dozen distributions in their container images, and
+as a systemd service from both packages (see [Platforms](#platforms)). It
+has not been run on a real RHEL, Debian or SUSE host, or against any
+production workload.
 
 ## What it does today
 
@@ -96,11 +99,33 @@ Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
 processes needs `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`; OpenSSL probes
 also need `CAP_SYS_ADMIN`. Root has all of them.
 
+## Platforms
+
+| | Works | Notes |
+|---|---|---|
+| Linux 5.15 and later | everything | 5.15, 5.19, 6.2, 6.5 in QEMU; 6.8, 6.18, 7.0 on cloud VMs |
+| Linux 5.8 to 5.14 | capture and kernel crypto | no OpenSSL probes; no process for accepted connections (5.8 and 5.11 in QEMU) |
+| Linux 5.4 | kernel crypto polling only | the capture program does not load; earlier kernels were not tried |
+
+The kernels in QEMU were Ubuntu's builds, on x86_64.
+`ariadne doctor` says which of these a host supports.
+
+The OpenSSL probes are checked in CI, on x86_64 and ARM64, against the
+OpenSSL shipped by: Debian 12 (3.0) and 13 (3.5); Ubuntu 22.04 and 24.04;
+AlmaLinux 8 (1.1.1k), 9 and 10 (3.5); Fedora (4.0); Amazon Linux 2023
+(3.5); openSUSE Leap 15.6 (3.1); Alpine (3.5, musl); and, on x86_64 only,
+Arch Linux (4.1). Debian 11 (1.1.1w), Rocky and Oracle Linux 9, openSUSE
+Tumbleweed and Clear Linux were checked once by hand on x86_64. A libcrypto
+they do not recognise, such as a future OpenSSL 5,
+BoringSSL or AWS-LC, is not probed, and the report says so.
+`scripts/test-distro-openssl.sh` reruns this.
+
 ## Running as a service
 
 ```
 make deb                                  # dist/ariadne_<version>_{amd64,arm64}.deb
-sudo dpkg -i dist/ariadne_0.1.0_amd64.deb
+make rpm                                  # dist/ariadne-<version>-1.{x86_64,aarch64}.rpm
+sudo dpkg -i dist/ariadne_0.1.0_amd64.deb # or: sudo rpm -i dist/ariadne-0.1.0-1.x86_64.rpm
 sudo ariadne doctor
 sudo systemctl enable --now ariadne       # not started automatically
 sudo ariadne report --since 24h /var/lib/ariadne/captures
@@ -111,8 +136,19 @@ and deletes them after seven days (`--retention`). Options go in
 `/etc/ariadne/ariadne.env`. `report` and `verify` take that directory
 wherever they take a file. The service holds six capabilities; the sixth,
 `CAP_SYS_ADMIN`, is only for the OpenSSL probes, and the env file explains
-how to drop it. The package installs and removes cleanly, but the service
-itself has not yet been run under systemd.
+how to drop it.
+
+The packages are not signed. Fedora's `rpm` refuses unsigned packages unless
+given `--nosignature` (or `dnf install --nogpgcheck`). Removing the RPM
+leaves `/var/lib/ariadne` in place; `dpkg --purge` deletes it.
+
+CI installs and purges the deb on Debian 11 to 13 and Ubuntu 20.04 and
+22.04, and installs, verifies and removes the RPM on AlmaLinux 8 to 10,
+Fedora, Amazon Linux 2023 and openSUSE Leap 15.6, all in container images.
+It also starts the service under systemd, checks that it captures a
+handshake and stops cleanly (`scripts/test-service.sh`): from the deb on an
+Ubuntu 24.04 runner, with OpenSSL probes on by default, and from the RPM in
+an AlmaLinux 9 container.
 
 ## Limits you should know
 
@@ -127,9 +163,10 @@ itself has not yet been run under systemd.
   against a real IKE daemon. IKEv1 is detected but its proposals are not
   decoded.
 - A handshake is attributed to the process that sent its first bytes.
-- OpenSSL probes rely on three private struct offsets, checked on 1.1.1w,
-  3.0.2, 3.0.13 and 3.5.4 on x86_64 and on Ubuntu 24.04's build on ARM64.
-  Other distributions' builds are unchecked. Latency figures include probe
+- OpenSSL probes rely on three private struct offsets, checked on the
+  builds listed under [Platforms](#platforms). OpenSSL 4 is checked on two
+  builds (Fedora's 4.0.3 and Arch Linux's 4.1.0); an executable with OpenSSL 4 linked in statically is not probed. Latency
+  figures include probe
   overhead, which varies a lot by host: about 1 µs per probed call on the
   CI machines, about 30 µs on the development VM, where it exceeds most
   classical operations. `ariadne doctor` measures it, and the report marks
@@ -137,7 +174,8 @@ itself has not yet been run under systemd.
   reported.
 - On kernels before about 6.10 the process behind a connection is recorded
   when it connects or is accepted, so connections opened before the agent
-  started have no process there.
+  started have no process there. Before 5.15, accepted connections have no
+  process at all, and the OpenSSL probes do not load.
 - Kernel crypto is polled, so a transform that lives for less than the poll
   interval is missed. `--kernel-events` hooks allocations instead; it is
   experimental, and has only run in CI tests, not against a real workload.
@@ -155,6 +193,9 @@ itself has not yet been run under systemd.
 go test ./...            # tests that load BPF need root, and skip otherwise
 # also test the probes against other OpenSSL builds laid out as DIR/<version>/{bin,lib}:
 ARIADNE_OPENSSL_DIR=DIR go test ./internal/ossl/
+sudo scripts/test-distro-openssl.sh      # the probes against each distribution's OpenSSL (docker)
+sudo scripts/test-kernel.sh jammy 5.15   # the eBPF tests on another kernel (QEMU)
+sudo scripts/test-rpm.sh dist/ariadne-0.1.0-1.x86_64.rpm   # install the RPM in containers
 go generate ./...        # only after changing bpf/*.c; needs clang
 ```
 

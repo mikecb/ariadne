@@ -8,19 +8,23 @@ import (
 
 // layout holds the struct offsets the probes depend on for one OpenSSL
 // layout family. These are private structures, so every entry records where
-// it was checked. A library that matches neither family is not probed.
+// it was checked. A library that matches no family is not probed.
 type layout struct {
 	name string
 	// mdPctx is the offset of EVP_MD_CTX.pctx.
 	mdPctx uint64
-	// keytype is the offset of EVP_PKEY_CTX.keytype (OpenSSL 3 only). The
+	// keytype is the offset of EVP_PKEY_CTX.keytype (OpenSSL 3 and 4). The
 	// 1.1 family instead reads EVP_PKEY_CTX.pmeth->pkey_id, both at offset 0.
 	keytype uint64
 }
 
 var layouts = map[int]layout{
-	1: {name: "1.1", mdPctx: 32},            // checked on 1.1.1w, x86_64
-	3: {name: "3", mdPctx: 40, keytype: 24}, // checked on 3.0.13 and 3.5.4, x86_64
+	// Each is checked on x86_64 and ARM64, by scripts/test-distro-openssl.sh.
+	1: {name: "1.1", mdPctx: 32},            // checked on 1.1.1w and AlmaLinux 8's 1.1.1k
+	3: {name: "3", mdPctx: 40, keytype: 24}, // checked on 3.0, 3.1, 3.4 and 3.5 builds
+	// EVP_MD_CTX is smaller in OpenSSL 4, which moves pctx. The offset agrees
+	// with the library's own EVP_MD_CTX_get_pkey_ctx.
+	4: {name: "4", mdPctx: 24, keytype: 24}, // checked on Fedora's 4.0.3 and Arch Linux's 4.1.0
 }
 
 // Operations, as encoded in the attach cookie.
@@ -77,7 +81,7 @@ func cookie(t int, flavor int) uint64 {
 	if tg.out {
 		c |= 1 << 40
 	}
-	if tg.keygen && flavor == 3 {
+	if tg.keygen && flavor >= 3 {
 		c |= 1 << 41
 	}
 	return c
@@ -104,7 +108,7 @@ var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]{0,30}$`)
 // not look like an algorithm name is reported as unidentified rather than
 // passed through: it means the layout assumption did not hold.
 func algorithm(flavor uint32, nid int32, name string) string {
-	if flavor == 3 {
+	if flavor >= 3 {
 		if a, ok := aliases[name]; ok {
 			return a
 		}

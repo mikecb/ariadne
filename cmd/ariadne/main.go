@@ -480,7 +480,7 @@ func cmdRun(args []string) error {
 		defer probes.Close()
 		col.probes = true
 		if !probes.LayoutsChecked {
-			col.notice("OpenSSL probe results on this architecture are less thoroughly checked than on amd64: only one OpenSSL build was tested")
+			col.notice("OpenSSL probe results on this architecture: the struct layouts the probes rely on have only been checked on amd64 and arm64")
 		}
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)

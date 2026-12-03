@@ -116,8 +116,8 @@ func cmdDoctor(args []string) bool {
 		default:
 			line("ok", "OpenSSL probes", detail+"; on by default")
 		}
-		if runtime.GOARCH != "amd64" {
-			line("info", "OpenSSL struct layouts", "on "+runtime.GOARCH+" only one OpenSSL build (Ubuntu 24.04's 3.0.13) has been checked")
+		if !m.LayoutsChecked {
+			line("info", "OpenSSL struct layouts", "no OpenSSL build has been checked on "+runtime.GOARCH+"; probe results may be wrong here")
 		}
 	}
 	seen := map[string]bool{}
