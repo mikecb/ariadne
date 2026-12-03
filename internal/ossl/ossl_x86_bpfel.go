@@ -39,9 +39,16 @@ type osslCall struct {
 	Flavor  uint32
 	Skip    uint32
 	Nested  uint32
-	Pad     uint32
+	Mark    uint32
 	Name    [32]int8
 	_       [4]byte
+}
+
+type osslGroupKey struct {
+	_    structs.HostLayout
+	Tgid uint32
+	Pad  uint32
+	Addr uint64
 }
 
 // Names of all BPF objects in the ELF.
@@ -50,6 +57,7 @@ type osslCall struct {
 const (
 	osslMapAggs             = "aggs"
 	osslMapCalls            = "calls"
+	osslMapGroups           = "groups"
 	osslMapHits             = "hits"
 	osslProgOsslEntry       = "ossl_entry"
 	osslProgOsslEntryMulti  = "ossl_entry_multi"
@@ -109,9 +117,10 @@ type osslProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type osslMapSpecs struct {
-	Aggs  *ebpf.MapSpec `ebpf:"aggs"`
-	Calls *ebpf.MapSpec `ebpf:"calls"`
-	Hits  *ebpf.MapSpec `ebpf:"hits"`
+	Aggs   *ebpf.MapSpec `ebpf:"aggs"`
+	Calls  *ebpf.MapSpec `ebpf:"calls"`
+	Groups *ebpf.MapSpec `ebpf:"groups"`
+	Hits   *ebpf.MapSpec `ebpf:"hits"`
 }
 
 // osslVariableSpecs contains global variables before they are loaded into the kernel.
@@ -140,15 +149,17 @@ func (o *osslObjects) Close() error {
 //
 // It can be passed to loadOsslObjects or ebpf.CollectionSpec.LoadAndAssign.
 type osslMaps struct {
-	Aggs  *ebpf.Map `ebpf:"aggs"`
-	Calls *ebpf.Map `ebpf:"calls"`
-	Hits  *ebpf.Map `ebpf:"hits"`
+	Aggs   *ebpf.Map `ebpf:"aggs"`
+	Calls  *ebpf.Map `ebpf:"calls"`
+	Groups *ebpf.Map `ebpf:"groups"`
+	Hits   *ebpf.Map `ebpf:"hits"`
 }
 
 func (m *osslMaps) Close() error {
 	return _OsslClose(
 		m.Aggs,
 		m.Calls,
+		m.Groups,
 		m.Hits,
 	)
 }

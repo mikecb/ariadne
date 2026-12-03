@@ -1,0 +1,567 @@
+package ossl
+
+import (
+	"debug/elf"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/ianlancetaylor/demangle"
+)
+
+// Rust programs carry their crypto compiled in, like Go programs, but from
+// one of several libraries: aws-lc-rs (AWS-LC, a C library, behind a Rust
+// API), ring (C and assembly primitives under Rust), or pure-Rust crates
+// (RustCrypto's, and the dalek ones). The probes for them:
+//
+//   - name the algorithm by which function was called, as the Go probes do;
+//   - have return probes, which Rust code tolerates, so operations are timed.
+//     As with OpenSSL only the outermost probed call on a thread is recorded,
+//     which lets one operation list every function that can implement it;
+//   - find functions through the ELF symbol table, the only place they are
+//     named. A stripped executable cannot be probed at all.
+//
+// Where one function serves several curves, the curve comes from a marker:
+//
+//   - a function reached only for that curve (ring), probed at entry, which
+//     labels the operation it is called from;
+//   - the curve object a key points at (AWS-LC), read by the probe;
+//   - or, in a pure-Rust crate, the function's own name: a generic function
+//     is compiled once per curve, and the newer of Rust's two symbol
+//     manglings spells out its type arguments. The older one does not, and
+//     such operations are reported without their curve.
+
+// flavorNamed marks such a target in an attach cookie.
+const flavorNamed = 17
+
+// Cookie bits beyond those of the OpenSSL probes.
+const (
+	markerBit  = 1 << 42 // a marker, not an operation
+	untimedBit = 1 << 43 // counted on entry only
+	presetBit  = 48      // and up: a marker known from the function's name
+)
+
+// namedTarget is one operation on one algorithm in one library.
+type namedTarget struct {
+	library   string
+	algorithm string
+	op        uint64
+	// curve: the algorithm is completed by a marker, "ECDSA" to
+	// "ECDSA-P-256". Without one it is reported as it stands.
+	curve bool
+	// funcs are all probed. A C function is named without the prefix its
+	// library's build adds, and can be followed by ":" and the number of
+	// the argument that is the EC_KEY whose curve completes the algorithm.
+	// A Rust function is named by its path as rustName gives it, "a::b::f",
+	// "a::b::Type::f" or "<a::b::Type as c::Trait>::f", where "*" stands for
+	// any part of it, and can be followed by "|" and text that its full
+	// name, with type arguments, must contain.
+	funcs []string
+	// untimed: the function is only part of the operation, so its calls are
+	// counted and not timed.
+	untimed bool
+}
+
+// namedMarker completes an algorithm: for the call one of its functions is
+// reached from, or for a key that points at its object.
+type namedMarker struct {
+	library, name string
+	funcs         []string
+	// object is a variable's symbol: AWS-LC keeps each built-in curve in
+	// one, and every key on that curve points at it.
+	object string
+}
+
+// The libraries, and the prefix each puts on its C symbols, which carries
+// the version of the crate that built it.
+var namedPrefixes = []struct {
+	library string
+	re      *regexp.Regexp
+}{
+	{"aws-lc", regexp.MustCompile(`^aws_lc_(?:fips_)?(\d+)_(\d+)_(\d+)_`)},
+	{"ring", regexp.MustCompile(`^ring_core_(\d+)_(\d+)_(\d+)_+`)},
+}
+
+var namedTargets, namedMarkers = buildNamedTargets()
+
+func buildNamedTargets() (t []namedTarget, m []namedMarker) {
+	// AWS-LC, as aws-lc-rs builds it. The functions are the lowest ones
+	// that still say which operation this is; the EVP layer above them
+	// would need the library's struct layouts to name the algorithm.
+	const lc = "aws-lc"
+	t = append(t,
+		nt(lc, "X25519", opKeygen, false, []string{"X25519_keypair"}),
+		nt(lc, "X25519", opDerive, false, []string{"X25519"}),
+		nt(lc, "ED25519", opKeygen, false, []string{"ED25519_keypair", "ED25519_keypair_from_seed"}),
+		nt(lc, "ED25519", opSign, false, []string{"ED25519_sign", "ED25519ctx_sign", "ED25519ph_sign", "ED25519ph_sign_digest"}),
+		nt(lc, "ED25519", opVerify, false, []string{"ED25519_verify", "ED25519ctx_verify", "ED25519ph_verify", "ED25519ph_verify_digest"}),
+		// Only functions whose arguments are part of the library's public
+		// interface, since the curve is found through one of them.
+		nt(lc, "EC", opKeygen, true, []string{"EC_KEY_generate_key:1", "EC_KEY_generate_key_fips:1"}),
+		nt(lc, "ECDH", opDerive, true, []string{"ECDH_compute_key:4", "ECDH_compute_key_fips:4", "ECDH_compute_shared_secret:4"}),
+		nt(lc, "ECDSA", opSign, true, []string{"ECDSA_sign:6", "ECDSA_do_sign:3"}),
+		nt(lc, "ECDSA", opVerify, true, []string{"ECDSA_verify:6", "ECDSA_do_verify:4"}),
+		nt(lc, "RSA", opKeygen, false, []string{"RSA_generate_key_ex", "RSA_generate_key_fips"}),
+		nt(lc, "RSA", opSign, false, []string{"RSA_sign", "RSA_sign_pss_mgf1", "RSA_sign_raw", "rsa_digestsign_no_self_test"}),
+		nt(lc, "RSA", opVerify, false, []string{"RSA_verify", "RSA_verify_pss_mgf1", "RSA_verify_raw", "rsa_digestverify_no_self_test"}),
+		nt(lc, "RSA", opEncrypt, false, []string{"RSA_encrypt", "RSA_public_encrypt"}),
+		nt(lc, "RSA", opDecrypt, false, []string{"RSA_decrypt", "RSA_private_decrypt"}),
+	)
+	for _, k := range []string{"512", "768", "1024"} {
+		f := "ml_kem_" + k + "_"
+		t = append(t,
+			nt(lc, "ML-KEM-"+k, opKeygen, false, []string{f + "keypair", f + "keypair_deterministic", f + "keypair_deterministic_no_self_test"}),
+			nt(lc, "ML-KEM-"+k, opEncapsulate, false, []string{f + "encapsulate", f + "encapsulate_deterministic", f + "encapsulate_deterministic_no_self_test"}),
+			nt(lc, "ML-KEM-"+k, opDecapsulate, false, []string{f + "decapsulate", f + "decapsulate_no_self_test"}))
+	}
+	for _, k := range []string{"44", "65", "87"} {
+		f := "ml_dsa_" + k + "_"
+		t = append(t,
+			nt(lc, "ML-DSA-"+k, opKeygen, false, []string{f + "keypair", f + "keypair_internal"}),
+			nt(lc, "ML-DSA-"+k, opSign, false, []string{f + "sign", f + "sign_internal", f + "extmu_sign"}),
+			nt(lc, "ML-DSA-"+k, opVerify, false, []string{f + "verify", f + "verify_internal", f + "extmu_verify"}))
+	}
+
+	// ring. Its algorithms are tables of function pointers, so the
+	// functions in them cannot have been inlined away.
+	const r, suiteB, ed = "ring", "ring::ec::suite_b::", "ring::ec::curve25519::ed25519::"
+	t = append(t,
+		nt(r, "X25519", opKeygen, false, []string{"ring::ec::curve25519::x25519::x25519_generate_private_key"}),
+		nt(r, "X25519", opDerive, false, []string{"ring::ec::curve25519::x25519::x25519_ecdh"}),
+		nt(r, "EC-P-256", opKeygen, false, []string{suiteB + "curve::p256_generate_private_key"}),
+		nt(r, "EC-P-384", opKeygen, false, []string{suiteB + "curve::p384_generate_private_key"}),
+		nt(r, "ECDH-P-256", opDerive, false, []string{suiteB + "ecdh::p256_ecdh"}),
+		nt(r, "ECDH-P-384", opDerive, false, []string{suiteB + "ecdh::p384_ecdh"}),
+		nt(r, "ECDSA", opKeygen, true, []string{suiteB + "ecdsa::signing::EcdsaKeyPair::generate_pkcs8"}),
+		nt(r, "ECDSA", opSign, true, []string{suiteB + "ecdsa::signing::EcdsaKeyPair::sign", suiteB + "ecdsa::signing::EcdsaKeyPair::sign_digest"}),
+		nt(r, "ECDSA", opVerify, true, []string{"<" + suiteB + "ecdsa::verification::EcdsaVerificationAlgorithm as ring::signature::VerificationAlgorithm>::verify",
+			suiteB + "ecdsa::verification::EcdsaVerificationAlgorithm::verify_digest"}),
+		nt(r, "ED25519", opKeygen, false, []string{ed + "signing::Ed25519KeyPair::generate_pkcs8"}),
+		nt(r, "ED25519", opSign, false, []string{ed + "signing::Ed25519KeyPair::sign"}),
+		nt(r, "ED25519", opVerify, false, []string{"<" + ed + "verification::EdDSAParameters as ring::signature::VerificationAlgorithm>::verify"}),
+		nt(r, "RSA", opSign, false, []string{"ring::rsa::keypair::KeyPair::sign", "ring::rsa::keypair::KeyPair::rsa_private_in_place"}),
+		nt(r, "RSA", opVerify, false, []string{"<ring::rsa::RsaParameters as ring::signature::VerificationAlgorithm>::verify", "ring::rsa::verification::verify_rsa_"}),
+	)
+	t = append(t, pureRustTargets()...)
+	m = append(m,
+		namedMarker{library: r, name: "P-256", funcs: []string{suiteB + "ops::p256::p256_point_mul_base_impl", suiteB + "ops::p256::twin_mul_nistz256", suiteB + "ops::p256::p256_scalar_inv_to_mont", "p256_point_mul", "p256_point_mul_base", "p256_point_mul_base_vartime"}},
+		namedMarker{library: r, name: "P-384", funcs: []string{suiteB + "ops::p384::p384_point_mul_base_impl", suiteB + "ops::p384::p384_scalar_inv_to_mont", "p384_point_mul"}},
+		namedMarker{library: lc, name: "P-224", object: "EC_group_p224_storage"},
+		namedMarker{library: lc, name: "P-256", object: "EC_group_p256_storage"},
+		namedMarker{library: lc, name: "P-384", object: "EC_group_p384_storage"},
+		namedMarker{library: lc, name: "P-521", object: "EC_group_p521_storage"},
+		namedMarker{library: lc, name: "secp256k1", object: "EC_group_secp256k1_storage"},
+	)
+	// Known from names, so for any library.
+	for _, v := range rustVariants {
+		m = append(m, namedMarker{name: v.marker})
+	}
+	return t, m
+}
+
+func nt(library, algorithm string, op uint64, curve bool, funcs []string) namedTarget {
+	return namedTarget{library: library, algorithm: algorithm, op: op, curve: curve, funcs: funcs}
+}
+
+// pureRustTargets are the operations of the pure-Rust crates, by the crate
+// the probed function is in. Each is a generic function, compiled into the
+// program that uses it; where the compiler inlined one into its caller in
+// a build, the next one listed may still be there.
+func pureRustTargets() (t []namedTarget) {
+	const ec, ecdsa = "elliptic-curve", "ecdsa"
+	t = append(t,
+		// A key is counted when its public key is computed, a scalar
+		// multiplication of the curve's generator that survives inlining
+		// where drawing the secret scalar does not. Inside an agreement or
+		// a signature the multiplication is not counted.
+		namedTarget{library: ec, algorithm: "EC", op: opKeygen, curve: true, funcs: []string{"elliptic_curve::public_key::PublicKey::from_secret_scalar",
+			"ecdsa::signing::SigningKey::random", "<primeorder::projective::ProjectivePoint as core::ops::arith::Mul>::mul"}},
+		namedTarget{library: ec, algorithm: "ECDH", op: opDerive, curve: true, funcs: []string{"elliptic_curve::ecdh::diffie_hellman"}},
+		namedTarget{library: ecdsa, algorithm: "ECDSA", op: opSign, curve: true, funcs: []string{"ecdsa::hazmat::sign_prehashed",
+			"<* as ecdsa::hazmat::SignPrimitive>::try_sign_prehashed_rfc6979", "ecdsa::hazmat::SignPrimitive::try_sign_prehashed_rfc6979",
+			"<* as ecdsa::hazmat::SignPrimitive>::try_sign_prehashed", "ecdsa::hazmat::SignPrimitive::try_sign_prehashed"}},
+		namedTarget{library: ecdsa, algorithm: "ECDSA", op: opVerify, curve: true, funcs: []string{"ecdsa::hazmat::verify_prehashed",
+			"<* as ecdsa::hazmat::VerifyPrimitive>::verify_prehashed", "ecdsa::hazmat::VerifyPrimitive::verify_prehashed"}},
+	)
+	// The dalek crates. A key pair is counted when its public key is
+	// computed from the secret one, which is also what loading one does.
+	const ed, x = "ed25519-dalek", "x25519-dalek"
+	t = append(t,
+		namedTarget{library: ed, algorithm: "ED25519", op: opKeygen, funcs: []string{"<ed25519_dalek::verifying::VerifyingKey as core::convert::From>::from|ExpandedSecretKey"}},
+		namedTarget{library: ed, algorithm: "ED25519", op: opSign, funcs: []string{"<ed25519_dalek::signing::SigningKey as signature::signer::Signer>::try_sign",
+			"ed25519_dalek::signing::SigningKey::sign_prehashed"}},
+		namedTarget{library: ed, algorithm: "ED25519", op: opVerify, funcs: []string{"<ed25519_dalek::verifying::VerifyingKey as signature::verifier::Verifier>::verify",
+			"ed25519_dalek::verifying::VerifyingKey::verify_strict", "ed25519_dalek::verifying::VerifyingKey::verify_prehashed"}},
+		namedTarget{library: x, algorithm: "X25519", op: opKeygen, funcs: []string{"<x25519_dalek::x25519::PublicKey as core::convert::From>::from|Secret"}},
+		namedTarget{library: x, algorithm: "X25519", op: opDerive, funcs: []string{"x25519_dalek::x25519::StaticSecret::diffie_hellman",
+			"x25519_dalek::x25519::EphemeralSecret::diffie_hellman", "x25519_dalek::x25519::ReusableSecret::diffie_hellman", "x25519_dalek::x25519::x25519"}},
+	)
+	// RSA. The padding schemes' own functions where the compiler kept
+	// them, and the signing and verifying keys' trait methods.
+	const rsa = "rsa"
+	t = append(t,
+		namedTarget{library: rsa, algorithm: "RSA", op: opKeygen, funcs: []string{"rsa::key::RsaPrivateKey::new", "rsa::algorithms::generate::generate_multi_prime_key_with_exp"}},
+		namedTarget{library: rsa, algorithm: "RSA", op: opSign, funcs: []string{
+			"<rsa::pkcs1v15::signing_key::SigningKey as signature::signer::RandomizedSigner>::try_sign_with_rng",
+			"<rsa::pkcs1v15::signing_key::SigningKey as signature::signer::Signer>::try_sign",
+			"<rsa::pss::signing_key::SigningKey as signature::signer::RandomizedSigner>::try_sign_with_rng",
+			"<rsa::pss::blinded_signing_key::BlindedSigningKey as signature::signer::RandomizedSigner>::try_sign_with_rng",
+			"rsa::pss::sign_digest"}},
+		namedTarget{library: rsa, algorithm: "RSA", op: opVerify, funcs: []string{
+			"<rsa::pkcs1v15::verifying_key::VerifyingKey as signature::verifier::Verifier>::verify",
+			"<rsa::pss::verifying_key::VerifyingKey as signature::verifier::Verifier>::verify",
+			"rsa::pss::verify_digest"}},
+		namedTarget{library: rsa, algorithm: "RSA", op: opEncrypt, funcs: []string{
+			"<rsa::oaep::Oaep as rsa::traits::padding::PaddingScheme>::encrypt",
+			"<rsa::pkcs1v15::Pkcs1v15Encrypt as rsa::traits::padding::PaddingScheme>::encrypt"}},
+		// PKCS #1 v1.5 encryption is often inlined whole, except for its
+		// padding, which is then counted.
+		namedTarget{library: rsa, algorithm: "RSA", op: opEncrypt, untimed: true, funcs: []string{"rsa::algorithms::pkcs1v15::pkcs1v15_encrypt_pad"}},
+		namedTarget{library: rsa, algorithm: "RSA", op: opDecrypt, funcs: []string{
+			"<rsa::oaep::Oaep as rsa::traits::padding::PaddingScheme>::decrypt",
+			"<rsa::pkcs1v15::Pkcs1v15Encrypt as rsa::traits::padding::PaddingScheme>::decrypt"}},
+	)
+	// ML-KEM. The inner functions are the K-PKE scheme ML-KEM is built on,
+	// reached for encapsulation when the outer function was inlined;
+	// inside a decapsulation, which also encrypts, they are not counted.
+	const kem = "ml-kem"
+	t = append(t,
+		namedTarget{library: kem, algorithm: "ML-KEM", op: opKeygen, curve: true, funcs: []string{"<ml_kem::kem::Kem as ml_kem::KemCore>::generate",
+			"<ml_kem::kem::Kem as ml_kem::KemCore>::generate_deterministic", "ml_kem::pke::DecryptionKey::generate"}},
+		namedTarget{library: kem, algorithm: "ML-KEM", op: opEncapsulate, curve: true, funcs: []string{"<ml_kem::kem::EncapsulationKey as kem::Encapsulate>::encapsulate",
+			"ml_kem::pke::EncryptionKey::encrypt"}},
+		namedTarget{library: kem, algorithm: "ML-KEM", op: opDecapsulate, curve: true, funcs: []string{"<ml_kem::kem::DecapsulationKey as kem::Decapsulate>::decapsulate",
+			"ml_kem::pke::DecryptionKey::decrypt"}},
+	)
+	return t
+}
+
+// rustVariants are type arguments that complete an algorithm's name.
+var rustVariants = []struct{ token, marker string }{
+	{"p224::NistP224", "P-224"}, {"p256::NistP256", "P-256"}, {"p384::NistP384", "P-384"}, {"p521::NistP521", "P-521"},
+	{"k256::Secp256k1", "secp256k1"},
+	{"ml_kem::MlKem512Params", "512"}, {"ml_kem::MlKem768Params", "768"}, {"ml_kem::MlKem1024Params", "1024"},
+}
+
+// variantMarker returns the marker for the first variant named in a
+// function's full name, or 0.
+func variantMarker(full string) uint64 {
+	for i, v := range rustVariants {
+		if strings.Contains(full, v.token) {
+			for j, m := range namedMarkers {
+				if m.library == "" && m.name == rustVariants[i].marker {
+					return uint64(j + 1)
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// namedCookie packs a target, or a marker, for the kernel side.
+func namedCookie(target int, keyArg, preset uint64) uint64 {
+	c := namedTargets[target].op | keyArg<<8 | flavorNamed<<16 | uint64(target)<<24 | preset<<presetBit
+	if namedTargets[target].untimed {
+		c |= untimedBit
+	}
+	return c
+}
+
+func markerCookie(marker int) uint64 {
+	return flavorNamed<<16 | uint64(marker+1)<<24 | markerBit
+}
+
+// namedAlgorithm turns the kernel side's key back into a library and an
+// algorithm.
+func namedAlgorithm(nid int32) (library, algorithm string, op uint32, untimed, ok bool) {
+	target, mark := int(nid&0xffff), int(uint32(nid)>>16)
+	if target >= len(namedTargets) {
+		return "", "", 0, false, false
+	}
+	t := namedTargets[target]
+	algorithm = t.algorithm
+	if t.curve && mark >= 1 && mark <= len(namedMarkers) {
+		if m := namedMarkers[mark-1]; m.library == t.library || m.library == "" {
+			algorithm += "-" + m.name
+		}
+	}
+	return t.library, algorithm, uint32(t.op), t.untimed, true
+}
+
+// detectNamed describes the Rust crypto in an executable, or returns a zero
+// library where there is none or the symbols have been stripped.
+func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib library) {
+	syms, _ := f.Symbols()
+	// Each library's functions, by the name a target would use.
+	type fn struct {
+		addr uint64
+		name string
+	}
+	c := map[string]map[string]fn{} // C symbols, prefix removed
+	type rustFn struct {
+		addr       uint64
+		path, full string
+		name       string
+	}
+	var rust []rustFn
+	prefilter := rustCrateIdents()
+	versions := map[string]string{}
+	objects := map[string]uint64{}
+	for _, s := range syms {
+		if elf.ST_TYPE(s.Info) == elf.STT_OBJECT && s.Value != 0 {
+			for _, p := range namedPrefixes {
+				if m := p.re.FindString(s.Name); m != "" {
+					objects[p.library+" "+s.Name[len(m):]] = s.Value
+				}
+			}
+		}
+		if elf.ST_TYPE(s.Info) != elf.STT_FUNC || s.Section == elf.SHN_UNDEF || s.Value == 0 {
+			continue
+		}
+		if strings.HasPrefix(s.Name, "_R") || strings.HasPrefix(s.Name, "_ZN") {
+			if !containsAny(s.Name, prefilter) {
+				continue
+			}
+			if path, full, ok := rustName(s.Name); ok {
+				rust = append(rust, rustFn{s.Value, path, full, s.Name})
+			}
+			continue
+		}
+		for _, p := range namedPrefixes {
+			if m := p.re.FindStringSubmatch(s.Name); m != nil {
+				if c[p.library] == nil {
+					c[p.library] = map[string]fn{}
+				}
+				c[p.library][s.Name[len(m[0]):]] = fn{s.Value, s.Name}
+				versions[p.library] = m[1] + "." + m[2] + "." + m[3]
+			}
+		}
+	}
+	if len(versions) == 0 && len(rust) == 0 {
+		return lib
+	}
+	prefixed := map[string]bool{}
+	for l := range versions {
+		prefixed[l] = true
+	}
+	taken := map[uint64]bool{}
+	find := func(library string, funcs []string, add func(name string, off, keyArg, preset uint64)) {
+		for _, want := range funcs {
+			if !strings.Contains(want, "::") {
+				want, arg, _ := strings.Cut(want, ":")
+				keyArg, _ := strconv.ParseUint(arg, 10, 8)
+				if s, ok := c[library][want]; ok {
+					if off, ok := offset(s.addr); ok && !taken[off] {
+						taken[off] = true
+						add(s.name, off, keyArg, 0)
+					}
+				}
+				continue
+			}
+			spec, token, _ := strings.Cut(want, "|")
+			re := globRe(spec)
+			for _, s := range rust {
+				if !re.MatchString(s.path) || !strings.Contains(s.full, token) {
+					continue
+				}
+				if off, ok := offset(s.addr); ok && !taken[off] {
+					taken[off] = true
+					add(s.name, off, 0, variantMarker(s.full))
+				}
+			}
+		}
+	}
+	found := map[string]bool{}
+	for i, t := range namedTargets {
+		find(t.library, t.funcs, func(name string, off, keyArg, preset uint64) {
+			lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, namedCookie(i, keyArg, preset))
+			found[t.library] = true
+		})
+	}
+	if len(lib.offsets) == 0 {
+		return library{}
+	}
+	// The version of a pure-Rust crate, where its source paths are there
+	// to say.
+	var crates map[string]string
+	for l := range found {
+		if !prefixed[l] {
+			if crates == nil {
+				crates = crateVersions(f)
+			}
+			versions[l] = crates[l]
+		}
+	}
+	for i, mk := range namedMarkers {
+		if !found[mk.library] {
+			continue
+		}
+		find(mk.library, mk.funcs, func(name string, off, _, _ uint64) {
+			lib.markSymbols, lib.markOffsets, lib.markCookies = append(lib.markSymbols, name), append(lib.markOffsets, off), append(lib.markCookies, markerCookie(i))
+		})
+		if addr, ok := objects[mk.library+" "+mk.object]; ok && mk.object != "" {
+			if lib.objects == nil {
+				lib.objects = map[uint64]uint32{}
+			}
+			lib.objects[addr] = uint32(i + 1)
+		}
+	}
+	lib.flavor, lib.versions, lib.entry = flavorNamed, versions, f.Entry
+	return lib
+}
+
+var (
+	legacyHash   = regexp.MustCompile(`17h[0-9a-f]{16}E$`)
+	legacySuffix = regexp.MustCompile(`::h[0-9a-f]{16}$`)
+	llvmSuffix   = regexp.MustCompile(`\.llvm\.\d+$`)
+)
+
+// rustName demangles a Rust function's symbol. full is its whole name, with
+// type arguments where the mangling keeps them; path is the name without
+// any, and with an inherent method written as a plain path, so that both
+// manglings of a function give the same one:
+//
+//	<ml_kem::pke::EncryptionKey<ml_kem::MlKem768Params>>::encrypt  (v0)
+//	ml_kem::pke::EncryptionKey<P>::encrypt                         (legacy)
+//	ml_kem::pke::EncryptionKey::encrypt                            (path)
+func rustName(sym string) (path, full string, ok bool) {
+	sym = llvmSuffix.ReplaceAllString(sym, "")
+	if !strings.HasPrefix(sym, "_R") && !(strings.HasPrefix(sym, "_ZN") && legacyHash.MatchString(sym)) {
+		return "", "", false
+	}
+	full, err := demangle.ToString(sym)
+	if err != nil {
+		return "", "", false
+	}
+	full = legacySuffix.ReplaceAllString(full, "")
+	return stripGenerics(full), full, true
+}
+
+// stripGenerics removes type arguments from a demangled Rust name, and
+// unwraps "<Type>::f" to "Type::f". The angle brackets of "<T as Trait>"
+// stay: they are not arguments.
+func stripGenerics(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '<' {
+			b.WriteByte(s[i])
+			continue
+		}
+		prev := byte(0)
+		if i > 0 {
+			prev = s[i-1]
+		}
+		turbofish := strings.HasSuffix(b.String(), "::") && i >= 2
+		if !turbofish && !(prev == '_' || prev >= '0' && prev <= '9' || prev >= 'A' && prev <= 'Z' || prev >= 'a' && prev <= 'z') {
+			b.WriteByte('<')
+			continue
+		}
+		// Skip to the matching '>', not counting the one of "->".
+		depth := 0
+		for ; i < len(s); i++ {
+			if s[i] == '<' {
+				depth++
+			} else if s[i] == '>' && s[i-1] != '-' {
+				depth--
+				if depth == 0 {
+					break
+				}
+			}
+		}
+		if turbofish {
+			out := strings.TrimSuffix(b.String(), "::")
+			b.Reset()
+			b.WriteString(out)
+		}
+	}
+	out := b.String()
+	if rest, ok := strings.CutPrefix(out, "<"); ok {
+		if inner, name, ok := strings.Cut(rest, ">::"); ok && !strings.Contains(inner, " as ") && !strings.Contains(inner, "<") {
+			return inner + "::" + name
+		}
+	}
+	return out
+}
+
+// globRe matches a name in which "*" stands for anything.
+func globRe(spec string) *regexp.Regexp {
+	parts := strings.Split(spec, "*")
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile("^" + strings.Join(parts, ".*") + "$")
+}
+
+// rustCrateIdents are the crate names that probed Rust functions are in,
+// as their symbols spell them: the name with "_" for "-", after its length
+// or, in an older-style trait method's, before "..".
+func rustCrateIdents() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, strconv.Itoa(len(id))+id, id+"..")
+		}
+	}
+	for _, t := range namedTargets {
+		for _, f := range t.funcs {
+			if crate, _, ok := strings.Cut(f, "::"); ok {
+				add(strings.ReplaceAll(t.library, "-", "_"))
+				// A function of another crate's that does the operation.
+				if crate = strings.TrimPrefix(crate, "<"); !strings.ContainsAny(crate, "* ") {
+					add(crate)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+var crateSourceRe = regexp.MustCompile(`/([a-z0-9_-]+)-(\d+\.\d+\.\d+[a-z0-9.+-]*)/src/`)
+
+// crateVersions finds the crates whose source paths an executable's panic
+// messages name, with their versions.
+func crateVersions(f *elf.File) map[string]string {
+	out := map[string]string{}
+	sec := f.Section(".rodata")
+	if sec == nil || sec.Size > 256<<20 {
+		return out
+	}
+	data, err := sec.Data()
+	if err != nil {
+		return out
+	}
+	for _, m := range crateSourceRe.FindAllSubmatch(data, -1) {
+		out[string(m[1])] = string(m[2])
+	}
+	return out
+}
+
+// loadBias returns the difference between where a process's executable runs
+// and the addresses in its file, from the entry point the kernel gave it.
+func loadBias(proc string, pid int, entry uint64) (uint64, bool) {
+	raw, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "auxv"))
+	if err != nil {
+		return 0, false
+	}
+	const atEntry = 9
+	for ; len(raw) >= 16; raw = raw[16:] {
+		if binary.NativeEndian.Uint64(raw) == atEntry {
+			return binary.NativeEndian.Uint64(raw[8:]) - entry, true
+		}
+	}
+	return 0, false
+}

@@ -10,9 +10,11 @@
 // calls (a hybrid KEM is three encapsulations and a derivation), and timing
 // the inner ones would count the same work twice.
 //
-// Nothing is read from a key, signature, plaintext or ciphertext argument.
-// The only data read from the process is the algorithm's name (OpenSSL 3) or
-// numeric ID (OpenSSL 1.1), found through the context pointer.
+// Nothing is read from a key's material, or from a signature, plaintext or
+// ciphertext argument. The only data read from the process is the
+// algorithm's name (OpenSSL 3) or numeric ID (OpenSSL 1.1), found through
+// the context pointer, and, for AWS-LC's elliptic-curve functions, the
+// address of the curve a key is on.
 #include <linux/bpf.h>
 #include <linux/types.h>
 #include "ptregs.h"
@@ -36,8 +38,22 @@
  *
  * Flavor 16 is a Go function instead: bits 24-39 then identify the algorithm,
  * the call is counted on entry, and nothing is read from the process.
+ *
+ * Flavor 17 is a function whose name says what it does (the crypto in Rust
+ * programs): bits 24-39 identify it, it is timed like an OpenSSL call, and
+ * nothing is read from the process. With bit 42 set it is a marker instead:
+ * a function that is only reached for one variant of an algorithm, such as
+ * one curve's scalar multiplication. A marker is not an operation; it labels
+ * the operation it is called from. Without bit 42, bits 8-15 can name an
+ * argument (1-6) that is an AWS-LC EC_KEY: its first field points at the
+ * key's curve, and the loader has listed where each process's built-in
+ * curves are. Bits 48-63 can hold a marker already known from the
+ * function's name, such as the curve in a generic Rust function's type
+ * arguments. With bit 43 set the call is counted on entry and not timed,
+ * for a function that is only part of an operation.
  */
 #define FLAVOR_GO 16
+#define FLAVOR_NAMED 17
 #define EVP_PKEY_OP_KEYGEN 4
 #define OP_CALIBRATE 255
 
@@ -49,7 +65,7 @@ struct call {
 	__u32 flavor;
 	__u32 skip; /* tracked for nesting, but not an operation to record */
 	__u32 nested; /* probed calls made inside this one */
-	__u32 pad;
+	__u32 mark; /* the first marker reached inside this one */
 	char name[NAME_LEN];
 };
 
@@ -81,6 +97,21 @@ struct {
 	__type(key, struct agg_key);
 	__type(value, struct agg_val);
 } aggs SEC(".maps");
+
+/* Where each probed process keeps AWS-LC's built-in curves, and the marker
+ * each stands for. Filled in by the loader. */
+struct group_key {
+	__u32 tgid;
+	__u32 pad;
+	__u64 addr;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct group_key);
+	__type(value, __u32);
+} groups SEC(".maps");
 
 /* Probe hits per process, nested calls included: what the budget is charged. */
 struct {
@@ -128,6 +159,33 @@ static __always_inline int entry(struct pt_regs *ctx)
 	}
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
+	if (((cookie >> 16) & 0xff) == FLAVOR_NAMED && ((cookie >> 42) & 1)) {
+		if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+			if (!c->mark)
+				c->mark = (cookie >> 24) & 0x7fff;
+			/* One hit inside the timed call, charged as a nested
+			 * call's two: the overhead estimate errs high. */
+			c->nested += 1;
+		}
+		return 0;
+	}
+	if (((cookie >> 16) & 0xff) == FLAVOR_NAMED && ((cookie >> 43) & 1)) {
+		if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+			c->nested += 1; /* part of the operation being timed */
+			return 0;
+		}
+		struct agg_key k = { .tgid = id >> 32, .op = op, .flavor = FLAVOR_NAMED };
+		k.nid = ((cookie >> 24) & 0xffff) | (__s32)((cookie >> 48) << 16);
+		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
+		if (!v) {
+			static const struct agg_val zero;
+			bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
+			v = bpf_map_lookup_elem(&aggs, &k);
+		}
+		if (v)
+			__sync_fetch_and_add(&v->count, 1);
+		return 0;
+	}
 	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
 		c->depth += 1;
 		c->nested += 1;
@@ -136,6 +194,24 @@ static __always_inline int entry(struct pt_regs *ctx)
 
 	struct call n = { .start_ns = now, .depth = 1, .op = op };
 	n.flavor = (cookie >> 16) & 0xff;
+	if (n.flavor == FLAVOR_NAMED) {
+		n.nid = (cookie >> 24) & 0xffff;
+		n.mark = cookie >> 48;
+		/* Every argument is copied out first: indexing the registers
+		 * by a value from the cookie is not something the verifier
+		 * accepts. */
+		__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
+				  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
+		void *key = (void *)args[(cookie >> 8) & 7], *group = 0;
+		if (key && bpf_probe_read_user(&group, sizeof(group), key) == 0 && group) {
+			struct group_key gk = { .tgid = id >> 32, .addr = (__u64)group };
+			__u32 *mark = bpf_map_lookup_elem(&groups, &gk);
+			if (mark)
+				n.mark = *mark;
+		}
+		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+		return 0;
+	}
 	__u32 md_pctx_off = (cookie >> 24) & 0xff;
 	__u32 keytype_off = (cookie >> 32) & 0xff;
 
@@ -188,6 +264,8 @@ static __always_inline int ret(struct pt_regs *ctx)
 	__u64 dur = now - c->start_ns;
 	__u64 nested = c->nested;
 	struct agg_key k = { .tgid = id >> 32, .op = c->op, .nid = c->nid, .flavor = c->flavor };
+	if (c->flavor == FLAVOR_NAMED)
+		k.nid |= c->mark << 16;
 	__builtin_memcpy(k.name, c->name, NAME_LEN);
 	bpf_map_delete_elem(&calls, &id);
 

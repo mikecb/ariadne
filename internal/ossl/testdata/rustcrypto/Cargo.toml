@@ -1,0 +1,40 @@
+# Test programs for the Rust probes: each performs a known number of each
+# public-key operation with one crypto backend.
+[package]
+name = "rustcrypto"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Listed, and not in src/bin, which the repository's ignore rules would hide.
+[[bin]]
+name = "awslc"
+path = "src/awslc.rs"
+
+[[bin]]
+name = "ring"
+path = "src/ring.rs"
+
+[[bin]]
+name = "tls"
+path = "src/tls.rs"
+
+[[bin]]
+name = "rustcrypto"
+path = "src/rustcrypto.rs"
+
+[dependencies]
+aws-lc-rs = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "aws_lc_rs", "tls12"] }
+p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+p384 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rsa = { version = "0.9", features = ["sha2"] }
+ml-kem = "0.2"
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+debug = false
