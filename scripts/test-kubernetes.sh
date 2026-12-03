@@ -1,8 +1,9 @@
 #!/bin/bash
 # End-to-end test of the DaemonSet: deploy Ariadne to a cluster, run a
 # Deployment that makes TLS handshakes, and check that the agent names them
-# by namespace, controller and container. Needs docker, kubectl and a k3s
-# cluster on this host. CI runs it.
+# by namespace, controller and container, and that they reach the aggregator,
+# filed under the node. Needs docker, kubectl and a k3s cluster on this host.
+# CI runs it.
 #
 # Not kind: its nodes are containers with their own PID namespace, and the
 # kernel reports processes as the host numbers them, so the agent cannot
@@ -17,6 +18,8 @@ fail() {
 	kubectl -n ariadne get pods -o wide >&2 || true
 	kubectl -n ariadne describe pods >&2 || true
 	kubectl -n ariadne logs ds/ariadne --tail=50 >&2 || true
+	echo "--- aggregator" >&2
+	kubectl -n ariadne logs deploy/ariadne-aggregator --tail=50 >&2 || true
 	kubectl -n demo get pods -o wide >&2 || true
 	# Without the API server: from the node itself.
 	echo "--- k3s" >&2
@@ -92,6 +95,24 @@ echo "$line"
 for want in '"controller":"deployment/tls"' '"container_name":"server"' '"protocol":"tls"'; do
 	grep -qF "$want" <<<"$line" || fail "handshake lacks $want"
 done
+
+# The aggregator has the node's records, under the node's name.
+kubectl -n ariadne rollout status deploy/ariadne-aggregator --timeout=180s || fail "the aggregator did not start"
+node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+report=
+for _ in $(seq 30); do
+	report=$(kubectl -n ariadne exec deploy/ariadne-aggregator -- ariadne report "/var/lib/ariadne/$node" 2>&1) || true
+	grep -qF 'deployment/tls' <<<"$report" && break
+	sleep 2
+done
+head -40 <<<"$report"
+grep -qF 'deployment/tls' <<<"$report" || fail "the aggregator has no handshakes from the test workload for node $node"
+# Sends that time out while the aggregator starts are retried, and are
+# fine; records it refused are not.
+grep -E '^ariadne: OTLP: .*(refused|rejected)' <<<"$(logs)" && fail "the aggregator refused the agent's records"
+# A token for the API server, as every pod has, is refused.
+code=$(kubectl -n demo exec deploy/tls -- sh -c 'curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" -H "Content-Type: application/json" -d "{}" http://ariadne-aggregator.ariadne.svc:4318/v1/logs')
+[ "$code" = 401 ] || fail "the aggregator answered $code to a token not issued for it"
 
 echo "--- what the agent probed and counted"
 grep -v '"type":"handshake"' <<<"$(logs)" | grep -E '^ariadne:|"type":"library-op"' | cut -c1-400 | head -40 || true

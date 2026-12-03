@@ -85,6 +85,19 @@ func New(cfg Config) (*Pods, error) {
 	if cfg.Node == "" {
 		return nil, errors.New("the node's name is not known: set NODE_NAME from spec.nodeName")
 	}
+	client, err := httpClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	p := &Pods{cfg: cfg, client: client, last: time.Now()}
+	if err := p.refresh(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// httpClient talks to the API server, trusting the cluster's CA.
+func httpClient(cfg Config) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	if cfg.CAFile != "" {
@@ -98,11 +111,7 @@ func New(cfg Config) (*Pods, error) {
 		}
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
-	p := &Pods{cfg: cfg, client: &http.Client{Transport: tr, Timeout: timeout}, last: time.Now()}
-	if err := p.refresh(); err != nil {
-		return nil, err
-	}
-	return p, nil
+	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
 // Count returns how many pods are known.

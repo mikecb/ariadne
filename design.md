@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.14 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.15 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -30,14 +30,15 @@ often, and with whom — not what is merely installed or configured.
 - Enforcement or blocking. Ariadne is strictly read-only and fails open.
 - Static discovery (certificates on disk, source code, config files). Ariadne
   complements tools such as CBOMkit; it does not replace them.
-- Fleet management, UI and a central aggregator (later; see §12).
+- Fleet management (configuring or upgrading agents centrally) and a UI. The
+  aggregator (§9) collects records; it does not manage agents.
 - Non-Linux platforms.
 
 ## 2. Decisions taken
 
 | Topic | Decision |
 |---|---|
-| Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. A central collector later. |
+| Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. Agents can send their records over OTLP to an aggregator, the same binary, which keeps the fleet's inventory (§9). |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
 | Deferred sources | GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*`, the JVM and statically linked BoringSSL were on this list and are now sources (§5.4, §5.5, §5.7), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
@@ -663,6 +664,8 @@ ariadne verify --policy pqc-readiness --fail-on high \
 - `ariadne report FILE` — the same report from a capture; `--policy` adds
   findings; `--format cbom` writes a CBOM.
 - `ariadne verify FILE` — policy evaluation (§8).
+- `ariadne aggregate` — receive many agents' records (below); `report` and
+  `verify` read the fleet store it writes, or one host's directory in it.
 - Prometheus endpoint (`--metrics-addr`, off by default):
   `ariadne_handshakes_total`, `ariadne_tls_hello_latency_seconds`,
   `ariadne_tls_client_hello_bytes`, `ariadne_kernel_crypto_users`,
@@ -695,6 +698,51 @@ cumulative records, so it can be read after older days are gone. Library
 operation counts are totals per agent run; readers add runs together. A
 `--since` report therefore still shows operation totals since each agent
 start, and says so.
+
+**OTLP export** (`internal/otlp`, `run --otlp URL`): records go out as
+OpenTelemetry log records over OTLP/HTTP with the JSON encoding, so the same
+stream reaches an Ariadne aggregator or an OpenTelemetry Collector. A log
+record's body is the capture record as a structured value, keys in their
+order, so converting back gives the original line exactly; `event.name` is
+`ariadne.<type>`; host, kernel, run and sources are resource attributes
+(`host.name`, `os.version`, `ariadne.run`, `ariadne.sources`). JSON rather
+than protobuf keeps the module free of a protobuf dependency; every
+Collector and OTLP SDK speaks both. The exporter never blocks the capture:
+records are batched (five seconds, at most 512), gzip-compressed, and held in
+a bounded queue (20,000) while the endpoint is down, dropping the oldest.
+429, 502, 503 and 504 are retried with backoff and `Retry-After`; other
+refusals drop the batch. After a loss, once the endpoint takes records again,
+the agent re-sends its state (meta, kernel, libraries, operation totals), the
+same records a store writes at the start of a day, so state records survive
+loss and only handshakes in the gap are missing. A bearer token is reread
+from `--otlp-token-file` for every request, so a rotated Kubernetes token is
+used as soon as it is renewed.
+
+**Aggregator** (`internal/aggregate`, `ariadne aggregate`): receives OTLP
+logs at `/v1/logs` and writes a fleet store: one store directory per host,
+identical in format to an agent's `--store`, so `report` and `verify` need
+nothing new beyond reading several streams. Within a host's directory
+records stay in order, which keeps meta records meaningful. If a host's
+records arrive without its run's meta record (lost in transit, or the
+aggregator restarted), one is written from the resource attributes. The
+aggregator keeps each host's latest state records in memory, reloads them
+from the latest file on start, and writes them at the start of every day
+file, as an agent's store does. Requests are authenticated by a shared token
+file or, in Kubernetes, by TokenReview of service account tokens issued for
+the audience `ariadne`; a pod-bound token names its node, and the node, not
+the records, decides the host directory. Other logs (another scope, or
+`event.name` not `ariadne.*`) are counted and ignored; malformed Ariadne
+records are rejected through OTLP partial success. One instance, no
+replication: losing it loses the inventory since the last backup, not the
+agents' own capture.
+
+**Fleet reports**: reading a fleet store, kernel and library records are
+kept per host, since `wg0` on two hosts is two interfaces, and shown with a
+HOST column when there is more than one host. Handshakes and library
+operation counts are totals over the fleet. A record's host is always the
+one its stream's meta record names, never a field in the record. Policy
+facts for handshakes and kernel records gain `host`. The CBOM has a kernel
+component per host and a fleet component listing the hosts.
 
 **`ariadne doctor`** reports whether capture works, whether kernel events
 and OpenSSL probes are available, what a probe hit costs on this host, and
@@ -863,7 +911,8 @@ with each source, plus a table in the CBOM exporter).
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
 | After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6), statically linked BoringSSL (§5.7) |
 | After M5 | Done. Kubernetes DaemonSet and pod attribution (§11) |
-| Later | Central aggregator, GnuTLS/NSS, OTLP export |
+| After M5 | Done. OTLP export and the aggregator, fleet reports, Kubernetes token authentication (§9) |
+| Later | GnuTLS/NSS |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,

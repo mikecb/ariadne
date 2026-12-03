@@ -31,6 +31,7 @@ import (
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
 	"github.com/mikecb/ariadne/internal/ossl"
+	"github.com/mikecb/ariadne/internal/otlp"
 	"github.com/mikecb/ariadne/internal/policy"
 	"github.com/mikecb/ariadne/internal/store"
 	"github.com/mikecb/ariadne/internal/wire"
@@ -47,10 +48,13 @@ Usage:
   ariadne report [flags] CAPTURE               summarise a capture as a table or a CycloneDX CBOM
   ariadne verify [flags] CAPTURE               check a capture against policy profiles and
                                                expectations; exits 1 if it does not pass
+  ariadne aggregate [flags]                    receive records from many agents (run --otlp)
+                                               and keep them as a fleet store
   ariadne doctor                               check what this host supports and what probes cost
   ariadne version
 
-CAPTURE is a file written by "run --jsonl" or a directory written by "run --store".
+CAPTURE is a file written by "run --jsonl", a directory written by "run --store",
+or a fleet store written by "aggregate".
 
 Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
 and CAP_NET_ADMIN) and a cgroup v2 mount.
@@ -76,6 +80,8 @@ func main() {
 		err = cmdRun(os.Args[2:])
 	case "report":
 		err = cmdReport(os.Args[2:])
+	case "aggregate":
+		err = cmdAggregate(os.Args[2:])
 	case "verify":
 		passed, verr := cmdVerify(os.Args[2:])
 		if verr != nil {
@@ -154,18 +160,21 @@ func (c *collector) write(err error) {
 // own: the capture description and the current cumulative records. It is
 // called, with the lock held, when the store starts a new day's file.
 func (c *collector) reemit() {
-	if c.out == nil {
-		return
+	if c.out != nil {
+		c.reemitTo(c.out)
 	}
-	c.write(c.out.Meta(c.meta))
+}
+
+func (c *collector) reemitTo(out *export.JSONL) {
+	c.write(out.Meta(c.meta))
 	for _, k := range c.kernel {
-		c.write(c.out.Kernel(k))
+		c.write(out.Kernel(k))
 	}
 	for _, l := range c.libs {
-		c.write(c.out.Library(l))
+		c.write(out.Library(l))
 	}
 	for _, o := range c.libOps {
-		c.write(c.out.LibraryOp(o))
+		c.write(out.LibraryOp(o))
 	}
 }
 
@@ -246,7 +255,8 @@ func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
 				c.mLibs.Set(float64(l.Processes), name, lib)
 			}
 		}
-		prev, seen := c.libs[name]
+		key := l.Workload.Host + "\x00" + name
+		prev, seen := c.libs[key]
 		merged := l
 		if seen {
 			set := map[string]bool{}
@@ -265,12 +275,8 @@ func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
 				c.write(c.out.Library(merged))
 			}
 		}
-		c.libs[name] = merged
+		c.libs[key] = merged
 	}
-}
-
-func libOpKey(o inventory.LibraryOp) string {
-	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
 }
 
 // libraryOps takes cumulative operation records. A record is written when
@@ -279,7 +285,7 @@ func (c *collector) libraryOps(ops []inventory.LibraryOp) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, o := range ops {
-		k := libOpKey(o)
+		k := o.Key()
 		prev, seen := c.libOps[k]
 		if seen && o.Count <= prev.Count {
 			continue
@@ -304,15 +310,21 @@ func (c *collector) report(window string, gaps []string) export.Report {
 	for _, o := range c.libOps {
 		r.LibraryOps = append(r.LibraryOps, o)
 	}
-	sort.Slice(r.LibraryOps, func(i, j int) bool { return libOpKey(r.LibraryOps[i]) < libOpKey(r.LibraryOps[j]) })
+	sort.Slice(r.LibraryOps, func(i, j int) bool { return r.LibraryOps[i].Key() < r.LibraryOps[j].Key() })
 	for _, k := range c.kernel {
 		r.Kernel = append(r.Kernel, k)
 	}
-	sort.Slice(r.Kernel, func(i, j int) bool { return kcrypto.Key(r.Kernel[i]) < kcrypto.Key(r.Kernel[j]) })
+	sort.Slice(r.Kernel, func(i, j int) bool { return kernelKey(r.Kernel[i]) < kernelKey(r.Kernel[j]) })
 	for _, l := range c.libs {
 		r.Libraries = append(r.Libraries, l)
 	}
-	sort.Slice(r.Libraries, func(i, j int) bool { return r.Libraries[i].Workload.Name() < r.Libraries[j].Workload.Name() })
+	sort.Slice(r.Libraries, func(i, j int) bool {
+		a, b := r.Libraries[i], r.Libraries[j]
+		if a.Workload.Host != b.Workload.Host {
+			return a.Workload.Host < b.Workload.Host
+		}
+		return a.Workload.Name() < b.Workload.Name()
+	})
 	for n := range c.notices {
 		r.Gaps = append(r.Gaps, n)
 	}
@@ -370,6 +382,9 @@ func cmdRun(args []string) error {
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
 	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
 	kubernetes := fs.String("kubernetes", "auto", "name Kubernetes pods' workloads by namespace, controller and container: auto (when running in a pod), on, or off")
+	otlpURL := fs.String("otlp", "", "also send records as OpenTelemetry logs over OTLP/HTTP (JSON) to this URL: an \"ariadne aggregate\" or an OpenTelemetry Collector, e.g. http://aggregator:4318 (default: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT if set; OTEL_EXPORTER_OTLP_HEADERS is honoured)")
+	otlpToken := fs.String("otlp-token-file", "", "with --otlp, send the token in this file as a bearer token; it is reread for each request")
+	otlpCA := fs.String("otlp-ca", "", "with --otlp, verify an https endpoint with the certificates in this file (default: OTEL_EXPORTER_OTLP_CERTIFICATE, or the system's)")
 	fs.Parse(args)
 
 	red, err := inventory.NewRedactor(*peers, nil)
@@ -380,11 +395,35 @@ func cmdRun(args []string) error {
 		red.Salt = loadSalt(*stateDir)
 	}
 
-	var out *export.JSONL
+	// Records go to any of: a file, a store, an OTLP endpoint.
+	var sinks []io.Writer
 	var st *store.Store
 	table := io.Writer(os.Stdout)
 	if *storeDir != "" && *jsonl != "" {
 		return errors.New("use either --jsonl or --store, not both")
+	}
+	var exp *otlp.Exporter
+	if endpoint := otlp.Endpoint(*otlpURL); endpoint != "" {
+		ca := *otlpCA
+		if ca == "" {
+			ca = otlp.EnvCAFile()
+		}
+		exp, err = otlp.New(otlp.Config{Endpoint: endpoint, Headers: otlp.EnvHeaders(), TokenFile: *otlpToken, CAFile: ca, Version: version,
+			Errorf: func(format string, a ...any) { fmt.Fprintf(os.Stderr, "ariadne: "+format+"\n", a...) }})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := exp.Close(ctx); err != nil {
+				fmt.Fprintln(os.Stderr, "ariadne:", err)
+			}
+		}()
+		// First, since it never fails: a failing file must not stop it.
+		sinks = append(sinks, exp)
+	} else if *otlpToken != "" || *otlpCA != "" {
+		return errors.New("--otlp-token-file and --otlp-ca need --otlp")
 	}
 	if *storeDir != "" {
 		st, err = store.Open(*storeDir, *retention)
@@ -392,25 +431,46 @@ func cmdRun(args []string) error {
 			return fmt.Errorf("store: %w", err)
 		}
 		defer st.Close()
-		out = export.NewJSONL(st)
+		sinks = append(sinks, st)
 	}
 	switch *jsonl {
 	case "":
 	case "-":
-		out, table = export.NewJSONL(os.Stdout), os.Stderr
+		sinks, table = append(sinks, os.Stdout), os.Stderr
 	default:
 		f, err := os.OpenFile(*jsonl, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		out = export.NewJSONL(f)
+		sinks = append(sinks, f)
+	}
+	var out *export.JSONL
+	if len(sinks) > 0 {
+		out = export.NewJSONL(io.MultiWriter(sinks...))
 	}
 
 	var reg metrics.Registry
 	col := newCollector(red, out, &reg)
 	if st != nil {
 		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
+	}
+	if exp != nil {
+		// After records were lost on the way, send the current state again;
+		// only to the endpoint, since the file has it.
+		resync := export.NewJSONL(exp)
+		exp.SetResync(func() {
+			col.mu.Lock()
+			col.reemitTo(resync)
+			col.mu.Unlock()
+		})
+		sent := reg.Counter("ariadne_otlp_records_total", "Records for the OTLP endpoint, by outcome: sent, dropped (queue full or refused), rejected (by the endpoint).", "result")
+		reg.OnScrape(func() {
+			s := exp.Stats()
+			sent.Set(float64(s.Sent), "sent")
+			sent.Set(float64(s.Dropped), "dropped")
+			sent.Set(float64(s.Rejected), "rejected")
+		})
 	}
 	var res attribution.Resolver
 	if !attribution.HostPIDs() {
@@ -562,6 +622,9 @@ func cmdRun(args []string) error {
 		rand.Read(runID)
 		meta.Run = hex.EncodeToString(runID)
 		meta.Host, _ = os.Hostname()
+		if n := os.Getenv("NODE_NAME"); n != "" && res.Pods != nil {
+			meta.Host = n // a pod's hostname is the pod's name
+		}
 		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 			meta.Kernel = strings.TrimSpace(string(b))
 		}
@@ -573,6 +636,9 @@ func cmdRun(args []string) error {
 		}
 		sort.Strings(meta.Sources)
 		col.meta = meta
+		if exp != nil {
+			exp.SetResource(otlp.ResourceFromMeta(meta, version))
+		}
 		if out != nil {
 			col.write(out.Meta(meta))
 		}
@@ -727,21 +793,27 @@ func cmdRun(args []string) error {
 type capture struct {
 	col        *collector
 	meta       inventory.Meta
+	hosts      map[string]inventory.Meta // the latest meta of each host
 	handshakes []inventory.Handshake
 	window     string
 	gaps       []string
 }
 
-// loadCapture reads a capture file, or every day file of a store directory
-// that can hold records at or after since (zero means everything).
+// kernelKey identifies a kernel record: per host, since the same device or
+// interface name on two hosts is two things.
+func kernelKey(k inventory.KernelUse) string { return k.Host + "\x00" + kcrypto.Key(k) }
+
+// loadCapture reads a capture file, every day file of a store directory, or
+// every host's of a fleet store, that can hold records at or after since
+// (zero means everything).
 func loadCapture(path string, since time.Time) (*capture, error) {
-	files, err := store.Files(path, since)
+	streams, err := store.Streams(path, since)
 	if err != nil {
 		return nil, err
 	}
 	red, _ := inventory.NewRedactor(inventory.PeersFull, nil) // captures are already redacted
 	var reg metrics.Registry
-	c := &capture{col: newCollector(red, nil, &reg)}
+	c := &capture{col: newCollector(red, nil, &reg), hosts: map[string]inventory.Meta{}}
 	var first, last time.Time
 	span := func(t time.Time) {
 		if first.IsZero() || t.Before(first) {
@@ -753,57 +825,86 @@ func loadCapture(path string, since time.Time) (*capture, error) {
 	}
 	// Library operation counts are cumulative within one run of the agent and
 	// are rewritten as they grow: keep the largest per run, then add runs.
-	run := ""
 	opsByRun := map[string]map[string]inventory.LibraryOp{}
 	skipped := 0
-	for _, file := range files {
-		f, err := os.Open(file)
-		if err != nil {
-			return nil, err
+	for _, s := range streams {
+		// Each stream is one agent's records in order: a meta record says
+		// which host and run the records after it belong to. That, and not
+		// anything in a record, is what a record's host is.
+		run, host := "", s.Name
+		for _, file := range s.Files {
+			f, err := os.Open(file)
+			if err != nil {
+				return nil, err
+			}
+			n, err := export.ReadJSONL(f, export.Handlers{
+				Meta: func(m inventory.Meta) {
+					if m.Host == "" {
+						m.Host = s.Name
+					}
+					c.meta, run, host = m, m.Run, m.Host
+					if prev, ok := c.hosts[host]; !ok || !m.Time.Before(prev.Time) {
+						c.hosts[host] = m
+					}
+				},
+				Handshake: func(h inventory.Handshake) {
+					if h.Time.Before(since) {
+						return
+					}
+					h.Workload.Host = host
+					span(h.Time)
+					c.handshakes = append(c.handshakes, h)
+					c.col.handshake(h)
+				},
+				// Kernel and library records describe state, which is rewritten
+				// as it changes; the collector keeps the fullest of each.
+				Kernel: func(k inventory.KernelUse) {
+					k.Host = host
+					span(k.Time)
+					if prev, ok := c.col.kernel[kernelKey(k)]; !ok || k.Count >= prev.Count {
+						c.col.kernel[kernelKey(k)] = k
+					}
+				},
+				Library: func(l inventory.Library) {
+					l.Workload.Host = host
+					span(l.Time)
+					c.col.libraries([]inventory.Library{l}, false)
+				},
+				LibraryOp: func(o inventory.LibraryOp) {
+					o.Workload.Host = host
+					span(o.Time)
+					r := host + "\x00" + run
+					if opsByRun[r] == nil {
+						opsByRun[r] = map[string]inventory.LibraryOp{}
+					}
+					if prev, ok := opsByRun[r][o.Key()]; !ok || o.Count >= prev.Count {
+						opsByRun[r][o.Key()] = o
+					}
+				},
+			})
+			f.Close()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", file, err)
+			}
+			skipped += n
 		}
-		n, err := export.ReadJSONL(f, export.Handlers{
-			Meta: func(m inventory.Meta) { c.meta, run = m, m.Run },
-			Handshake: func(h inventory.Handshake) {
-				if h.Time.Before(since) {
-					return
-				}
-				span(h.Time)
-				c.handshakes = append(c.handshakes, h)
-				c.col.handshake(h)
-			},
-			// Kernel and library records describe state, which is rewritten
-			// as it changes; the collector keeps the fullest of each.
-			Kernel: func(k inventory.KernelUse) {
-				span(k.Time)
-				if prev, ok := c.col.kernel[kcrypto.Key(k)]; !ok || k.Count >= prev.Count {
-					c.col.kernel[kcrypto.Key(k)] = k
-				}
-			},
-			Library: func(l inventory.Library) { span(l.Time); c.col.libraries([]inventory.Library{l}, false) },
-			LibraryOp: func(o inventory.LibraryOp) {
-				span(o.Time)
-				if opsByRun[run] == nil {
-					opsByRun[run] = map[string]inventory.LibraryOp{}
-				}
-				if prev, ok := opsByRun[run][libOpKey(o)]; !ok || o.Count >= prev.Count {
-					opsByRun[run][libOpKey(o)] = o
-				}
-			},
-		})
-		f.Close()
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
-		}
-		skipped += n
 	}
 	for _, ops := range opsByRun {
 		for k, o := range ops {
 			c.col.probes = true
 			if prev, ok := c.col.libOps[k]; ok {
+				many := prev.Workload.Host != o.Workload.Host
 				o = prev.Merge(o)
+				if many {
+					o.Workload.Host = "" // a total over hosts
+				}
 			}
 			c.col.libOps[k] = o
 		}
+	}
+	delete(c.hosts, "")
+	if len(c.hosts) > 1 {
+		c.meta = inventory.Meta{} // many hosts: no one host describes the capture
 	}
 	if !first.IsZero() {
 		c.window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
@@ -816,6 +917,28 @@ func loadCapture(path string, since time.Time) (*capture, error) {
 		c.gaps = append([]string{fmt.Sprintf("%d unreadable lines in %s were skipped", skipped, path)}, c.gaps...)
 	}
 	return c, nil
+}
+
+// cbomInput is what a CBOM of the capture is built from.
+func (c *capture) cbomInput(r export.Report) cbom.Input {
+	in := cbom.Input{Meta: c.meta, Usages: r.Usages, Kernel: r.Kernel, Libraries: r.Libraries,
+		LibraryOps: r.LibraryOps, Window: c.window, Gaps: c.gaps}
+	for _, h := range r.Hosts {
+		in.Hosts = append(in.Hosts, c.hosts[h])
+	}
+	return in
+}
+
+// report is the capture's report, naming its hosts when there are several.
+func (c *capture) report() export.Report {
+	r := c.col.report(c.window, c.gaps)
+	if len(c.hosts) > 1 {
+		for h := range c.hosts {
+			r.Hosts = append(r.Hosts, h)
+		}
+		sort.Strings(r.Hosts)
+	}
+	return r
 }
 
 // sinceFlag turns "--since 24h" into a point in time; zero means no limit.
@@ -879,11 +1002,10 @@ func cmdReport(args []string) error {
 	if err != nil {
 		return err
 	}
-	r := c.col.report(c.window, c.gaps)
+	r := c.report()
 	switch *format {
 	case "cbom":
-		return cbom.Write(os.Stdout, cbom.Input{Meta: c.meta, Usages: r.Usages, Kernel: r.Kernel, Libraries: r.Libraries,
-			LibraryOps: r.LibraryOps, Window: c.window, Gaps: c.gaps})
+		return cbom.Write(os.Stdout, c.cbomInput(r))
 	case "table":
 		if err := export.Table(os.Stdout, r); err != nil {
 			return err

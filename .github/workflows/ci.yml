@@ -88,7 +88,7 @@ jobs:
 
   interop:
     # Against other implementations: QUIC with quic-go, IKE between
-    # strongSwan daemons.
+    # strongSwan daemons, OTLP with the OpenTelemetry Collector.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +99,9 @@ jobs:
         run: cd interop && sudo env "PATH=$PATH" go test -count=1 -v ./...
       - name: IKEv2 and IKEv1 between strongSwan daemons
         run: sudo env "PATH=$PATH" scripts/test-ike.sh
+      - run: make build
+      - name: Agent to OpenTelemetry Collector to aggregator, over OTLP/HTTP JSON
+        run: scripts/test-otel-collector.sh
 
   package:
     runs-on: ubuntu-24.04

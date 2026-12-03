@@ -23,7 +23,10 @@ import (
 
 // Input is everything a CBOM is built from.
 type Input struct {
-	Meta       inventory.Meta
+	Meta inventory.Meta
+	// Hosts holds each host's latest meta when the inventory covers more than
+	// one; Meta is then empty.
+	Hosts      []inventory.Meta
 	Usages     []inventory.Usage
 	Kernel     []inventory.KernelUse
 	Libraries  []inventory.Library
@@ -245,17 +248,31 @@ func Write(w io.Writer, in Input) error {
 		}
 	}
 
-	var kernelRef string
+	// One kernel, or with many hosts one per host.
+	kernels := map[string]inventory.Meta{}
+	for _, m := range in.Hosts {
+		kernels[m.Host] = m
+	}
 	for _, k := range in.Kernel {
 		if k.Subsystem == "fips-mode" {
 			continue
 		}
-		if kernelRef == "" {
+		var kernelRef string
+		if len(in.Hosts) == 0 {
 			name := "Linux kernel"
 			if in.Meta.Kernel != "" {
 				name += " " + in.Meta.Kernel
 			}
 			kernelRef = b.add(component{Type: "operating-system", BOMRef: "kernel", Name: name})
+		} else {
+			name := "Linux kernel"
+			if v := kernels[k.Host].Kernel; v != "" {
+				name += " " + v
+			}
+			kernelRef = b.add(component{Type: "operating-system", BOMRef: "kernel:" + k.Host, Name: name + " on " + k.Host})
+			if c := b.comps[kernelRef]; len(c.Properties) == 0 {
+				b.prop(kernelRef, "ariadne:host", k.Host)
+			}
 		}
 		owner := kernelRef
 		if k.Subsystem == "wireguard" || k.Subsystem == "ipsec" {
@@ -313,6 +330,12 @@ func Write(w io.Writer, in Input) error {
 		host = "unknown-host"
 	}
 	out.Metadata.Component = component{Type: "device", BOMRef: "host", Name: host}
+	if len(in.Hosts) > 0 {
+		out.Metadata.Component = component{Type: "device", BOMRef: "fleet", Name: fmt.Sprintf("%d hosts", len(in.Hosts))}
+		for _, m := range in.Hosts {
+			out.Metadata.Component.Properties = append(out.Metadata.Component.Properties, property{"ariadne:host", m.Host})
+		}
+	}
 	out.Metadata.Properties = []property{
 		{"ariadne:evidence", "runtime observation; absence of an asset means it was not observed in the window, not that it is unused"},
 	}
@@ -324,7 +347,11 @@ func Write(w io.Writer, in Input) error {
 	}
 	for _, k := range in.Kernel {
 		if k.Subsystem == "fips-mode" {
-			out.Metadata.Properties = append(out.Metadata.Properties, property{"ariadne:kernel-fips-mode", k.Object})
+			v := k.Object
+			if len(in.Hosts) > 0 {
+				v = k.Host + ": " + v
+			}
+			out.Metadata.Properties = append(out.Metadata.Properties, property{"ariadne:kernel-fips-mode", v})
 		}
 	}
 	for _, g := range in.Gaps {

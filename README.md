@@ -308,6 +308,56 @@ handshake and stops cleanly (`scripts/test-service.sh`): from the deb on an
 Ubuntu 24.04 runner, with OpenSSL probes on by default, and from the RPM in
 an AlmaLinux 9 container.
 
+## Collecting from many hosts
+
+Agents can send their records over OTLP, OpenTelemetry's protocol, as they
+capture: to an Ariadne aggregator, which keeps the fleet's inventory, or to
+an OpenTelemetry Collector and on to any log backend.
+
+```
+# on the aggregator host
+ariadne aggregate --store /var/lib/ariadne/fleet --token-file /etc/ariadne/token
+
+# on every host, besides or instead of --store
+sudo ariadne run --otlp http://aggregator:4318 --otlp-token-file /etc/ariadne/token
+
+# the whole fleet, or one host
+ariadne report /var/lib/ariadne/fleet
+ariadne verify --policy cnsa-2.0 /var/lib/ariadne/fleet/web-1
+```
+
+Each record is one OpenTelemetry log record: the body is the record itself,
+as a structured value, and `event.name` says which kind
+(`ariadne.handshake`, `ariadne.kernel`, `ariadne.library-op`, ...). The host,
+kernel and agent run are resource attributes (`host.name`, `os.version`,
+`ariadne.run`). Only OTLP/HTTP with the JSON encoding is spoken; a Collector
+forwarding to the aggregator needs `encoding: json` on its `otlp_http`
+exporter (`otlphttp` in older Collectors). The agent also honours `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_CERTIFICATE` (or their
+`_LOGS_` forms), so `--otlp` can be left out.
+
+The agent never waits on the network. Records queue for up to five seconds,
+and while the endpoint cannot be reached up to 20,000 wait; beyond that the
+oldest are dropped. When the endpoint takes records again, the agent sends
+its current kernel, library and operation state once more, so what was
+lost of it is restored; dropped handshakes stay lost, and the
+`ariadne_otlp_records_total` metric counts them.
+
+The aggregator keeps one store directory per host, in the format `run
+--store` writes, one file per day, and deletes files after 30 days
+(`--retention`). `report` and `verify` read that directory as a fleet: kernel
+and library state is per host (a HOST column appears when there is more
+than one), while handshakes and library operation counts are fleet totals.
+Policy rules can test `host` on handshakes and kernel records. A CycloneDX
+CBOM of a fleet has one kernel component per host.
+
+The aggregator needs one of `--token-file` (a shared bearer token: every
+agent holding it can write as any host), `--kubernetes-auth` (below) or, for
+a network you trust, `--insecure-no-auth`. `--tls-cert` and `--tls-key`
+serve HTTPS; agents then take `--otlp-ca` for a private CA. It also serves
+`/healthz` and Prometheus `/metrics`. It runs as one instance; there is no
+replication.
+
 ## Running on Kubernetes
 
 `deploy/kubernetes/ariadne.yaml` runs the agent as a DaemonSet, one per
@@ -316,6 +366,7 @@ node. Build the image and make it available to the nodes, then apply it:
 ```
 docker build -t ariadne:dev .             # then push it to a registry the nodes can pull from
 kubectl apply -f deploy/kubernetes/ariadne.yaml
+kubectl -n ariadne exec deploy/ariadne-aggregator -- ariadne report /var/lib/ariadne
 kubectl -n ariadne logs ds/ariadne        # one JSON object per observation
 ```
 
@@ -344,11 +395,26 @@ The agent turns this on by itself when it finds a service account in a pod
 ID as on a plain host. If the API server cannot be reached, or refuses, at
 start, the agent stops and says so.
 
-Observations go to the pod's log, one JSON object per line, for whatever
-collects the cluster's logs; there is no central collector yet. Save a log
-to a file and `ariadne report` and `verify` read it as a capture. CI deploys the DaemonSet to a k3s cluster and checks
-that a Deployment's TLS handshakes are named by pod
-(`scripts/test-kubernetes.sh`).
+The manifest also runs an aggregator (a Deployment with one replica and a
+5 GiB volume), and every agent sends to it. An agent proves who it is with a
+service account token issued for the audience `ariadne`, mounted into its
+pod and renewed by the kubelet, which is no use against the API server or
+anything else. The aggregator checks each token with the API server's
+TokenReview API (its service account may do that and nothing more) and
+accepts the agents' service account only. On Kubernetes 1.30 and later the
+token names the node its pod runs on, and records are filed under that node
+whatever they say, so one node's agent cannot write as another. Traffic
+between them is plain HTTP inside the cluster; see the manifest for TLS.
+An agent in a pod names its host after the node (`NODE_NAME`), not the pod.
+
+Observations also go to the pod's log, one JSON object per line, for
+whatever collects the cluster's logs. Save a log to a file and `ariadne
+report` and `verify` read it as a capture. CI deploys the manifest to a k3s
+cluster and checks that a Deployment's TLS handshakes are named by pod and
+reach the aggregator under the node's name, and that the aggregator refuses
+an ordinary pod's token (`scripts/test-kubernetes.sh`). Another CI job sends
+an agent's records through an OpenTelemetry Collector to an aggregator
+(`scripts/test-otel-collector.sh`).
 
 ## Limits you should know
 
