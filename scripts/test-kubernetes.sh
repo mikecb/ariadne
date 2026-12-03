@@ -18,6 +18,12 @@ fail() {
 	kubectl -n ariadne describe pods >&2 || true
 	kubectl -n ariadne logs ds/ariadne --tail=50 >&2 || true
 	kubectl -n demo get pods -o wide >&2 || true
+	# Without the API server: from the node itself.
+	echo "--- k3s" >&2
+	sudo journalctl -u k3s --no-pager 2>/dev/null | grep -iE 'panic|fatal|signal|exit|unexpected|SIG' | tail -40 >&2 || true
+	sudo journalctl -u k3s --no-pager 2>/dev/null | tail -20 >&2 || true
+	echo "--- agent (not observations)" >&2
+	sudo sh -c 'cat /var/log/pods/ariadne_*/ariadne/*.log' 2>/dev/null | grep -v '"type":"handshake"' | tail -60 >&2 || true
 	exit 1
 }
 
