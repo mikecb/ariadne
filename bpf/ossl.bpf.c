@@ -70,10 +70,30 @@
  * The mechanism becomes the record's nid; the rest goes into its name:
  *   [0] the key's KeyType, [1] the public key's, [2-3] Kyber parameters or
  *   a length, [4] the OID's length, [5..] the OID.
+ *
+ * Flavor 19 is a libgcrypt function, timed like an OpenSSL call:
+ *   bits  8-11  the argument that is an S-expression: a key, or a key
+ *               generation's parameters. Its first list, after the outer
+ *               one, names the algorithm, and for an elliptic-curve key
+ *               that list usually starts with the curve:
+ *               (private-key (ecc (curve "NIST P-256") ...)). The
+ *               algorithm goes into the record's name at [0..7], the
+ *               curve at [8..31].
+ *   bits 12-15  the argument that is an algorithm number (a KEM, or a
+ *               curve for gcry_ecc_mul_point)
+ *   bits 24-27  an argument that is a point; NULL there means the
+ *               generator, and the call is a key generation
+ *   bits 32-39  what the number is, kept in the nid's upper half
+ * Data, signatures and the key's own parameters are not read.
  */
 #define FLAVOR_GO 16
 #define FLAVOR_NAMED 17
 #define FLAVOR_NSS 18
+#define FLAVOR_GCRYPT 19
+#define OP_KEYGEN 1
+#define SEXP_DATA 1
+#define SEXP_OPEN 3
+#define CURVE_MAX 23
 #define NSS_EC_KEY 6
 #define NSS_KYBER_KEY 9
 #define CKM_EC_KEY_PAIR_GEN 0x1040
@@ -237,6 +257,51 @@ static __always_inline void nss_args(struct call *n, __u64 cookie, struct pt_reg
 	}
 }
 
+/* What a libgcrypt function's arguments say about the algorithm; see
+ * flavor 19. An S-expression is stored as tokens: ST_OPEN (3) for "(",
+ * and ST_DATA (1) followed by a 16-bit length, in host order, and the
+ * bytes. */
+static __always_inline void gcrypt_args(struct call *n, __u64 cookie, struct pt_regs *ctx)
+{
+	__u32 sexp_arg = (cookie >> 8) & 7, num_arg = (cookie >> 12) & 7, point_arg = (cookie >> 24) & 7;
+	struct regs r = { { PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
+			    PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx) } };
+	if (num_arg)
+		n->nid = ((__u32)nth_arg(&r, num_arg) & 0xffff) | (__u32)((cookie >> 32) & 0xff) << 16;
+	if (point_arg && !nth_arg(&r, point_arg))
+		n->op = OP_KEYGEN;
+	void *s = (void *)nth_arg(&r, sexp_arg);
+	if (!s)
+		return;
+	/* "(private-key", "(public-key" or "(genkey". */
+	__u8 h[4] = {};
+	if (bpf_probe_read_user(h, sizeof(h), s) || h[0] != SEXP_OPEN || h[1] != SEXP_DATA)
+		return;
+	__u32 len = h[2] | (__u32)h[3] << 8;
+	if (len > 32)
+		return;
+	/* "(rsa", "(ecc", ... */
+	void *a = s + 4 + len;
+	if (bpf_probe_read_user(h, sizeof(h), a) || h[0] != SEXP_OPEN || h[1] != SEXP_DATA)
+		return;
+	len = h[2] | (__u32)h[3] << 8;
+	if (len == 0 || len > 8)
+		return;
+	bpf_probe_read_user(n->name, len, a + 4);
+	/* "(curve" and the curve's name. */
+	__u8 c[12] = {};
+	if (bpf_probe_read_user(c, sizeof(c), a + 4 + len))
+		return;
+	if (c[0] != SEXP_OPEN || c[1] != SEXP_DATA || c[2] != 5 || c[3] != 0 || c[4] != 'c' || c[5] != 'u' ||
+	    c[6] != 'r' || c[7] != 'v' || c[8] != 'e' || c[9] != SEXP_DATA)
+		return;
+	len = c[10] | (__u32)c[11] << 8;
+	if (len > CURVE_MAX)
+		len = CURVE_MAX;
+	if (len)
+		bpf_probe_read_user(&n->name[8], len, a + 4 + (h[2] | (__u32)h[3] << 8) + 12);
+}
+
 static __always_inline int entry(struct pt_regs *ctx)
 {
 	__u64 cookie = bpf_get_attach_cookie(ctx);
@@ -299,6 +364,11 @@ static __always_inline int entry(struct pt_regs *ctx)
 
 	struct call n = { .start_ns = now, .depth = 1, .op = op };
 	n.flavor = (cookie >> 16) & 0xff;
+	if (n.flavor == FLAVOR_GCRYPT) {
+		gcrypt_args(&n, cookie, ctx);
+		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+		return 0;
+	}
 	if (n.flavor == FLAVOR_NSS) {
 		nss_args(&n, cookie, ctx);
 		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);

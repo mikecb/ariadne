@@ -271,6 +271,42 @@ leancrypto 1.9.1, built from source since Ubuntu's GnuTLS does not use it,
 gives exact counts from a C program calling it as GnuTLS does; a GnuTLS
 built with it has not been run.
 
+### libgcrypt
+
+Where probes are on they also cover libgcrypt (`--gcrypt-probes=false`
+leaves it out), which GnuPG (`gpg-agent` holds the private keys and does
+the signing and decryption), libssh's gcrypt flavor, cryptsetup and
+systemd's journal sealing use. Its exported functions are probed:
+`gcry_pk_genkey`, `gcry_pk_sign`, `gcry_pk_verify`, `gcry_pk_encrypt`,
+`gcry_pk_decrypt` and their `hash_` variants, `gcry_ecc_mul_point`, and in
+1.11 and later the KEM functions `gcry_kem_keypair`, `gcry_kem_encap` and
+`gcry_kem_decap`. Operations are counted and timed, at about two probe hits
+each, and reported with library `libgcrypt` and its release.
+
+libgcrypt passes keys as S-expressions, and a key says its algorithm, and
+for an elliptic-curve key its curve, in its first list:
+`(private-key (ecc (curve "NIST P-256") ...))`. The probes read those two
+names and nothing after them. An elliptic-curve key used to encrypt or
+decrypt is ECDH, as GnuPG uses it, and is reported as a key agreement. The
+KEM functions and `gcry_ecc_mul_point` name their algorithm with a number:
+ML-KEM-512, 768 and 1024, sntrup761, Classic McEliece, and the ECDH-based
+KEMs.
+
+What it cannot do:
+
+- A key whose curve is not the first thing in it (explicit curve
+  parameters, for example) is reported without one: `sign ECDSA`.
+- The padding of an RSA operation (PKCS #1 or PSS, OAEP) is in the data,
+  which is not read: `sign RSA`.
+- A program that links libgcrypt statically is not probed.
+
+Checked in CI with the libgcrypt of Ubuntu 22.04 and 24.04 (1.10.3 on
+24.04), on x86_64 and ARM64, and with libgcrypt 1.11.0 built from source
+(`scripts/build-libgcrypt.sh`) for ML-KEM: a C program doing a known number
+of each operation, as GnuPG calls them, gives exact counts. A `gpg-agent`,
+probed while `gpg` makes Ed25519, X25519 and P-256 keys, signs and
+decrypts, has each of those counted.
+
 ### Java
 
 ```

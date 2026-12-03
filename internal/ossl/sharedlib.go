@@ -139,8 +139,8 @@ var setMarkers = func() map[string]int {
 	return out
 }()
 
-// detectShared describes Nettle's libhogweed, leancrypto or NSS's libnss3,
-// or returns a zero library for any other file.
+// detectShared describes Nettle's libhogweed, leancrypto, NSS's libnss3 or
+// libgcrypt, or returns a zero library for any other file.
 func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bool)) library {
 	names, _ := f.DynString(elf.DT_SONAME)
 	if len(names) == 0 {
@@ -153,6 +153,8 @@ func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 		return detectExports(f, path, offset, "leancrypto", "")
 	case names[0] == "libnss3.so":
 		return detectNSS(f, offset)
+	case strings.HasPrefix(names[0], "libgcrypt.so"):
+		return detectGcrypt(f, offset)
 	}
 	return library{}
 }

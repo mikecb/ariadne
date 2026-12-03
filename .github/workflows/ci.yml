@@ -35,25 +35,30 @@ jobs:
         run: cargo build --release --locked --manifest-path internal/ossl/testdata/rustcrypto/Cargo.toml --target-dir "$RUNNER_TEMP/rust"
       - name: Build BoringSSL
         run: scripts/build-boringssl.sh "$RUNNER_TEMP/boringssl"
-      - name: GnuTLS and NSS, for their probe tests
+      - name: GnuTLS, NSS and libgcrypt, for their probe tests
         # Headers for the test programs, the servers for the handshake
-        # tests, and meson to build leancrypto.
+        # tests, GnuPG for the gpg-agent test, and meson to build leancrypto.
         run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
-          nettle-dev libnss3-dev pkg-config gnutls-bin libnss3-tools meson ninja-build
+          nettle-dev libnss3-dev libgcrypt20-dev pkg-config gnutls-bin libnss3-tools gnupg meson ninja-build
       - name: Build leancrypto
         run: scripts/build-leancrypto.sh "$RUNNER_TEMP/leancrypto"
+      - name: Build libgcrypt 1.11
+        run: scripts/build-libgcrypt.sh "$RUNNER_TEMP/libgcrypt"
       - name: Tests that load eBPF programs (root)
         # The Go probes are also checked against programs built by older
         # toolchains, the Rust ones against the programs built above, the
         # BoringSSL ones against a C program linked with it, the GnuTLS and
         # NSS ones against C programs using the runner's Nettle, NSS and the
         # leancrypto built above and against handshakes with their servers,
+        # the libgcrypt ones against a C program using the runner's
+        # libgcrypt and the 1.11 built above, and against gpg-agent,
         # and the Java recording against each JDK on the runner. A test that
         # cannot load its probes fails here, where elsewhere it is skipped.
         run: >-
           sudo env "PATH=$PATH" ARIADNE_REQUIRE_PROBES=1 "ARIADNE_RUST_BIN=$RUNNER_TEMP/rust/release"
           "ARIADNE_BORINGSSL=$RUNNER_TEMP/boringssl" "ARIADNE_LEANCRYPTO=$RUNNER_TEMP/leancrypto/install"
+          "ARIADNE_LIBGCRYPT=$RUNNER_TEMP/libgcrypt/install"
           "ARIADNE_GO_VERSIONS=go1.20.14 go1.22.12 go1.24.13"
           go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/ ./internal/jvm/
 

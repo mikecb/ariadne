@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.17 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.18 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -41,7 +41,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. Agents can send their records over OTLP to an aggregator, the same binary, which keeps the fleet's inventory (§9). |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | libgcrypt. Detected and reported as a coverage gap, not probed. Go `crypto/*`, the JVM, statically linked BoringSSL, GnuTLS and NSS were on this list and are now sources (§5.4, §5.5, §5.7, §5.8), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
+| Deferred sources | Libraries other than those in §5 (libsodium, wolfSSL, Mbed TLS, Botan, s2n; §6): detected and reported as a coverage gap, not probed. Go `crypto/*`, the JVM, statically linked BoringSSL, GnuTLS, NSS and libgcrypt were deferred and are now sources (§5.4, §5.5, §5.7, §5.8, §5.9), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -610,6 +610,50 @@ and `libnss3.so` as candidates beside `libcrypto`.
   reported as `ML-KEM`. leancrypto's SLH-DSA and its own hybrids are not
   probed.
 
+### 5.9 libgcrypt (uprobes)
+
+Built in `internal/ossl` (`gcrypt.go`), flavor 19. GnuPG is the main
+user: `gpg-agent` holds private keys and does key generation, signing and
+decryption for `gpg`, which itself only verifies and encrypts, in
+processes too short-lived to probe. libssh's gcrypt flavor, cryptsetup
+and systemd's journal sealing use it too. `attach` takes each mapped
+`libgcrypt.so*` as a candidate.
+
+- **Targets** are its exported public-key functions: `gcry_pk_genkey`,
+  `gcry_pk_sign`, `gcry_pk_hash_sign`, `gcry_pk_verify`,
+  `gcry_pk_hash_verify`, `gcry_pk_encrypt`, `gcry_pk_decrypt`,
+  `gcry_ecc_mul_point` (X25519 and X448; a NULL point is the generator,
+  and the call a key generation), and from 1.11 `gcry_kem_keypair`,
+  `gcry_kem_encap` and `gcry_kem_decap`. Each is timed with a return
+  probe. Internally libgcrypt calls its own `_gcry_` functions, so one
+  call is one operation.
+- **Algorithm.** Keys and key-generation parameters are S-expressions,
+  stored as tokens: `ST_OPEN` (3) for a list, and `ST_DATA` (1), a 16-bit
+  length and the bytes for an atom (`sexp.c`, unchanged since 1.2). The
+  kernel side reads the outer list's name, then the algorithm's
+  (`rsa`, `ecc`, `dsa`, `elg`, ...) into the record's name, and if the
+  algorithm's list starts with `(curve NAME)`, the curve, as libgcrypt and
+  GnuPG write keys. Nothing after the curve is read. Userspace maps
+  libgcrypt's curve names, aliases and OIDs to the names used elsewhere,
+  and an elliptic-curve key used with `gcry_pk_encrypt` or
+  `gcry_pk_decrypt` to ECDH, a key agreement. The KEM functions and
+  `gcry_ecc_mul_point` take an enum (`gcry_kem_algos`, `gcry_ecc_curves`),
+  which goes into the nid with what kind it is.
+- **Version** from the banner libgcrypt keeps in its read-only data
+  ("This is Libgcrypt 1.10.3 ...").
+- **Checked** in CI with Ubuntu 22.04's and 24.04's libgcrypt (1.10.3),
+  on x86_64 and ARM64, and with 1.11.0 built from release tarballs
+  (`scripts/build-libgcrypt.sh`) for ML-KEM-768: a C program doing a
+  known number of each operation as GnuPG calls them gives exact counts.
+  A `gpg-agent` probed while `gpg` generates Ed25519, X25519 and P-256
+  keys, signs and decrypts has each counted (at least once per request:
+  `gpg` also has the agent sign the keys it makes).
+- **Limits.** A key that does not start with its curve (explicit curve
+  parameters) has no curve. RSA padding is in the data, which is not read.
+  GnuPG 2.5's ML-KEM composite is two calls, ML-KEM and ECDH, and is
+  counted as two operations, not as one hybrid. Static links are not
+  probed.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -968,6 +1012,7 @@ with each source, plus a table in the CBOM exporter).
 | After M5 | Done. Kubernetes DaemonSet and pod attribution (§11) |
 | After M5 | Done. OTLP export and the aggregator, fleet reports, Kubernetes token authentication (§9) |
 | After M5 | Done. GnuTLS (through Nettle, and leancrypto for ML-KEM and ML-DSA) and NSS probes, checked through handshakes (§5.8) |
+| After M5 | Done. libgcrypt probes, ML-KEM included, checked through gpg-agent (§5.9) |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -996,9 +1041,9 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    (kernel allocation events, and any future kernel-side attribution) has to
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
-2. **Coverage is partial by design** (no libgcrypt probes, nor
-   stripped static BoringSSL, nor a GnuTLS built with leancrypto checked
-   end to end;
+2. **Coverage is partial by design** (no probes for libraries beyond
+   those in §5, nor stripped static BoringSSL, nor a GnuTLS built with
+   leancrypto checked end to end;
    Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.

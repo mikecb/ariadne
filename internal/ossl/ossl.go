@@ -94,6 +94,8 @@ type Options struct {
 	NoGnuTLS bool
 	// NoNSS leaves NSS unprobed.
 	NoNSS bool
+	// NoGcrypt leaves libgcrypt unprobed.
+	NoGcrypt bool
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -188,7 +190,7 @@ func (m *Manager) library(path string) library {
 	if l.flavor == flavorGo && m.opts.NoGo {
 		l = library{}
 	}
-	if l.flavor == flavorNSS && m.opts.NoNSS {
+	if l.flavor == flavorNSS && m.opts.NoNSS || l.flavor == flavorGcrypt && m.opts.NoGcrypt {
 		l = library{}
 	}
 	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS) {
@@ -481,8 +483,8 @@ func (e unsupportedError) Error() string {
 // attach finds libcrypto in a process and probes it for that process only.
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
-	// Candidates: mapped libcrypto, Nettle's libhogweed, leancrypto and
-	// NSS's libnss3, then the executable itself (static link).
+	// Candidates: mapped libcrypto, Nettle's libhogweed, leancrypto, NSS's
+	// libnss3 and libgcrypt, then the executable itself (static link).
 	type candidate struct{ path, mapped string }
 	var candidates []candidate
 	mapped := ""
@@ -499,7 +501,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			if crypto && mapped != "" {
 				continue // one libcrypto
 			}
-			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") {
+			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") || strings.HasPrefix(base, "libgcrypt.so") {
 				seen[fields[5]] = true
 				// Through the process's own root, so container copies resolve.
 				candidates = append(candidates, candidate{filepath.Join(root, "root", fields[5]), fields[5]})
@@ -532,7 +534,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 		if lib.flavor == flavorGo {
 			m.goVer[pid] = lib.version
 		}
-		if lib.flavor == flavorNamed || lib.flavor == flavorNSS {
+		if lib.flavor == flavorNamed || lib.flavor == flavorNSS || lib.flavor == flavorGcrypt {
 			if m.namedVer[pid] == nil {
 				m.namedVer[pid] = map[string]string{}
 			}
@@ -678,7 +680,7 @@ type library struct {
 }
 
 func detectFlavor(path string) int {
-	if f := detect(path).flavor; f != flavorGo && f != flavorNamed && f != flavorNSS {
+	if f := detect(path).flavor; f != flavorGo && f != flavorNamed && f != flavorNSS && f != flavorGcrypt {
 		return f
 	}
 	return 0
@@ -844,6 +846,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			}
 			op, q := classify(nop, alg)
 			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg}, q
+		} else if k.Flavor == flavorGcrypt {
+			gop, alg := gcryptAlgorithm(k.Op, k.Nid, k.Name)
+			op, q := classify(gop, alg)
+			mk, quantum = key{w.Name(), "libgcrypt", m.namedVer[int(k.Tgid)]["libgcrypt"], op, alg}, q
 		} else if k.Flavor == flavorNSS {
 			alg := nssAlgorithm(k.Op, uint32(k.Nid), k.Name)
 			op, q := classify(k.Op, alg)
