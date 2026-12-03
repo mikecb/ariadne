@@ -107,7 +107,9 @@ for _ in $(seq 30); do
 done
 head -40 <<<"$report"
 grep -qF 'deployment/tls' <<<"$report" || fail "the aggregator has no handshakes from the test workload for node $node"
-grep -E '^ariadne: OTLP' <<<"$(logs)" && fail "the agent could not send to the aggregator"
+# Sends that time out while the aggregator starts are retried, and are
+# fine; records it refused are not.
+grep -E '^ariadne: OTLP: .*(refused|rejected)' <<<"$(logs)" && fail "the aggregator refused the agent's records"
 # A token for the API server, as every pod has, is refused.
 code=$(kubectl -n demo exec deploy/tls -- sh -c 'curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" -H "Content-Type: application/json" -d "{}" http://ariadne-aggregator.ariadne.svc:4318/v1/logs')
 [ "$code" = 401 ] || fail "the aggregator answered $code to a token not issued for it"
