@@ -156,22 +156,37 @@ static __always_inline void count_hit(__u32 tgid)
 
 /* What an NSS function's arguments say about the algorithm; see flavor 18.
  * Every read is of a structure in NSS's public interface. */
+/* An argument by number, 1 to 6, or 0. A switch rather than an array:
+ * older verifiers refuse a stack array read at an offset from the cookie
+ * more than once in a program. */
+static __always_inline __u64 nth_arg(struct pt_regs *ctx, __u32 i)
+{
+	switch (i) {
+	case 1: return PT_REGS_PARM1(ctx);
+	case 2: return PT_REGS_PARM2(ctx);
+	case 3: return PT_REGS_PARM3(ctx);
+	case 4: return PT_REGS_PARM4(ctx);
+	case 5: return PT_REGS_PARM5(ctx);
+	case 6: return PT_REGS_PARM6(ctx);
+	}
+	return 0;
+}
+
 static __always_inline void nss_args(struct call *n, __u64 cookie, struct pt_regs *ctx)
 {
-	__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
-			  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
 	__u32 mech_arg = (cookie >> 8) & 7, key_arg = (cookie >> 12) & 7;
 	__u32 param_arg = (cookie >> 24) & 7, mode = (cookie >> 28) & 0xf;
 	if (mech_arg)
-		n->nid = (__s32)args[mech_arg];
-	if (key_arg && args[key_arg]) {
+		n->nid = (__s32)nth_arg(ctx, mech_arg);
+	void *key = (void *)nth_arg(ctx, key_arg);
+	if (key) {
 		__u32 t = 0;
-		bpf_probe_read_user(&t, sizeof(t), (void *)args[key_arg] + 8);
+		bpf_probe_read_user(&t, sizeof(t), key + 8);
 		n->name[0] = t;
 	}
-	if (!param_arg || !args[param_arg])
+	void *p = (void *)nth_arg(ctx, param_arg);
+	if (!p)
 		return;
-	void *p = (void *)args[param_arg];
 	__u64 data = 0;
 	__u32 len = 0;
 	if (mode == 1) {
