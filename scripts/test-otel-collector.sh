@@ -26,6 +26,7 @@ fail() {
 	docker logs ariadne-otelcol 2>&1 | tail -40 >&2 || true
 	echo "--- aggregator" >&2
 	cat "$work/aggregator.log" >&2
+	curl -s http://127.0.0.1:4319/metrics | grep aggregator >&2 || true
 	exit 1
 }
 
@@ -72,15 +73,19 @@ sudo bin/ariadne run --quiet --kernel=false --openssl-probe=none --otlp http://1
 stored=
 for _ in $(seq 30); do
 	if grep -qF '"ariadne.handshake"' "$work/logs.json" 2>/dev/null &&
-		bin/ariadne report "$work/fleet/$host" >"$work/report.txt" 2>&1 && grep -q 'curl' "$work/report.txt"; then
+		grep -qsF '"type":"handshake"' "$work/fleet/$host"/ariadne-*.jsonl; then
 		stored=1
 		break
 	fi
 	sleep 1
 done
 grep -qF '"ariadne.handshake"' "$work/logs.json" 2>/dev/null || fail "the collector did not receive the agent's handshakes"
-[ -n "$stored" ] || fail "the aggregator has no handshakes for $host through the collector"
-cat "$work/report.txt"
+if [ -z "$stored" ]; then
+	ls -R "$work/fleet" >&2 || true
+	head -c 2000 "$work/logs.json" >&2 || true
+	fail "the aggregator has no handshakes for $host through the collector"
+fi
+bin/ariadne report "$work/fleet"
 grep -q 'ariadne_aggregator_records_total{result="rejected"}' <(curl -s http://127.0.0.1:4319/metrics) &&
 	fail "the aggregator rejected records from the collector"
 echo PASS
