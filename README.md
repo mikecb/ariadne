@@ -70,6 +70,12 @@ Inside Rust programs, wherever the OpenSSL probes are on:
   `ml-kem` and the rest, and `ed25519-dalek` and `x25519-dalek`), with
   counts and latency, unless the program has been stripped.
 
+Inside programs with BoringSSL linked in (Envoy, gRPC's C core, and other
+C and C++ servers), wherever the OpenSSL probes are on:
+
+- the same operations, ML-DSA and SLH-DSA included, with counts and
+  latency, unless the program has been stripped.
+
 Inside JVMs, only where you ask for it with `--java`:
 
 - which algorithms the program asks its security providers for (signatures,
@@ -178,6 +184,36 @@ operation gives exact counts, and so do handshakes between a rustls 0.23
 client and server on each library. Not run on ARM64 outside CI, and not
 against other versions of these crates.
 
+### BoringSSL
+
+Where probes are on they also cover BoringSSL linked statically into a
+program (`--boringssl-probes=false` leaves it out). As in Rust programs,
+the functions are found by name and the algorithm comes from which one
+was called; operations are counted and timed, at about two probe hits
+each, with the curve of an elliptic-curve operation. BoringSSL has no
+releases and keeps no version in the program, so none is reported.
+
+BoringSSL's TLS stack computes ECDH on the NIST curves with
+`EC_POINT_mul`, which is counted as a key generation when it multiplies
+the curve's generator and as a key agreement when it multiplies the
+peer's point. Other code that calls `EC_POINT_mul` with one of those
+shapes is counted the same way.
+
+What it cannot do:
+
+- A stripped program is not probed, and is not listed either: nothing
+  in it names BoringSSL.
+- BoringSSL as a shared `libcrypto.so` is not probed; it is reported as a
+  library the probes do not support.
+- Go programs built with `GOEXPERIMENT=boringcrypto` hand ECDSA, ECDH on
+  the NIST curves and RSA to BoringSSL. Those operations are not
+  observed, and some RSA operations are counted by the Go probes.
+
+Checked with BoringSSL at commit 1008a51 (December 2026), built by
+`scripts/build-boringssl.sh`: a C program doing a known number of each
+operation gives exact counts, and so do TLS 1.3 handshakes between a
+BoringSSL client and server over X25519MLKEM768, P-256 and X25519.
+
 ### Java
 
 ```
@@ -238,8 +274,8 @@ AlmaLinux 8 (1.1.1k), 9 and 10 (3.5); Fedora (4.0); Amazon Linux 2023
 (3.5); openSUSE Leap 15.6 (3.1); Alpine (3.5, musl); and, on x86_64 only,
 Arch Linux (4.1). Debian 11 (1.1.1w), Rocky and Oracle Linux 9, openSUSE
 Tumbleweed and Clear Linux were checked once by hand on x86_64. A libcrypto
-they do not recognise, such as a future OpenSSL 5,
-BoringSSL or AWS-LC, is not probed, and the report says so.
+they do not recognise, such as a future OpenSSL 5, or a shared BoringSSL or
+AWS-LC, is not probed, and the report says so.
 `scripts/test-distro-openssl.sh` reruns this.
 
 ## Running as a service

@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.12 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.13 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -40,7 +40,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
+| Deferred sources | GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*`, the JVM and statically linked BoringSSL were on this list and are now sources (§5.4, §5.5, §5.7), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -193,7 +193,8 @@ key type is -1 for ML-DSA, while `keytype` reads `ML-DSA-65` and
 `X25519MLKEM768` directly. A value that does not look like an algorithm name
 is reported as `unidentified`, never passed through, so a layout mismatch is
 visible rather than silent. BoringSSL and AWS-LC export the same function
-names with different layouts and are refused. The per-build offset table from
+names with different layouts and are refused here; linked into a program
+they are probed by name instead (§5.6, §5.7). The per-build offset table from
 debuginfo that earlier drafts planned turned out not to be needed for these
 fields; it would be for key sizes, which are not reported.
 
@@ -507,6 +508,42 @@ and the pure-Rust public-key crates: RustCrypto's (`elliptic-curve` with
   `k256`'s ECDSA were not tried. Symmetric ciphers, digests and key sizes
   are not reported. A hybrid key exchange is reported as its parts.
 
+### 5.7 BoringSSL (uprobes)
+
+Built in `internal/ossl` (`rustbin.go`), on the same named-function
+probes as AWS-LC in §5.6, of which BoringSSL is the ancestor.
+
+- **Detection.** An executable (no `DT_SONAME`) whose symbol table defines
+  `BORINGSSL_self_test` and nothing of AWS-LC's. Its functions have no
+  prefix and the program carries no version, so none is reported. A
+  shared BoringSSL is left to §5.1, which refuses it: the curve lookup
+  below would need the library's own load address.
+- **Functions.** Those it shares with AWS-LC from the OpenSSL interface
+  (`ECDSA_sign`, `X25519_keypair`, `RSA_sign_pss_mgf1`, ...), and its own
+  post-quantum ones (`MLKEM768_encap`, `MLDSA65_sign`,
+  `SLHDSA_SHA2_128S_sign`).
+- **Curves.** As for AWS-LC, from the key's curve pointer and the
+  addresses of the built-in curves (`EC_group_p256_storage`, a C++
+  file-local name, `_ZL21...`, since BoringSSL moved to C++). In current
+  BoringSSL that pointer is the key's second field, after a reference
+  count; the probe tries both.
+- **TLS key shares.** BoringSSL's TLS stack does ECDH on the NIST curves
+  with `EC_POINT_mul(group, r, n, q, m, ctx)`, not `ECDH_compute_key`.
+  The probe (cookie bit 44) counts it as a key generation when only `n`
+  is given (the generator times a secret), an agreement when only `q` is
+  (a peer's point times a secret), and neither when both are. The curve
+  is the first argument.
+- **Checked** on x86_64 at commit 1008a51 (December 2026): exact counts
+  from a C program doing a known number of each operation, and lower
+  bounds met by TLS 1.3 handshakes between a client and server over
+  X25519MLKEM768, P-256 and X25519. CI builds the same commit on ARM64.
+- **Limits.** Stripped programs, which §6 does not list either. Go's
+  `GOEXPERIMENT=boringcrypto` build, a 2022 FIPS BoringSSL prefixed
+  `_goboringcrypto_`: Go reaches it through generic entry points
+  (`EC_POINT_mul`, `EVP_PKEY_encrypt`), allocates its curves on the heap,
+  and some of Go's own probed RSA functions wrap the same calls, so it is
+  not probed. Older BoringSSL releases were not tried.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -775,8 +812,8 @@ with each source, plus a table in the CBOM exporter).
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
-| After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6) |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, GnuTLS/NSS, OTLP export |
+| After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6), statically linked BoringSSL (§5.7) |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -805,7 +842,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    (kernel allocation events, and any future kernel-side attribution) has to
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
-2. **Coverage is partial by design** (no BoringSSL, GnuTLS or NSS probes;
+2. **Coverage is partial by design** (no GnuTLS or NSS probes, nor
+   stripped static BoringSSL;
    Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
