@@ -33,6 +33,44 @@ jobs:
       - name: Tests that load eBPF programs (root)
         run: sudo env "PATH=$PATH" go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/
 
+  distro-openssl:
+    # The OpenSSL probes read private struct fields, so they are run against
+    # the OpenSSL each distribution ships, inside its container image.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo env "PATH=$PATH" scripts/test-distro-openssl.sh
+
+  kernel:
+    # Older kernels than any runner has, booted in QEMU with Ubuntu's builds.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {release: focal, version: "5.4"}
+          - {release: focal, version: "5.8"}
+          - {release: focal, version: "5.11"}
+          - {release: jammy, version: "5.15"}
+          - {release: jammy, version: "5.19"}
+          - {release: jammy, version: "6.2"}
+          - {release: jammy, version: "6.5"}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio
+      - name: Kernel ${{ matrix.version }}
+        run: sudo env "PATH=$PATH" scripts/test-kernel.sh ${{ matrix.release }} ${{ matrix.version }}
+
   package:
     runs-on: ubuntu-24.04
     steps:
@@ -40,5 +78,25 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: make deb
+      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - run: make deb rpm
       - run: dpkg-deb --info dist/ariadne_*_amd64.deb && dpkg-deb --contents dist/ariadne_*_amd64.deb
+      - run: rpm -qip dist/ariadne-*.x86_64.rpm && rpm -qlvp dist/ariadne-*.x86_64.rpm
+      - name: Install the deb and run the service under systemd
+        run: |
+          sudo dpkg -i dist/ariadne_*_amd64.deb
+          sudo scripts/test-service.sh
+          sudo dpkg --purge ariadne
+          test ! -e /var/lib/ariadne
+      - name: Install and purge the deb on Debian and older Ubuntu
+        run: |
+          for image in debian:11 debian:12 debian:13 ubuntu:20.04 ubuntu:22.04; do
+            echo "=== $image"
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec '
+              dpkg -i /dist/ariadne_*_amd64.deb
+              ariadne version
+              dpkg --purge ariadne
+              test ! -e /etc/ariadne'
+          done
+      - name: Install the rpm on RPM-based distributions and run the service
+        run: sudo scripts/test-rpm.sh dist/ariadne-*.x86_64.rpm
