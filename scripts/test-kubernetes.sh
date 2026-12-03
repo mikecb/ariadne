@@ -34,6 +34,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl curl &&
 DOCKERFILE
 docker save ariadne:dev ariadne-tls-test:dev | sudo k3s ctr -n k8s.io images import -
 
+# The agent probes every process, the cluster's own included: it must not
+# disturb them. k3s runs the API server, kubelet and containerd in one Go
+# program; it is checked to be the same process at the end.
+k3s_pid=$(systemctl show -p MainPID --value k3s)
+k3s_restarts=$(systemctl show -p NRestarts --value k3s)
+
 kubectl apply -f deploy/kubernetes/ariadne.yaml
 kubectl -n ariadne rollout status ds/ariadne --timeout=180s || fail "the DaemonSet did not start"
 for _ in $(seq 30); do
@@ -77,7 +83,7 @@ YAML
 kubectl -n demo rollout status deploy/tls --timeout=180s || fail "the test workload did not start"
 
 for _ in $(seq 60); do
-	line=$(logs | grep '"type":"handshake"' | grep -m1 '"namespace":"demo"') || true
+	line=$(logs | grep '"type":"handshake"' 2>/dev/null | grep -m1 '"namespace":"demo"') || true
 	[ -n "$line" ] && break
 	sleep 2
 done
@@ -86,4 +92,10 @@ echo "$line"
 for want in '"controller":"deployment/tls"' '"container_name":"server"' '"protocol":"tls"'; do
 	grep -qF "$want" <<<"$line" || fail "handshake lacks $want"
 done
+
+echo "--- what the agent probed and counted"
+grep -v '"type":"handshake"' <<<"$(logs)" | grep -E '^ariadne:|"type":"library-op"' | cut -c1-400 | head -40 || true
+[ "$(systemctl show -p MainPID --value k3s)" = "$k3s_pid" ] &&
+	[ "$(systemctl show -p NRestarts --value k3s)" = "$k3s_restarts" ] ||
+	fail "k3s restarted while the agent ran (was pid $k3s_pid)"
 echo "PASS"
