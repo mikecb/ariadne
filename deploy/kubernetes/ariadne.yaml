@@ -8,8 +8,8 @@
 #
 # Each agent names workloads by pod: k8s:NAMESPACE/deployment/NAME/CONTAINER.
 # For that it lists the pods on its own node, which is all its service account
-# may do. Observations go to the pod's log as JSON lines (kubectl logs), and
-# are kept on the node in /var/lib/ariadne/captures for "ariadne report".
+# may do. Observations go to the pod's log as JSON lines (kubectl logs), for
+# whatever collects the cluster's logs.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -79,7 +79,6 @@ spec:
             # The node's cgroup root, so that every pod's traffic is seen and
             # not only this one's.
             - --cgroup=/host/cgroup
-            - --store=/var/lib/ariadne/captures
             - --state-dir=/var/lib/ariadne
             - --metrics-addr=:9477
           env:
@@ -127,8 +126,7 @@ spec:
             path: /sys/fs/cgroup
             type: Directory
         # Kept on the node: the address-hashing salt, so that hashed
-        # addresses match across restarts, and the captures. Readable by
-        # root only: captures name every service the node talks to.
+        # addresses match across restarts.
         - name: state
           hostPath:
             path: /var/lib/ariadne

@@ -341,8 +341,9 @@ The agent turns this on by itself when it finds a service account in a pod
 ID as on a plain host. If the API server cannot be reached, or refuses, at
 start, the agent stops and says so.
 
-Captures are kept on each node in `/var/lib/ariadne/captures`; there is no
-central collector yet. CI deploys the DaemonSet to a kind cluster and checks
+Observations go to the pod's log, one JSON object per line, for whatever
+collects the cluster's logs; there is no central collector yet. Save a log
+to a file and `ariadne report` and `verify` read it as a capture. CI deploys the DaemonSet to a kind cluster and checks
 that a Deployment's TLS handshakes are named by pod
 (`scripts/test-kubernetes.sh`).
 
