@@ -104,6 +104,10 @@ func TestTable(t *testing.T) {
 				Quantum: "pq-hybrid", Count: 12, MeanMicros: 210, P50Micros: 262.1, P99Micros: 1048.6, ProbeOverheadMicros: 30, LatencyReliable: true},
 			{Workload: inventory.Workload{Unit: "nginx.service"}, Library: "openssl", Layout: "3", Op: "key-agreement", Algorithm: "X25519",
 				Quantum: "vulnerable", Count: 3, MeanMicros: 60, P50Micros: 65.5, P99Micros: 131.1, ProbeOverheadMicros: 30},
+			{Workload: inventory.Workload{Unit: "api.service"}, Library: "go", Layout: "go1.26.0", Op: "sign", Algorithm: "ED25519",
+				Quantum: "vulnerable", Count: 41, Untimed: true},
+			{Workload: inventory.Workload{Unit: "tomcat.service"}, Library: "java", Layout: "21.0.13", Provider: "SunEC", Op: "signature",
+				Algorithm: "SHA256withECDSA", Quantum: "vulnerable", Count: 7, Untimed: true, Requests: true},
 		},
 		Window: "1m", Gaps: []string{"something"},
 	})
@@ -117,6 +121,7 @@ func TestTable(t *testing.T) {
 		"wg0", "key-agreement curve25519 [vulnerable]", "Kernel FIPS mode: enabled",
 		"java", "jvm, nss", "Observation window: 1m.", "Not covered: something",
 		"LIBRARY OPERATIONS", "openssl 3", "X25519MLKEM768", "210µs", "<1.0ms", "60µs*", "~30µs", "include the probe cost shown", "mostly measures the probe",
+		"go go1.26.0", "41  ", "java 21.0.13 (SunEC)", "SHA256withECDSA", "7+", "how often the JVM asked for the algorithm",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)

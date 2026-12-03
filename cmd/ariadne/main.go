@@ -25,6 +25,7 @@ import (
 	"github.com/mikecb/ariadne/internal/cbom"
 	"github.com/mikecb/ariadne/internal/export"
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/jvm"
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
@@ -268,7 +269,7 @@ func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
 }
 
 func libOpKey(o inventory.LibraryOp) string {
-	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm
+	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
 }
 
 // libraryOps takes cumulative operation records. A record is written when
@@ -353,6 +354,13 @@ func cmdRun(args []string) error {
 		excluded = append(excluded, s)
 		return err
 	})
+	var javaSel []ossl.Selector
+	fs.Func("java", "record which algorithms matching JVMs ask for, by attaching to each and starting a flight recording in it (off by default; see the README for what that does to the JVM): all, or workloads in the forms --openssl-probe takes (repeatable)", func(v string) error {
+		s, err := ossl.ParseSelector(v)
+		javaSel = append(javaSel, s)
+		return err
+	})
+	javaInterval := fs.Duration("java-interval", time.Minute, "how often a recorded JVM is asked for what it has recorded")
 	goProbes := fs.Bool("go-probes", true, "where probes are on, also count public-key operations in Go programs' own crypto")
 	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
@@ -499,6 +507,41 @@ func cmdRun(args []string) error {
 		})
 	}
 
+	// Java is only ever asked for: recording means signalling the JVM and
+	// having it run a flight recording.
+	var java *jvm.Manager
+	if len(javaSel) > 0 {
+		java = jvm.Open(jvm.Options{Resolve: res.Lookup, Interval: *javaInterval, Match: func(w inventory.Workload) bool {
+			for _, s := range excluded {
+				if s.Match(w) {
+					return false
+				}
+			}
+			for _, s := range javaSel {
+				if s.Match(w) {
+					return true
+				}
+			}
+			return false
+		}})
+		// The last poll stops the recordings; this is for the ways out
+		// that do not reach it. Stopping twice does nothing.
+		defer func() {
+			col.mu.Lock()
+			java.Close(time.Now())
+			col.mu.Unlock()
+		}()
+		col.probes = true
+		fmt.Fprintln(os.Stderr, "ariadne: Java flight recordings on for the selected workloads")
+		recorded := reg.Gauge("ariadne_recorded_jvms", "JVMs currently carrying Ariadne's flight recording.")
+		reg.OnScrape(func() {
+			col.mu.Lock()
+			n := java.Recorded()
+			col.mu.Unlock()
+			recorded.Set(float64(n))
+		})
+	}
+
 	// The capture description comes last in setup, once it is known which
 	// sources are really on, and first in the file.
 	{
@@ -511,7 +554,7 @@ func cmdRun(args []string) error {
 			meta.Kernel = strings.TrimSpace(string(b))
 		}
 		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
-			"libraries": *libs, "openssl-probes": probes != nil} {
+			"libraries": *libs, "openssl-probes": probes != nil, "java": java != nil} {
 			if on {
 				meta.Sources = append(meta.Sources, name)
 			}
@@ -591,6 +634,22 @@ func cmdRun(args []string) error {
 			}
 			col.libraryOps(ops)
 		}
+		if java != nil {
+			col.mu.Lock()
+			var ops []inventory.LibraryOp
+			var notices []string
+			if ctx.Err() != nil {
+				// The last poll: collect, and take the recordings out.
+				ops, notices = java.Close(now)
+			} else {
+				ops, notices = java.Poll(now)
+			}
+			col.mu.Unlock()
+			for _, n := range notices {
+				col.notice("%s", n)
+			}
+			col.libraryOps(ops)
+		}
 	}
 	pollDone := make(chan struct{})
 	go func() {
@@ -631,6 +690,11 @@ func cmdRun(args []string) error {
 		}
 		if probes != nil {
 			gaps = append([]string{fmt.Sprintf("OpenSSL and Go operations in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
+		}
+		if java != nil {
+			gaps = append([]string{"in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8"}, gaps...)
+		} else {
+			gaps = append([]string{"which algorithms JVMs use outside handshakes (off by default; enable per workload with --java)"}, gaps...)
 		}
 		if *kernel && events == nil {
 			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)

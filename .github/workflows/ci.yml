@@ -31,7 +31,9 @@ jobs:
       - name: What this runner supports
         run: sudo bin/ariadne doctor
       - name: Tests that load eBPF programs (root)
-        run: sudo env "PATH=$PATH" go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/
+        # The Go probes are also checked against programs built by older
+        # toolchains, and the Java recording against each JDK on the runner.
+        run: sudo env "PATH=$PATH" "ARIADNE_GO_VERSIONS=go1.20.14 go1.22.12 go1.24.13" go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/ ./internal/jvm/
 
   distro-openssl:
     # The OpenSSL probes read private struct fields, so they are run against

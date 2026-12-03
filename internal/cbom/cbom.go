@@ -210,11 +210,26 @@ func Write(w io.Writer, in Input) error {
 
 	for _, o := range in.LibraryOps {
 		wl := b.workload(o.Workload.Name())
-		ref := b.algorithm(publicKey(o.Algorithm, opPrimitive(o.Op)))
+		primitive := opPrimitive(o.Op)
+		if u := strings.ToUpper(o.Algorithm); o.Op == "cipher" {
+			switch {
+			case strings.HasPrefix(u, "RSA"), strings.HasPrefix(u, "ECIES"), strings.HasPrefix(u, "ELGAMAL"):
+				primitive = "pke"
+			case strings.Contains(u, "GCM"), strings.Contains(u, "CCM"), strings.Contains(u, "POLY1305"):
+				primitive = "ae"
+			case strings.HasPrefix(u, "CHACHA"), strings.HasPrefix(u, "RC4"), strings.HasPrefix(u, "ARCFOUR"):
+				primitive = "stream-cipher"
+			}
+		}
+		ref := b.algorithm(publicKey(o.Algorithm, primitive))
 		b.depend(wl, ref)
 		if o.Untimed {
-			b.prop(wl, "ariadne:observed", fmt.Sprintf("%s %s op=%s algorithm=%s quantum=%s count=%d",
-				o.Library, o.Layout, o.Op, o.Algorithm, dash(o.Quantum), o.Count))
+			count := "count"
+			if o.Requests {
+				count = "requests"
+			}
+			b.prop(wl, "ariadne:observed", fmt.Sprintf("%s %s op=%s algorithm=%s quantum=%s %s=%d",
+				strings.TrimSpace(o.Library+" "+o.Provider), o.Layout, o.Op, o.Algorithm, dash(o.Quantum), count, o.Count))
 			continue
 		}
 		b.prop(wl, "ariadne:observed", fmt.Sprintf("%s %s op=%s algorithm=%s quantum=%s count=%d mean_us=%.1f latency_reliable=%t",

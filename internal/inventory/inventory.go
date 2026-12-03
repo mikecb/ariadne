@@ -189,12 +189,18 @@ type Library struct {
 type LibraryOp struct {
 	Time     time.Time `json:"time"`
 	Workload Workload  `json:"workload"`
-	Library  string    `json:"library"` // "openssl" or "go"
+	Library  string    `json:"library"` // "openssl", "go" or "java"
 	// Layout is the struct layout family the probes used for OpenSSL ("1.1",
-	// "3" or "4"), and the Go version for a Go program.
+	// "3" or "4"), the Go version for a Go program, and the JDK version for
+	// a JVM.
 	Layout string `json:"layout"`
+	// Provider is the Java security provider that supplied the algorithm,
+	// e.g. "SunEC" or "BC".
+	Provider string `json:"provider,omitempty"`
 	// Op is keygen, key-agreement, encapsulate, decapsulate, sign, verify,
-	// encrypt, decrypt, kdf or mac.
+	// encrypt, decrypt, kdf or mac. From a JVM, where what is seen is a
+	// request for an algorithm and not its use, it can also be signature,
+	// kem, cipher or digest.
 	Op        string `json:"op"`
 	Algorithm string `json:"algorithm"`
 	// Quantum is "vulnerable", "pq-hybrid" or "pq" for public-key
@@ -215,6 +221,9 @@ type LibraryOp struct {
 	// Untimed is true where operations can only be counted (Go programs):
 	// the latency fields are then empty, not zero measurements.
 	Untimed bool `json:"untimed,omitempty"`
+	// Requests is true where Count is how often the algorithm was asked
+	// for (JVMs), which is at most once per operation and often less.
+	Requests bool `json:"requests,omitempty"`
 	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
 	Log2NS []uint64 `json:"log2_ns,omitempty"`
 }
