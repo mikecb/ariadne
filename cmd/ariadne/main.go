@@ -60,7 +60,7 @@ var coverageGaps = []string{
 	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
 	"connections established before the capture started, and TLS that begins more than 16 packets into a connection",
-	"IKE authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
+	"IKEv2 authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
 }
 
 func main() {
@@ -329,6 +329,7 @@ func cmdRun(args []string) error {
 	stateDir := fs.String("state-dir", "/var/lib/ariadne", "directory for the address-hashing salt")
 	cgroup := fs.String("cgroup", "", "cgroup v2 directory to attach to (default: the cgroup v2 mount)")
 	idle := fs.Duration("idle", 3*time.Second, "how long to wait for the rest of a handshake")
+	upgradePackets := fs.Int("tls-upgrade-packets", 64, "how many packets of a connection that began as another protocol are checked for TLS starting late, as after STARTTLS (-1: all of them)")
 	quiet := fs.Bool("quiet", false, "do not print the report")
 	kernel := fs.Bool("kernel", true, "inventory kernel crypto (crypto API users, WireGuard, dm-crypt)")
 	ipsec := fs.Bool("ipsec", false, "also list IPsec security associations; the kernel returns their keys with the listing, which Ariadne discards but does briefly hold in memory")
@@ -411,7 +412,7 @@ func cmdRun(args []string) error {
 		}
 		return w
 	}
-	src, err := wire.Open(wire.Options{CgroupPath: *cgroup, Idle: *idle, Resolve: resolve})
+	src, err := wire.Open(wire.Options{CgroupPath: *cgroup, Idle: *idle, Resolve: resolve, UpgradePackets: *upgradePackets})
 	if err != nil {
 		return err
 	}

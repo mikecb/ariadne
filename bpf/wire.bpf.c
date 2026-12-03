@@ -30,13 +30,14 @@
 #define ETH_P_IPV6 0x86DD
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
 
 #define MAX_DATA 4096   /* bytes per event */
 #define MAX_CHUNKS 4    /* events per packet */
 #define TLS_CAP 16384   /* bytes per socket and direction */
 #define SSH_CAP 3072
 #define MAX_RECORDS 8   /* TLS records walked per packet */
-#define WATCH_PACKETS 16 /* packets of a non-TLS flow checked for a late TLS start */
 #define UDP_BURST 400   /* datagrams copied per CPU per 100 ms */
 
 enum { DIR_INGRESS = 0, DIR_EGRESS = 1 };
@@ -118,6 +119,9 @@ struct {
  * (about 6.10 onwards). Set by the loader after probing. When it cannot, the
  * owner of a socket is learned from the connect and accept hooks below. */
 volatile const __u32 have_skb_current = 1;
+/* Packets of a flow that began as something else which are checked for a late
+ * TLS start, per direction; 0xffffffff never stops checking. Set at load. */
+volatile const __u32 watch_packets = 64;
 
 struct owner {
 	__u64 pid_tgid;
@@ -381,8 +385,10 @@ static __always_inline int handle_udp(struct __sk_buff *skb, struct pkt *p, __u3
 	}
 	p->cookie = bpf_get_socket_cookie(skb);
 	__u32 n = p->len, flags = F_LAST;
-	if (n > MAX_DATA) {
-		n = MAX_DATA;
+	/* A datagram too large for one event goes out as several, in order,
+	 * with the offset of each in the sequence field. */
+	if (n > MAX_CHUNKS * MAX_DATA) {
+		n = MAX_CHUNKS * MAX_DATA;
 		flags |= F_CAPPED;
 	}
 	p->proto = proto;
@@ -399,10 +405,17 @@ static __always_inline int handle(struct __sk_buff *skb, __u32 dir)
 	p.dir = dir;
 	bump(S_PACKETS);
 	int ipproto = parse_ip(skb, &p, &l4);
+	if (ipproto != IPPROTO_UDP && ipproto != IPPROTO_TCP)
+		return 1;
+	/* A raw socket (a DHCP client, a sniffer) is handed a copy of every
+	 * packet of its protocol. That copy is not a connection of its own. */
+	struct bpf_sock *sk = skb->sk;
+	if (sk)
+		sk = bpf_sk_fullsock(sk);
+	if (sk && sk->type != (ipproto == IPPROTO_UDP ? SOCK_DGRAM : SOCK_STREAM))
+		return 1;
 	if (ipproto == IPPROTO_UDP)
 		return handle_udp(skb, &p, dir, l4);
-	if (ipproto != IPPROTO_TCP)
-		return 1;
 	int r = parse_tcp(skb, &p, l4);
 	if (r < 0)
 		return 1;
@@ -422,7 +435,7 @@ static __always_inline int handle(struct __sk_buff *skb, __u32 dir)
 		__u8 b[5] = {};
 		/* Not TLS or SSH from the start: keep an eye on the next few
 		 * packets in case TLS begins later. */
-		struct flow_state ns = { .state = ST_WATCH, .next_seq = p.seq, .watch_left = WATCH_PACKETS };
+		struct flow_state ns = { .state = ST_WATCH, .next_seq = p.seq, .watch_left = watch_packets };
 		if (p.len >= 5 && bpf_skb_load_bytes(skb, p.off, b, sizeof(b)) == 0) {
 			if (b[0] == 22 && b[1] == 3 && b[2] <= 4)
 				ns.state = ST_TLS;
@@ -446,7 +459,9 @@ static __always_inline int handle(struct __sk_buff *skb, __u32 dir)
 			st->upgraded = 1;
 			bump(S_TRACKED);
 		} else {
-			if (st->watch_left <= 1)
+			if (st->watch_left == 0xffffffff)
+				;
+			else if (st->watch_left <= 1)
 				st->state = ST_IGNORE;
 			else
 				st->watch_left -= 1;

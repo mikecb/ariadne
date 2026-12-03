@@ -2,7 +2,8 @@
 // that negotiates IPsec keys. In IKEv2 that exchange (IKE_SA_INIT) carries
 // the cryptographic proposals and the chosen key-exchange methods, including
 // the additional post-quantum exchanges of RFC 9370. Everything after it is
-// encrypted, so authentication methods are not visible.
+// encrypted, so IKEv2 authentication methods are not visible. IKEv1 phase 1
+// negotiates the authentication method in the clear along with the rest.
 package ikewire
 
 import (
@@ -39,14 +40,21 @@ type Proposal struct {
 	Encr, PRF, Integ []string
 	KE               []uint16 // key-exchange methods ("Diffie-Hellman groups")
 	AddKE            []uint16 // additional key exchanges, in slot order
+	// Auth is the authentication method, which only IKEv1 negotiates here.
+	Auth []string
 }
 
-// Message is a parsed IKE_SA_INIT, or the header of an IKEv1 phase 1 message.
+// Message is a parsed IKE_SA_INIT, or an IKEv1 phase 1 message.
 type Message struct {
 	Version      string // "IKEv2" or "IKEv1"
 	InitiatorSPI [8]byte
 	Response     bool
-	Proposals    []Proposal
+	// Mode is "main" or "aggressive" for IKEv1, and empty for IKEv2.
+	Mode string
+	// Proposals is empty for a message that carries no SA payload: the
+	// later messages of IKEv1 main mode, or an IKEv2 response that only
+	// asks the initiator to try again (another group, or a cookie).
+	Proposals []Proposal
 	// KEGroup is the method of the key-exchange payload actually sent.
 	KEGroup uint16
 	// UsePPK reports that the sender signalled a post-quantum pre-shared key.
@@ -63,9 +71,15 @@ func Parse(b []byte) (*Message, error) {
 	next, version, exchange, flags := b[16], b[17], b[18], b[19]
 	switch {
 	case version == 0x10 && (exchange == 2 || exchange == 4):
-		// IKEv1 is recorded as present; its proposals are not decoded.
-		m.Version = "IKEv1"
+		m.Version, m.Mode = "IKEv1", "main"
+		if exchange == 4 {
+			m.Mode = "aggressive"
+		}
+		// The responder's SPI is zero until it has answered. The messages
+		// after the first pair cannot be told apart this way, and carry no
+		// SA payload.
 		m.Response = binary.BigEndian.Uint64(b[8:16]) != 0
+		parseV1(m, next, clip(b)[28:])
 		return m, nil
 	case version == 0x20 && exchange == exchangeSAInit:
 		m.Version = "IKEv2"
@@ -73,10 +87,7 @@ func Parse(b []byte) (*Message, error) {
 	default:
 		return nil, ErrNotIKE
 	}
-	if total := int(binary.BigEndian.Uint32(b[24:28])); total >= 28 && total <= len(b) {
-		b = b[:total]
-	}
-	p := b[28:]
+	p := clip(b)[28:]
 	for next != 0 && len(p) >= 4 {
 		n := int(binary.BigEndian.Uint16(p[2:4]))
 		if n < 4 || n > len(p) {
@@ -98,6 +109,138 @@ func Parse(b []byte) (*Message, error) {
 		next, p = p[0], p[n:]
 	}
 	return m, nil
+}
+
+// clip cuts a datagram to the length the IKE header gives.
+func clip(b []byte) []byte {
+	if total := int(binary.BigEndian.Uint32(b[24:28])); total >= 28 && total <= len(b) {
+		return b[:total]
+	}
+	return b
+}
+
+// IKEv1 (RFC 2409) numbers.
+const (
+	v1PayloadSA = 1
+	v1PayloadKE = 4
+
+	v1AttrEncr   = 1
+	v1AttrHash   = 2
+	v1AttrAuth   = 3
+	v1AttrGroup  = 4
+	v1AttrKeyLen = 14
+)
+
+var v1EncrNames = map[uint16]string{1: "des", 2: "idea", 3: "blowfish", 4: "rc5", 5: "3des", 6: "cast", 7: "aes-cbc", 8: "camellia-cbc"}
+
+var v1HashNames = map[uint16]string{1: "md5", 2: "sha1", 3: "tiger", 4: "sha2-256", 5: "sha2-384", 6: "sha2-512"}
+
+// The XAUTH and hybrid methods are from the drafts every vendor implemented.
+var v1AuthNames = map[uint16]string{
+	1: "psk", 2: "dss-sig", 3: "rsa-sig", 4: "rsa-encr", 5: "rsa-revised-encr",
+	9: "ecdsa-sha256", 10: "ecdsa-sha384", 11: "ecdsa-sha512",
+	64221: "hybrid-rsa", 64222: "hybrid-rsa",
+	65001: "xauth-psk", 65002: "xauth-psk", 65005: "xauth-rsa-sig", 65006: "xauth-rsa-sig",
+}
+
+// parseV1 walks the payloads of an IKEv1 phase 1 message. Payload types are
+// numbered differently from IKEv2, and the SA payload nests proposals and
+// transforms as chained payloads with a "next" byte.
+func parseV1(m *Message, next byte, p []byte) {
+	for next != 0 && len(p) >= 4 {
+		n := int(binary.BigEndian.Uint16(p[2:4]))
+		if n < 4 || n > len(p) {
+			return
+		}
+		// SA body: DOI (4), situation (4), then proposals.
+		if body := p[4:n]; next == v1PayloadSA && len(body) >= 8 {
+			m.Proposals = parseV1Proposals(body[8:])
+		}
+		next, p = p[0], p[n:]
+	}
+}
+
+func parseV1Proposals(b []byte) []Proposal {
+	var out []Proposal
+	for len(b) >= 8 {
+		n := int(binary.BigEndian.Uint16(b[2:4]))
+		if n < 8 || n > len(b) {
+			break
+		}
+		// proposal number, protocol, SPI size, transform count, SPI.
+		spiSize := int(b[6])
+		if 8+spiSize > n {
+			break
+		}
+		// Each transform of a phase 1 proposal is a complete alternative.
+		for t := b[8+spiSize : n]; len(t) >= 8; {
+			tn := int(binary.BigEndian.Uint16(t[2:4]))
+			if tn < 8 || tn > len(t) {
+				break
+			}
+			out = append(out, parseV1Transform(t[8:tn]))
+			more := t[0]
+			t = t[tn:]
+			if more == 0 {
+				break
+			}
+		}
+		more := b[0]
+		b = b[n:]
+		if more == 0 {
+			break
+		}
+	}
+	return out
+}
+
+func parseV1Transform(a []byte) Proposal {
+	var encr, hash, auth, group, keyLen uint16
+	for len(a) >= 4 {
+		at := binary.BigEndian.Uint16(a[0:2])
+		if at&0x8000 == 0 { // variable length: lifetimes, which do not matter here
+			l := int(binary.BigEndian.Uint16(a[2:4]))
+			if 4+l > len(a) {
+				break
+			}
+			a = a[4+l:]
+			continue
+		}
+		v := binary.BigEndian.Uint16(a[2:4])
+		switch at & 0x7fff {
+		case v1AttrEncr:
+			encr = v
+		case v1AttrHash:
+			hash = v
+		case v1AttrAuth:
+			auth = v
+		case v1AttrGroup:
+			group = v
+		case v1AttrKeyLen:
+			keyLen = v
+		}
+		a = a[4:]
+	}
+	var p Proposal
+	if encr != 0 {
+		s := name(v1EncrNames, "encr", encr)
+		if keyLen > 0 {
+			s += fmt.Sprintf("-%d", keyLen)
+		}
+		p.Encr = []string{s}
+	}
+	if hash != 0 {
+		// IKEv1 uses the negotiated hash, as HMAC, for both jobs.
+		h := "hmac-" + name(v1HashNames, "hash", hash)
+		p.PRF, p.Integ = []string{h}, []string{h}
+	}
+	if auth != 0 {
+		p.Auth = []string{name(v1AuthNames, "auth", auth)}
+	}
+	if group != 0 {
+		p.KE = []uint16{group} // the same registry as IKEv2's
+	}
+	return p
 }
 
 func parseProposals(b []byte) []Proposal {

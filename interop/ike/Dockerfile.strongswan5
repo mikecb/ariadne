@@ -1,0 +1,6 @@
+# strongSwan 5.9 as Ubuntu ships it: the IKEv1 peer for scripts/test-ike.sh.
+# (The strongSwan 6 image used for IKEv2 is built without IKEv1.)
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y \
+	strongswan-charon strongswan-swanctl libstrongswan-standard-plugins libstrongswan-extra-plugins && rm -rf /var/lib/apt/lists/*
+CMD ["/usr/lib/ipsec/charon"]

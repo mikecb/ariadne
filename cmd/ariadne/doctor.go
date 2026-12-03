@@ -80,6 +80,15 @@ func cmdDoctor(args []string) bool {
 		default:
 			line("warn", "process attribution", "unavailable; handshakes will be listed without a process")
 		}
+		if src.Attribution != wire.AttributionPacket {
+			// The direct method covers every socket; the hooks need a
+			// separate one for datagrams sent without connect().
+			if src.UDPAttribution {
+				line("ok", "QUIC and IKE attribution", "unconnected UDP sockets through sendmsg hooks")
+			} else {
+				line("warn", "QUIC and IKE attribution", "connected UDP sockets only; QUIC servers and IKE daemons will have no process")
+			}
+		}
 	}
 
 	var snap kcrypto.Snapshotter

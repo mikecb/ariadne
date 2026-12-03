@@ -97,8 +97,7 @@ static __always_inline void count_hit(__u32 tgid)
 	}
 }
 
-SEC("uprobe")
-int ossl_entry(struct pt_regs *ctx)
+static __always_inline int entry(struct pt_regs *ctx)
 {
 	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__u32 op = cookie & 0xff;
@@ -149,8 +148,7 @@ int ossl_entry(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uretprobe")
-int ossl_return(struct pt_regs *ctx)
+static __always_inline int ret(struct pt_regs *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
@@ -198,6 +196,33 @@ int ossl_return(struct pt_regs *ctx)
 	__sync_fetch_and_add(&v->nested, nested);
 	__sync_fetch_and_add(&v->hist[slot & (HIST_SLOTS - 1)], 1);
 	return 0;
+}
+
+SEC("uprobe")
+int ossl_entry(struct pt_regs *ctx)
+{
+	return entry(ctx);
+}
+
+SEC("uretprobe")
+int ossl_return(struct pt_regs *ctx)
+{
+	return ret(ctx);
+}
+
+/* The same two programs for kernels with multi-uprobe links (6.6): one link
+ * then covers every function in a process, where the programs above need a
+ * perf event and a link for each. */
+SEC("uprobe.multi")
+int ossl_entry_multi(struct pt_regs *ctx)
+{
+	return entry(ctx);
+}
+
+SEC("uretprobe.multi")
+int ossl_return_multi(struct pt_regs *ctx)
+{
+	return ret(ctx);
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

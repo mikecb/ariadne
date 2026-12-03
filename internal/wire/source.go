@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"strings"
@@ -39,6 +40,11 @@ type Options struct {
 	// ForceHookAttribution uses the connect and accept hooks even where the
 	// kernel supports the direct method. For tests.
 	ForceHookAttribution bool
+	// UpgradePackets is how many packets of a connection that began as
+	// something else are checked, in each direction, for TLS starting
+	// late (STARTTLS and the like). 0 means the default, 64; negative
+	// means every packet for as long as the connection lasts.
+	UpgradePackets int
 }
 
 // How a socket's owning process is determined.
@@ -136,6 +142,15 @@ func Open(opts Options) (*Source, error) {
 	direct := !opts.ForceHookAttribution && features.HaveProgramHelper(ebpf.CGroupSKB, asm.FnGetCurrentPidTgid) == nil
 	if err := spec.Variables["have_skb_current"].Set(boolU32(direct)); err != nil {
 		return nil, fmt.Errorf("load BPF programs: %w", err)
+	}
+	if n := opts.UpgradePackets; n != 0 {
+		watch := uint32(math.MaxUint32)
+		if n > 0 && int64(n) < math.MaxUint32 {
+			watch = uint32(n)
+		}
+		if err := spec.Variables["watch_packets"].Set(watch); err != nil {
+			return nil, fmt.Errorf("load BPF programs: %w", err)
+		}
 	}
 	fallback := map[string]*ebpf.ProgramSpec{}
 	for _, name := range fallbackProgs {

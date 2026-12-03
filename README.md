@@ -22,20 +22,23 @@ For every TLS, QUIC, SSH or IKE handshake made or accepted by a local
 process:
 
 - which process (executable, systemd unit, container) and in which role;
-- TLS version, cipher suite, key-exchange group, and whether that group is a
-  post-quantum hybrid;
+- TLS version, cipher suite, key-exchange group, and whether that group is
+  classical, a post-quantum hybrid, or post-quantum alone;
 - what the client offered, so you can see which peers could not do PQ;
 - for TLS 1.2 and earlier, the server certificate's key type, size and
   signature algorithm;
 - for SSH, the negotiated key exchange, host key, cipher and MAC;
 - for IKE (the key negotiation behind IPsec), the encryption, PRF and
   key-exchange methods, any additional post-quantum key exchange, and whether
-  a post-quantum pre-shared key is in use.
+  a post-quantum pre-shared key is in use; for IKEv1, also the mode (main or
+  aggressive) and the authentication method.
 
 TLS is found wherever it starts on a connection, not only at the beginning:
 after SMTP STARTTLS, a PostgreSQL or MySQL upgrade request, or a proxy
-`CONNECT`. QUIC handshakes are read from the Initial packets, which are
-encrypted only with keys derived from public values.
+`CONNECT`. The first 64 packets each way are checked for this
+(`--tls-upgrade-packets`). QUIC handshakes, version 1 or 2, are read from
+the Initial packets, which are encrypted only with keys derived from public
+values.
 
 Inside the kernel:
 
@@ -93,6 +96,13 @@ sudo bin/ariadne run --openssl-probe unit:nginx.service        # these workloads
 Whatever the mode, probes are removed from any process where they cost more
 than `--probe-budget` (default 0.5% of one CPU), and at most
 `--probe-max-processes` (default 256) are probed at once.
+
+On Linux 6.6 and later a probed process costs the agent two file
+descriptors, and 400 processes were probed in half a second. Before 6.6 it
+costs 52, so the open-file limit can set a lower bound than
+`--probe-max-processes`; the report says when it does. Removing probes is
+the slow direction on recent kernels: about a minute to leave 400 running
+processes at once, which is what stopping the agent on such a host takes.
 
 Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_PERFMON`; attributing connections to other users'
@@ -155,13 +165,22 @@ an AlmaLinux 9 container.
 - The built-in profiles are the author's reading of the guidance they name.
   They have not been reviewed by a compliance owner and a PASS is not an
   attestation. A pass also covers only what was observed in the window.
-- TLS 1.3 and QUIC encrypt the certificate, and IKE encrypts authentication,
-  so authentication algorithms are not visible on the wire.
+- TLS 1.3 and QUIC encrypt the certificate, and IKEv2 encrypts
+  authentication, so those authentication algorithms are not visible on the
+  wire. IKEv1 negotiates its authentication method in the clear, and that is
+  reported.
 - Connections opened before the capture started are not seen. Nor is TLS
-  that begins more than 16 packets into a connection.
-- IKE parsing has only been tested against messages built from the RFCs, not
-  against a real IKE daemon. IKEv1 is detected but its proposals are not
-  decoded.
+  that begins more than 64 packets into a connection, unless
+  `--tls-upgrade-packets` is raised (-1 checks every packet of every
+  connection that is not TLS or SSH, for as long as it lasts).
+- IKE is checked against strongSwan 6.1 (IKEv2 with ML-KEM, alone and as an
+  additional exchange, and with a post-quantum pre-shared key) and strongSwan
+  5.9 (IKEv1), by `scripts/test-ike.sh`. Other IKE daemons were not tried.
+  An IKE message over 16 KB is cut off there. IKEv2 exchanges after the
+  first are encrypted, so additional key exchanges are known from what was
+  negotiated, not from seeing them happen.
+- QUIC is checked against quic-go, versions 1 and 2, with and without a
+  Retry (`interop/`). Other versions of QUIC are not read.
 - A handshake is attributed to the process that sent its first bytes.
 - OpenSSL probes rely on three private struct offsets, checked on the
   builds listed under [Platforms](#platforms). OpenSSL 4 is checked on two
@@ -196,6 +215,9 @@ ARIADNE_OPENSSL_DIR=DIR go test ./internal/ossl/
 sudo scripts/test-distro-openssl.sh      # the probes against each distribution's OpenSSL (docker)
 sudo scripts/test-kernel.sh jammy 5.15   # the eBPF tests on another kernel (QEMU)
 sudo scripts/test-rpm.sh dist/ariadne-0.1.0-1.x86_64.rpm   # install the RPM in containers
+sudo scripts/test-ike.sh                 # IKE between real strongSwan daemons (docker)
+(cd interop && sudo go test ./...)       # QUIC against quic-go; a module of its own, so
+                                         # quic-go is not a dependency of the agent
 go generate ./...        # only after changing bpf/*.c; needs clang
 ```
 

@@ -87,6 +87,7 @@ type Tracker struct {
 	done  map[uint64]time.Time // recently finished sockets; late events are dropped
 	quics map[dgramKey]*quicConn
 	ikes  map[ikeKey]*ikeConn
+	parts map[partKey]part // datagrams that arrive as several events
 }
 
 // Handle consumes one event.
@@ -94,6 +95,12 @@ func (t *Tracker) Handle(e Event, now time.Time) {
 	if t.socks == nil {
 		t.socks, t.done = map[uint64]*sock{}, map[uint64]time.Time{}
 		t.quics, t.ikes = map[dgramKey]*quicConn{}, map[ikeKey]*ikeConn{}
+	}
+	if e.Proto == ProtoQUIC || e.Proto == ProtoIKE {
+		var ok bool
+		if e, ok = t.whole(e, now); !ok {
+			return
+		}
 	}
 	switch e.Proto {
 	case ProtoQUIC:
@@ -296,7 +303,9 @@ func fillTLS(h *inventory.Handshake, cf, sf *tlswire.Flight, latencyMS float64) 
 	switch {
 	case group != 0:
 		t.Group = tlswire.GroupName(group)
-		if tlswire.IsPQGroup(group) {
+		if tlswire.IsPurePQGroup(group) {
+			h.KexQuantum = inventory.QuantumPQ
+		} else if tlswire.IsPQGroup(group) {
 			h.KexQuantum = inventory.QuantumHybrid
 		} else {
 			h.KexQuantum = inventory.QuantumVulnerable

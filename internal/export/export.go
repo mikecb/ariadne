@@ -186,13 +186,15 @@ func Table(w io.Writer, r Report) error {
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "WORKLOAD\tROLE\tENDPOINT\tPROTOCOL\tKEY EXCHANGE\tQUANTUM\tCIPHER\tAUTH\tCOUNT")
-		var total, hybrid, psk, vulnerable, unknown, partial int
+		var total, pq, hybrid, psk, vulnerable, unknown, partial int
 		for _, u := range r.Usages {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
 				shorten(u.Workload), u.Role, u.Endpoint, proto(u), dash(u.Kex), u.KexQuantum, dash(u.Cipher), dash(u.Auth), u.Count)
 			total += u.Count
 			partial += u.Partial
 			switch u.KexQuantum {
+			case inventory.QuantumPQ:
+				pq += u.Count
 			case inventory.QuantumHybrid:
 				hybrid += u.Count
 			case inventory.QuantumPSK:
@@ -208,6 +210,9 @@ func Table(w io.Writer, r Report) error {
 		}
 		fmt.Fprintf(w, "%d handshakes: %d post-quantum hybrid, %d quantum-vulnerable, %d unknown key exchange",
 			total, hybrid, vulnerable, unknown)
+		if pq > 0 {
+			fmt.Fprintf(w, ", %d post-quantum only", pq)
+		}
 		if psk > 0 {
 			fmt.Fprintf(w, ", %d protected by a post-quantum pre-shared key", psk)
 		}

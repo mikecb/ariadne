@@ -10,6 +10,7 @@ import (
 
 // Quantum status of a key establishment.
 const (
+	QuantumPQ         = "pq"         // post-quantum KEM alone
 	QuantumHybrid     = "pq-hybrid"  // classical + post-quantum KEM
 	QuantumVulnerable = "vulnerable" // classical only
 	QuantumPSK        = "pq-psk"     // classical exchange mixed with a pre-shared key (IKE PPK)
@@ -120,6 +121,13 @@ type IKE struct {
 	PPK          bool     `json:"ppk,omitempty"`
 	OfferedKE    []string `json:"offered_ke,omitempty"`
 	OfferedAddKE []string `json:"offered_additional_ke,omitempty"`
+	// Mode and Auth are IKEv1 only: "main" or "aggressive", and the
+	// authentication method, which IKEv1 negotiates in the clear.
+	Mode string `json:"mode,omitempty"`
+	Auth string `json:"auth,omitempty"`
+	// Retried reports that the responder first asked the initiator to start
+	// again, with another key-exchange method or a cookie.
+	Retried bool `json:"retried,omitempty"`
 }
 
 // SSH holds SSH handshake parameters.

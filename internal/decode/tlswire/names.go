@@ -56,6 +56,10 @@ func GroupName(g uint16) string { return name(groupNames, g) }
 // IsPQGroup reports whether a named group includes a post-quantum KEM.
 func IsPQGroup(g uint16) bool { return pqGroups[g] }
 
+// IsPurePQGroup reports whether a named group is ML-KEM alone, with no
+// classical exchange alongside it.
+func IsPurePQGroup(g uint16) bool { return g >= 0x0200 && g <= 0x0202 }
+
 // IsGREASE reports whether v is a GREASE placeholder value (RFC 8701).
 func IsGREASE(v uint16) bool { return v&0x0F0F == 0x0A0A && v>>8 == v&0xFF }
 

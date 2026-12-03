@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -106,10 +107,17 @@ type Manager struct {
 	over     map[int]bool               // removed for exceeding the budget
 	lastHits map[int]uint64
 	lastPoll time.Time
-	// flavors caches library recognition by file identity: with many
-	// processes selected, almost all of them map the same few files.
-	flavors map[fileID]int
-	capped  bool // the process limit has been reported
+	// libs caches what was learned about a library by file identity: with
+	// many processes selected, almost all of them map the same few files.
+	libs map[fileID]library
+	// multi is true where one link can carry every probe of a process
+	// (multi-uprobe links, Linux 6.6). Otherwise each probed function
+	// costs a perf event and a link, four file descriptors with its return.
+	multi bool
+	// fdLimited is true when the open-file limit, not MaxProcesses, set
+	// how many processes can be probed.
+	fdLimited bool
+	capped    bool // the process limit has been reported
 	// refused holds the libcrypto paths already reported as unsupported.
 	refused map[string]bool
 }
@@ -121,33 +129,52 @@ type fileID struct {
 
 // raiseFileLimit lifts the open-file soft limit to the hard limit. Probing
 // many processes needs far more descriptors than the usual default of 1024.
-func raiseFileLimit() {
+// It returns the limit now in force.
+func raiseFileLimit() int {
 	var lim syscall.Rlimit
-	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil && lim.Cur < lim.Max {
-		lim.Cur = lim.Max
-		syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim)
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) != nil {
+		return 1024
 	}
+	if lim.Cur < lim.Max {
+		raised := lim
+		raised.Cur = lim.Max
+		if syscall.Setrlimit(syscall.RLIMIT_NOFILE, &raised) == nil {
+			lim = raised
+		}
+	}
+	return int(min(lim.Cur, 1<<30))
 }
 
-// flavor is detectFlavor with a cache.
-func (m *Manager) flavor(path string) int {
+// descriptorsPerProcess is how many open files probing one process costs.
+func (m *Manager) descriptorsPerProcess() int {
+	if m.multi {
+		return 2 // an entry link and a return link
+	}
+	return 4 * len(targets) // a perf event and a link, for entry and return
+}
+
+// Multi reports whether one link per process carries all of its probes.
+func (m *Manager) Multi() bool { return m.multi }
+
+// library is detect with a cache.
+func (m *Manager) library(path string) library {
 	st, err := os.Stat(path)
 	if err != nil {
-		return 0
+		return library{}
 	}
 	id := fileID{size: st.Size()}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		id.dev, id.ino = uint64(sys.Dev), sys.Ino
 	}
-	if f, ok := m.flavors[id]; ok {
-		return f
+	if l, ok := m.libs[id]; ok {
+		return l
 	}
-	f := detectFlavor(path)
-	if m.flavors == nil {
-		m.flavors = map[fileID]int{}
+	l := detect(path)
+	if m.libs == nil {
+		m.libs = map[fileID]library{}
 	}
-	m.flavors[id] = f
-	return f
+	m.libs[id] = l
+	return l
 }
 
 type proc struct {
@@ -165,7 +192,6 @@ func Open(opts Options) (*Manager, error) {
 	if opts.MaxProcesses <= 0 {
 		opts.MaxProcesses = 256
 	}
-	raiseFileLimit()
 	if opts.Proc == "" {
 		opts.Proc = "/proc"
 	}
@@ -177,34 +203,60 @@ func Open(opts Options) (*Manager, error) {
 	}
 	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}}
+	m.multi = true
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
-		// The probes tell their targets apart by attach cookie, new in 5.15.
-		return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "OpenSSL probes", 5, 15)
+		// Perhaps only the multi-uprobe programs are refused.
+		m.multi = false
+		var base struct {
+			osslMaps
+			Entry  *ebpf.Program `ebpf:"ossl_entry"`
+			Return *ebpf.Program `ebpf:"ossl_return"`
+		}
+		spec, serr := loadOssl()
+		if serr == nil {
+			delete(spec.Programs, "ossl_entry_multi")
+			delete(spec.Programs, "ossl_return_multi")
+			serr = spec.LoadAndAssign(&base, nil)
+		}
+		if serr != nil {
+			// The probes tell their targets apart by attach cookie, new in 5.15.
+			return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "OpenSSL probes", 5, 15)
+		}
+		m.objs.osslMaps, m.objs.OsslEntry, m.objs.OsslReturn = base.osslMaps, base.Entry, base.Return
 	}
 	if cost, err := m.calibrate(); err == nil {
 		m.HitCost, m.Calibrated = cost, true
 	} else {
 		m.HitCost, m.CalibrationErr = assumedHitCost, err
 	}
+	// Leave descriptors for everything else the agent opens.
+	if most := (raiseFileLimit() - 512) / m.descriptorsPerProcess(); most < m.opts.MaxProcesses {
+		m.opts.MaxProcesses, m.fdLimited = max(most, 1), true
+	}
 	return m, nil
 }
 
 // Close removes every probe.
 func (m *Manager) Close() {
+	pids := make([]int, 0, len(m.procs))
 	for pid := range m.procs {
-		m.detach(pid)
+		pids = append(pids, pid)
 	}
+	m.detach(pids...)
 	m.objs.Close()
 }
 
-func (m *Manager) detach(pid int) {
-	if p := m.procs[pid]; p != nil {
-		for _, l := range p.links {
-			l.Close()
+// detach removes the probes from processes, all at once: see closeAll.
+func (m *Manager) detach(pids ...int) {
+	var links []link.Link
+	for _, pid := range pids {
+		if p := m.procs[pid]; p != nil {
+			links = append(links, p.links...)
+			delete(m.procs, pid)
 		}
-		delete(m.procs, pid)
+		delete(m.lastHits, pid)
 	}
-	delete(m.lastHits, pid)
+	closeAll(links)
 }
 
 // Probed returns how many processes currently carry probes.
@@ -236,8 +288,18 @@ func (m *Manager) calibrate() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	l, err := ex.Uprobe("calibTarget", m.objs.OsslEntry,
-		&link.UprobeOptions{PID: os.Getpid(), Cookie: 255, Address: off})
+	var l link.Link
+	if m.multi {
+		// Also the test of whether this kernel has multi-uprobe links:
+		// one that lacks them can still accept the programs.
+		l, err = ex.UprobeMulti(nil, m.objs.OsslEntryMulti,
+			&link.UprobeMultiOptions{PID: uint32(os.Getpid()), Cookies: []uint64{255}, Addresses: []uint64{off}})
+		m.multi = err == nil
+	}
+	if !m.multi {
+		l, err = ex.Uprobe("calibTarget", m.objs.OsslEntry,
+			&link.UprobeOptions{PID: os.Getpid(), Cookie: 255, Address: off})
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -327,8 +389,12 @@ func (m *Manager) rescan(now time.Time) (notices []string) {
 			// Not marked as skipped: it is picked up when a slot frees.
 			if !m.capped {
 				m.capped = true
+				why := "the limit (--probe-max-processes)"
+				if m.fdLimited {
+					why = fmt.Sprintf("as many as this process's open-file limit allows at %d descriptors each (this kernel has no multi-uprobe links, new in Linux 6.6)", m.descriptorsPerProcess())
+				}
 				notices = append(notices, fmt.Sprintf(
-					"OpenSSL probes are attached to %d processes, the limit; operations in other matching processes are not observed", m.opts.MaxProcesses))
+					"OpenSSL probes are attached to %d processes, %s; operations in other matching processes are not observed", len(m.procs), why))
 			}
 			continue
 		}
@@ -352,11 +418,13 @@ func (m *Manager) rescan(now time.Time) (notices []string) {
 		}
 		m.procs[pid], m.known[pid] = p, w
 	}
+	var gone []int
 	for pid := range m.procs {
 		if !alive[pid] {
-			m.detach(pid)
+			gone = append(gone, pid)
 		}
 	}
+	m.detach(gone...)
 	for pid := range m.skipped {
 		if !alive[pid] {
 			delete(m.skipped, pid)
@@ -396,37 +464,49 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	}
 	candidates = append(candidates, filepath.Join(root, "exe"))
 	for _, path := range candidates {
-		flavor := m.flavor(path)
-		if flavor == 0 {
+		lib := m.library(path)
+		if lib.flavor == 0 {
 			continue
 		}
-		lay := layouts[flavor]
+		if len(lib.offsets) == 0 {
+			return nil, errNoOpenSSL
+		}
+		// Offsets are passed in, so the file's symbols are read once per
+		// library and not once per process.
 		ex, err := link.OpenExecutable(path)
 		if err != nil {
 			return nil, err
 		}
-		p := &proc{workload: w, layout: lay, library: path}
-		for i, t := range targets {
-			opts := &link.UprobeOptions{PID: pid, Cookie: cookie(i, flavor)}
-			entry, err := ex.Uprobe(t.symbol, m.objs.OsslEntry, opts)
+		p := &proc{workload: w, layout: layouts[lib.flavor], library: path}
+		if m.multi {
+			opts := &link.UprobeMultiOptions{PID: uint32(pid), Addresses: lib.offsets, Cookies: lib.cookies}
+			entry, err := ex.UprobeMulti(nil, m.objs.OsslEntryMulti, opts)
 			if err != nil {
-				if errors.Is(err, link.ErrNoSymbol) || errors.Is(err, ebpf.ErrNotSupported) {
-					continue // not in this version
-				}
-				closeAll(p.links)
-				return nil, fmt.Errorf("%s: %w", t.symbol, err)
+				return nil, err
 			}
 			// Entry and return must both attach, or nesting depth goes wrong.
-			ret, err := ex.Uretprobe(t.symbol, m.objs.OsslReturn, opts)
+			ret, err := ex.UretprobeMulti(nil, m.objs.OsslReturnMulti, opts)
+			if err != nil {
+				entry.Close()
+				return nil, fmt.Errorf("return probes: %w", err)
+			}
+			p.links = []link.Link{entry, ret}
+			return p, nil
+		}
+		for i, off := range lib.offsets {
+			opts := &link.UprobeOptions{PID: pid, Cookie: lib.cookies[i], Address: off}
+			entry, err := ex.Uprobe(lib.symbols[i], m.objs.OsslEntry, opts)
+			if err != nil {
+				closeAll(p.links)
+				return nil, fmt.Errorf("%s: %w", lib.symbols[i], err)
+			}
+			ret, err := ex.Uretprobe(lib.symbols[i], m.objs.OsslReturn, opts)
 			if err != nil {
 				entry.Close()
 				closeAll(p.links)
-				return nil, fmt.Errorf("%s return: %w", t.symbol, err)
+				return nil, fmt.Errorf("%s return: %w", lib.symbols[i], err)
 			}
 			p.links = append(p.links, entry, ret)
-		}
-		if len(p.links) == 0 {
-			return nil, errNoOpenSSL
 		}
 		return p, nil
 	}
@@ -436,32 +516,92 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	return nil, errNoOpenSSL
 }
 
+// closeAll removes probes. On recent kernels each link freed waits for a
+// grace period, close to 100 ms, so one after another a few hundred processes
+// take minutes. Closed together they share the wait, which measured six
+// times faster; what remains is the kernel's own work, and it grows with the
+// number of live processes that map the same library (about a minute to
+// leave 400 of them at once).
 func closeAll(ls []link.Link) {
+	const atOnce = 64
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, atOnce)
 	for _, l := range ls {
-		l.Close()
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			l.Close()
+			<-slots
+		}()
 	}
+	wg.Wait()
 }
 
 // Layout names the struct layout family the probes would use for a libcrypto
 // file ("1.1", "3" or "4"), or "" if the file is not an OpenSSL they support.
 func Layout(path string) string { return layouts[detectFlavor(path)].name }
 
+// library is what attaching to a libcrypto file needs: which layout family
+// it is, and where in the file each function to probe begins.
+type library struct {
+	flavor  int      // as detectFlavor
+	symbols []string // the targets this file has
+	offsets []uint64 // their file offsets
+	cookies []uint64 // and attach cookies
+}
+
+func detectFlavor(path string) int { return detect(path).flavor }
+
 // detectFlavor reports 4 for an OpenSSL 4 libcrypto, 3 for OpenSSL 3, 1 for
 // 1.1, and 0 otherwise.
 // BoringSSL and AWS-LC share function names but not struct layouts, so they
 // are refused.
-func detectFlavor(path string) int {
+func detect(path string) (lib library) {
 	f, err := elf.Open(path)
 	if err != nil {
-		return 0
+		return lib
 	}
 	defer f.Close()
+	lib.flavor = flavorOf(f, func(name string, value uint64) {
+		// Address to file offset, through the segment that holds it.
+		for _, p := range f.Progs {
+			if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && value >= p.Vaddr && value < p.Vaddr+p.Memsz {
+				lib.symbols, lib.offsets = append(lib.symbols, name), append(lib.offsets, value-p.Vaddr+p.Off)
+				return
+			}
+		}
+	})
+	if lib.flavor == 0 {
+		return library{}
+	}
+	for _, name := range lib.symbols {
+		lib.cookies = append(lib.cookies, cookie(targetIndex[name], lib.flavor))
+	}
+	return lib
+}
+
+// targetIndex maps a probed function's name to its place in targets.
+var targetIndex = func() map[string]int {
+	m := map[string]int{}
+	for i, t := range targets {
+		m[t.symbol] = i
+	}
+	return m
+}()
+
+// flavorOf is detectFlavor on an open file. It calls found with the address
+// of each function the probes attach to.
+func flavorOf(f *elf.File, found func(name string, value uint64)) int {
 	defined := map[string]bool{}
 	dyn, _ := f.DynamicSymbols()
 	syms, _ := f.Symbols()
 	for _, group := range [][]elf.Symbol{dyn, syms} {
 		for _, s := range group {
 			if s.Section != elf.SHN_UNDEF {
+				if _, ok := targetIndex[s.Name]; ok && !defined[s.Name] && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+					found(s.Name, s.Value)
+				}
 				defined[s.Name] = true
 			}
 		}

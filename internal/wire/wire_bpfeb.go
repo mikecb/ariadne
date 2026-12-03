@@ -89,6 +89,7 @@ const (
 	wireProgWireIngress   = "wire_ingress"
 	wireVarHaveSkbCurrent = "have_skb_current"
 	wireVarUnusedEvent    = "unused_event"
+	wireVarWatchPackets   = "watch_packets"
 )
 
 // loadWire returns the embedded CollectionSpec for wire.
@@ -161,6 +162,7 @@ type wireMapSpecs struct {
 type wireVariableSpecs struct {
 	HaveSkbCurrent *ebpf.VariableSpec `ebpf:"have_skb_current"`
 	UnusedEvent    *ebpf.VariableSpec `ebpf:"unused_event"`
+	WatchPackets   *ebpf.VariableSpec `ebpf:"watch_packets"`
 }
 
 // wireObjects contains all objects after they have been loaded into the kernel.
@@ -208,6 +210,7 @@ func (m *wireMaps) Close() error {
 type wireVariables struct {
 	HaveSkbCurrent *ebpf.Variable `ebpf:"have_skb_current"`
 	UnusedEvent    *ebpf.Variable `ebpf:"unused_event"`
+	WatchPackets   *ebpf.Variable `ebpf:"watch_packets"`
 }
 
 // wirePrograms contains all programs after they have been loaded into the kernel.
