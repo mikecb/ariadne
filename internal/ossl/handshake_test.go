@@ -53,14 +53,15 @@ func serverCert(t *testing.T, dir, kind string) (certFile, keyFile string) {
 		}
 		key, pub = k, &k.PublicKey
 	}
-	// Each its own serial: NSS refuses a second certificate with the
-	// same issuer and serial.
+	// Each its own serial and subject: NSS refuses a second certificate
+	// with the same issuer and serial, and files one with the subject of
+	// another under that one's nickname.
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 63))
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: serial, Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"},
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "ariadne test " + kind}, DNSNames: []string{"localhost"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
