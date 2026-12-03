@@ -29,8 +29,9 @@ func TestGoProbes(t *testing.T) {
 		t.Skip("needs the go command to build the test program")
 	}
 	// The current toolchain once more with symbols stripped, as release
-	// builds often are.
-	for _, version := range append(goVersions(), "stripped") {
+	// builds often are, and once more also linked by the system linker, as
+	// cgo programs are: there C code comes before Go's own.
+	for _, version := range append(goVersions(), "stripped", "external") {
 		name := version
 		if name == "" {
 			name = "current"
@@ -38,12 +39,20 @@ func TestGoProbes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), "gocrypto")
 			build := exec.Command("go", "build", "-o", bin, ".")
-			if version == "stripped" {
+			cgo := "CGO_ENABLED=0"
+			switch version {
+			case "stripped":
 				build.Args = append(build.Args[:2], append([]string{"-ldflags=-s -w", "-trimpath"}, build.Args[2:]...)...)
 				version = ""
+			case "external":
+				if _, err := exec.LookPath("gcc"); err != nil {
+					t.Skip("needs gcc")
+				}
+				build.Args = append(build.Args[:2], append([]string{"-ldflags=-linkmode=external -s -w", "-trimpath"}, build.Args[2:]...)...)
+				cgo, version = "CGO_ENABLED=1", ""
 			}
 			build.Dir = "testdata/gocrypto"
-			build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-buildvcs=false")
+			build.Env = append(os.Environ(), cgo, "GOFLAGS=-buildvcs=false")
 			if version != "" {
 				build.Env = append(build.Env, "GOTOOLCHAIN="+version)
 			}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mikecb/ariadne/internal/attribution"
 	"github.com/mikecb/ariadne/internal/jvm"
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/ossl"
@@ -80,6 +81,9 @@ func cmdDoctor(args []string) bool {
 			line("warn", "process attribution", "outgoing connections only; accepted connections will have no process")
 		default:
 			line("warn", "process attribution", "unavailable; handshakes will be listed without a process")
+		}
+		if !attribution.HostPIDs() {
+			line("warn", "process IDs", attribution.HostPIDsWarning)
 		}
 		if src.Attribution != wire.AttributionPacket {
 			// The direct method covers every socket; the hooks need a

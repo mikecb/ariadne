@@ -27,6 +27,7 @@ import (
 	"github.com/mikecb/ariadne/internal/inventory"
 	"github.com/mikecb/ariadne/internal/jvm"
 	"github.com/mikecb/ariadne/internal/kcrypto"
+	"github.com/mikecb/ariadne/internal/kube"
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
 	"github.com/mikecb/ariadne/internal/ossl"
@@ -339,7 +340,7 @@ func cmdRun(args []string) error {
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
 	var selectors, excluded []ossl.Selector
 	probeMode := "auto"
-	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL, Go programs and Rust programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
+	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL, Go programs and Rust programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, namespace:NAME, pid:N (repeatable)", func(v string) error {
 		switch v {
 		case "auto", "none":
 			probeMode, selectors = v, nil
@@ -368,6 +369,7 @@ func cmdRun(args []string) error {
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
 	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
+	kubernetes := fs.String("kubernetes", "auto", "name Kubernetes pods' workloads by namespace, controller and container: auto (when running in a pod), on, or off")
 	fs.Parse(args)
 
 	red, err := inventory.NewRedactor(*peers, nil)
@@ -411,6 +413,14 @@ func cmdRun(args []string) error {
 		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
 	}
 	var res attribution.Resolver
+	if !attribution.HostPIDs() {
+		fmt.Fprintln(os.Stderr, "ariadne: warning: "+attribution.HostPIDsWarning)
+	}
+	if pods, err := openKubernetes(*kubernetes); err != nil {
+		return err
+	} else if pods != nil {
+		res.Pods = pods
+	}
 	scanner := libscan.Scanner{Resolve: res.Lookup}
 	// A process is inspected the moment its first handshake bytes are seen:
 	// clients are often gone before the next periodic scan.
@@ -991,4 +1001,28 @@ func loadSalt(dir string) []byte {
 		fmt.Fprintf(os.Stderr, "ariadne: cannot store salt in %s; hashed addresses will not match other runs\n", dir)
 	}
 	return salt
+}
+
+// openKubernetes starts reading this node's pods, per the --kubernetes mode.
+func openKubernetes(mode string) (*kube.Pods, error) {
+	switch mode {
+	case "off":
+		return nil, nil
+	case "auto", "on":
+	default:
+		return nil, fmt.Errorf("--kubernetes: %q is not auto, on or off", mode)
+	}
+	cfg, ok := kube.InCluster()
+	if !ok {
+		if mode == "on" {
+			return nil, errors.New("--kubernetes on: not running in a pod (no KUBERNETES_SERVICE_HOST or service account token)")
+		}
+		return nil, nil
+	}
+	pods, err := kube.New(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: %w (run with --kubernetes off to name workloads by container ID instead)", err)
+	}
+	fmt.Fprintf(os.Stderr, "ariadne: naming workloads by Kubernetes pod; %d pods on node %s\n", pods.Count(), cfg.Node)
+	return pods, nil
 }

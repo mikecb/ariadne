@@ -33,19 +33,19 @@ import (
 type Selector struct{ kind, value string }
 
 // ParseSelector accepts unit:NAME, exe:PATH, comm:NAME, container:ID-PREFIX,
-// pid:N, or "all".
+// namespace:NAME (Kubernetes), pid:N, or "all".
 func ParseSelector(s string) (Selector, error) {
 	if s == "all" {
 		return Selector{"all", ""}, nil
 	}
 	kind, value, ok := strings.Cut(s, ":")
 	switch kind {
-	case "unit", "exe", "comm", "container", "pid":
+	case "unit", "exe", "comm", "container", "namespace", "pid":
 		if ok && value != "" {
 			return Selector{kind, value}, nil
 		}
 	}
-	return Selector{}, fmt.Errorf("bad selector %q: want unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N or all", s)
+	return Selector{}, fmt.Errorf("bad selector %q: want unit:NAME, exe:PATH, comm:NAME, container:ID, namespace:NAME, pid:N or all", s)
 }
 
 // Match reports whether a workload is selected.
@@ -61,6 +61,8 @@ func (s Selector) Match(w inventory.Workload) bool {
 		return w.Comm == s.value
 	case "container":
 		return w.Container != "" && strings.HasPrefix(w.Container, s.value)
+	case "namespace":
+		return w.Namespace == s.value
 	case "pid":
 		return strconv.Itoa(w.PID) == s.value
 	}

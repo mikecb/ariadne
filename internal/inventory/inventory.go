@@ -26,13 +26,25 @@ type Workload struct {
 	Cgroup    string `json:"cgroup,omitempty"`
 	Unit      string `json:"unit,omitempty"`
 	Container string `json:"container,omitempty"`
+	// In Kubernetes: the pod's namespace, what runs the pod ("deployment/web",
+	// "daemonset/agent", or "pod/NAME" for a pod nothing manages), and the
+	// container's name in the pod.
+	Namespace     string `json:"namespace,omitempty"`
+	Controller    string `json:"controller,omitempty"`
+	ContainerName string `json:"container_name,omitempty"`
 }
 
-// Name is the most stable human-readable identity available: container,
-// systemd service, executable, then command name. Session scopes are skipped
-// because they name a login, not a workload.
+// Name is the most stable human-readable identity available: Kubernetes
+// workload and container, container, systemd service, executable, then
+// command name. Replicas of one Kubernetes workload share a name. Session
+// scopes are skipped because they name a login, not a workload.
 func (w Workload) Name() string {
 	switch {
+	case w.Namespace != "" && w.Controller != "":
+		if w.ContainerName == "" {
+			return "k8s:" + w.Namespace + "/" + w.Controller
+		}
+		return "k8s:" + w.Namespace + "/" + w.Controller + "/" + w.ContainerName
 	case w.Container != "":
 		return "container:" + w.Container[:12]
 	case filepath.Ext(w.Unit) == ".service":

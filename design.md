@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.13 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.14 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -37,7 +37,7 @@ often, and with whom — not what is merely installed or configured.
 
 | Topic | Decision |
 |---|---|
-| Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
+| Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. A central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
 | Deferred sources | GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*`, the JVM and statically linked BoringSSL were on this list and are now sources (§5.4, §5.5, §5.7), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
@@ -129,7 +129,7 @@ default (`--openssl-probe auto`) measures it at startup: at or below
 `--probe-max-cost` (5 µs) every workload using OpenSSL is probed; above it,
 probes stay off and the report says so. `--openssl-probe none` turns them
 off, `--openssl-probe-exclude` leaves workloads out, and naming workloads
-(`unit:NAME | exe:PATH | comm:NAME | container:ID | pid:N | all`) probes
+(`unit:NAME | exe:PATH | comm:NAME | container:ID | namespace:NAME | pid:N | all`) probes
 them whatever the cost.
 
 Probes are attached to each process individually, so cost is confined to
@@ -358,7 +358,14 @@ budget and BPF programs. It is on wherever those probes are.
 - **Detection.** An executable with Go build information. Function addresses
   come from `.gopclntab`, which survives stripping, joined with the ELF
   symbol table, because Go 1.20 and 1.21 abbreviate generic instantiations
-  in the former.
+  in the former. The table counts addresses from where Go's code starts,
+  which is the start of `.text` only when Go linked the program. An
+  external linker, used for cgo programs, can put C code first; that is
+  the case for k3s, whose API server the probes crashed in the first CI run
+  of the Kubernetes DaemonSet (§11), every probe landing 256 bytes early,
+  inside other functions. The start is now read from the table's header or,
+  where that is left for a relocation to fill, from the runtime's module
+  record, which points at the table.
 - **What is probed.** One function per operation and algorithm, listed
   newest name first, since `crypto/*` was reorganised in 1.22 and again in
   1.24 (`crypto/internal/fips140`). Where the exported function is a thin
@@ -371,11 +378,14 @@ budget and BPF programs. It is on wherever those probes are.
 - **After the stack check.** A Go function that needs more stack calls the
   runtime and then starts again from its first instruction, which would
   count that call twice. The probe is placed on the instruction after the
-  prologue's stack check, recognised on amd64 and arm64; a function whose
-  prologue is not recognised is probed at its entry.
+  prologue's stack check, recognised on amd64 and arm64. A function whose
+  prologue is not recognised is not probed, and a program where fewer than
+  half are recognised is not probed at all: its addresses are wrong, and a
+  probe inside an instruction crashes the program.
 - **Checked** against a program doing a known number of each operation,
-  built by Go 1.20, 1.21, 1.22, 1.23, 1.24, 1.25 and 1.26 and by the current
-  toolchain stripped: the counts are exact. CI runs three of the older ones.
+  built by Go 1.20, 1.21, 1.22, 1.23, 1.24, 1.25 and 1.26, by the current
+  toolchain stripped, and by it with cgo's external linker and stripped:
+  the counts are exact. CI runs three of the older ones.
 - **Limits.** A call inlined in a build this was not tried on is missed, so
   counts are a lower bound. No latency, no symmetric ciphers or digests, no
   key sizes. `golang.org/x/crypto` and other modules are not probed. In a
@@ -797,10 +807,49 @@ with each source, plus a table in the CBOM exporter).
   cost 2 to 3 µs), recorded a TLS handshake and stopped with a clean exit;
   removing the RPM stopped and disabled it (`scripts/test-service.sh`,
   `scripts/test-rpm.sh`). It has run for seconds, not days.
+- **Kubernetes:** `deploy/kubernetes/ariadne.yaml` is a DaemonSet with a
+  distroless image built by the `Dockerfile`. The agent shares the node's
+  PID namespace and attaches at the node's cgroup root, mounted from the
+  host, so one agent per node sees every pod. It runs with the service's
+  capabilities, plus `CAP_SYS_RESOURCE` for the locked-memory limit on
+  kernels before 5.11, and unconfined seccomp and AppArmor, since a
+  runtime's default profile may refuse `bpf()` and `perf_event_open()`.
+
+  Attribution keeps the cgroup path as the key. The pod's UID is in it
+  (`pod<uid>` with the cgroupfs driver, `-pod<uid with _>.slice` with the
+  systemd one) and so is the container's ID, the innermost 64-hex ID: on a
+  node that is itself a container, as in kind, the outer one is the node's.
+  From inside the agent's cgroup namespace, paths start with `/../..`, which
+  changes neither. The agent lists its own node's pods from the API server
+  (`fieldSelector=spec.nodeName`, served from the API server's cache), with
+  no client library: one GET, a service-account token read afresh each
+  time, and the cluster's CA. It maps pod UID and container ID to
+  namespace, controlling owner and container name; a ReplicaSet whose name
+  ends in the pod's `pod-template-hash` is reported as its Deployment. The
+  list is refreshed every 30 seconds and, at most once a second, on a miss.
+  A watch would be cheaper on large nodes and is not done.
+
+  Process IDs: the eBPF programs report them as the kernel's initial PID
+  namespace numbers them, and the agent looks them up in its own `/proc`.
+  With `hostPID` on a node that is a machine, the two agree. On a node that
+  is itself a container, as in kind, they do not, and the first CI run in
+  kind found every handshake without a process. Translating in the programs
+  (`bpf_get_ns_current_pid_tgid`) would fix it, but reaches packet programs
+  only from 6.10, so it is not done; the agent and `doctor` warn instead.
+
+  Checked: the parsing against systemd, cgroupfs, CRI-O and kind paths; the
+  API client against a fake API server; the image's runtime stage, run in
+  Docker with exactly the manifest's capabilities and the host's PID
+  namespace, recorded another container's handshakes and named it by
+  container ID; and CI runs the DaemonSet in k3s on the runner
+  (`scripts/test-kubernetes.sh`).
+  Not tried: managed clusters (GKE, EKS, AKS), CRI-O and cgroupfs nodes,
+  nodes with cgroup v1, and large nodes.
 - **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
   tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner; the distribution
   OpenSSL matrix on x86_64 and ARM64; kernels 5.8 to 6.5 in QEMU; and
-  builds, installs and runs both packages.
+  builds, installs and runs both packages; and deploys the DaemonSet to a
+  k3s cluster.
 
 ## 12. Milestones
 
@@ -813,7 +862,8 @@ with each source, plus a table in the CBOM exporter).
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
 | After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6), statically linked BoringSSL (§5.7) |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, GnuTLS/NSS, OTLP export |
+| After M5 | Done. Kubernetes DaemonSet and pod attribution (§11) |
+| Later | Central aggregator, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
