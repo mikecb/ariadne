@@ -1,0 +1,76 @@
+#!/bin/bash
+# End-to-end test of the DaemonSet: deploy Ariadne to a kind cluster, run a
+# Deployment that makes TLS handshakes, and check that the agent names them
+# by namespace, controller and container. Needs docker, kind and kubectl, and
+# a kind cluster named by $KIND_CLUSTER (default "kind"). CI runs it.
+set -euo pipefail
+cluster=${KIND_CLUSTER:-kind}
+cd "$(dirname "$0")/.."
+fail() {
+	echo "FAIL: $*" >&2
+	kubectl -n ariadne get pods -o wide >&2 || true
+	kubectl -n ariadne describe pods >&2 || true
+	kubectl -n ariadne logs ds/ariadne --tail=50 >&2 || true
+	kubectl -n demo get pods -o wide >&2 || true
+	exit 1
+}
+
+docker build -t ariadne:dev .
+docker build -t ariadne-tls-test:dev - <<'DOCKERFILE'
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssl curl && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
+kind load docker-image ariadne:dev ariadne-tls-test:dev --name "$cluster"
+
+kubectl apply -f deploy/kubernetes/ariadne.yaml
+kubectl -n ariadne rollout status ds/ariadne --timeout=180s || fail "the DaemonSet did not start"
+for _ in $(seq 30); do
+	kubectl -n ariadne logs ds/ariadne 2>/dev/null | grep -q capturing && break
+	sleep 1
+done
+kubectl -n ariadne logs ds/ariadne | grep -v '^{' || true
+kubectl -n ariadne logs ds/ariadne | grep -q 'naming workloads by Kubernetes pod' || fail "the agent did not find the API server"
+
+kubectl apply -f - <<'YAML'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tls
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: tls}
+  template:
+    metadata:
+      labels: {app: tls}
+    spec:
+      containers:
+        - name: server
+          image: ariadne-tls-test:dev
+          imagePullPolicy: Never
+          command: [sh, -c]
+          args:
+            - |
+              openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=tls -keyout /tmp/k -out /tmp/c 2>/dev/null
+              openssl s_server -accept 8443 -key /tmp/k -cert /tmp/c -www >/dev/null 2>&1 &
+              while sleep 2; do curl -sk https://127.0.0.1:8443/ >/dev/null || true; done
+YAML
+kubectl -n demo rollout status deploy/tls --timeout=180s || fail "the test workload did not start"
+
+for _ in $(seq 60); do
+	line=$(kubectl -n ariadne logs ds/ariadne | grep '"type":"handshake"' | grep '"namespace":"demo"' | head -1) || true
+	[ -n "$line" ] && break
+	sleep 2
+done
+[ -n "$line" ] || fail "no handshake named by pod"
+echo "$line"
+for want in '"controller":"deployment/tls"' '"container_name":"server"' '"protocol":"tls"'; do
+	grep -qF "$want" <<<"$line" || fail "handshake lacks $want"
+done
+echo "PASS"

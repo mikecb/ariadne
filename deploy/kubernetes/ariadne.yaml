@@ -1,0 +1,135 @@
+# Ariadne on every node of a Kubernetes cluster.
+#
+#   kubectl apply -f deploy/kubernetes/ariadne.yaml
+#
+# Build the image first and make it available to the nodes, then set its name
+# below: docker build -t ariadne:dev . (and push it, or "kind load docker-image
+# ariadne:dev" on kind).
+#
+# Each agent names workloads by pod: k8s:NAMESPACE/deployment/NAME/CONTAINER.
+# For that it lists the pods on its own node, which is all its service account
+# may do. Observations go to the pod's log as JSON lines (kubectl logs), and
+# are kept on the node in /var/lib/ariadne/captures for "ariadne report".
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ariadne
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ariadne
+  namespace: ariadne
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ariadne
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ariadne
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ariadne
+subjects:
+  - kind: ServiceAccount
+    name: ariadne
+    namespace: ariadne
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ariadne
+  namespace: ariadne
+  labels:
+    app.kubernetes.io/name: ariadne
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ariadne
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ariadne
+    spec:
+      serviceAccountName: ariadne
+      # The node's processes, not only this pod's: to name them, read their
+      # libraries and probe them.
+      hostPID: true
+      # On every node, control plane included.
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: ariadne
+          image: ariadne:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - run
+            - --quiet
+            - --jsonl=-
+            # The node's cgroup root, so that every pod's traffic is seen and
+            # not only this one's.
+            - --cgroup=/host/cgroup
+            - --store=/var/lib/ariadne/captures
+            - --state-dir=/var/lib/ariadne
+            - --metrics-addr=:9477
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: metrics
+              containerPort: 9477
+          securityContext:
+            # The capabilities the systemd unit grants, and no others:
+            #   BPF, PERFMON, NET_ADMIN   load and attach the capture programs
+            #   SYS_PTRACE, DAC_READ_SEARCH   read other processes' /proc entries
+            #   SYS_ADMIN                 attach the OpenSSL probes
+            #   SYS_RESOURCE              lift the locked-memory limit (kernels before 5.11)
+            # Without SYS_ADMIN the probes stay off and everything else works.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["BPF", "PERFMON", "NET_ADMIN", "SYS_PTRACE", "DAC_READ_SEARCH", "SYS_ADMIN", "SYS_RESOURCE"]
+            # A runtime's default seccomp profile may refuse bpf() and
+            # perf_event_open().
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: cgroup
+              mountPath: /host/cgroup
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ariadne
+      volumes:
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        # Kept on the node: the address-hashing salt, so that hashed
+        # addresses match across restarts, and the captures. Readable by
+        # root only: captures name every service the node talks to.
+        - name: state
+          hostPath:
+            path: /var/lib/ariadne
+            type: DirectoryOrCreate

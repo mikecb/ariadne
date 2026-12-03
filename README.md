@@ -308,6 +308,44 @@ handshake and stops cleanly (`scripts/test-service.sh`): from the deb on an
 Ubuntu 24.04 runner, with OpenSSL probes on by default, and from the RPM in
 an AlmaLinux 9 container.
 
+## Running on Kubernetes
+
+`deploy/kubernetes/ariadne.yaml` runs the agent as a DaemonSet, one per
+node. Build the image and make it available to the nodes, then apply it:
+
+```
+docker build -t ariadne:dev .             # push it, or: kind load docker-image ariadne:dev
+kubectl apply -f deploy/kubernetes/ariadne.yaml
+kubectl -n ariadne logs ds/ariadne        # one JSON object per observation
+```
+
+Each agent sees the whole node, not only its own pod: it shares the node's
+process namespace (`hostPID`) and attaches the capture program at the node's
+cgroup root, mounted at `/host/cgroup`. It holds the systemd unit's
+capabilities, plus `CAP_SYS_RESOURCE` for older kernels, rather than running
+privileged. Nodes need cgroup v2.
+
+Workloads in pods are named by namespace, controller and container:
+`k8s:shop/deployment/web/nginx`. Every replica of a Deployment shares that
+name, and it survives rollouts. A DaemonSet, StatefulSet or Job is named as
+itself (`k8s:kube-system/daemonset/agent/agent`), and a pod nothing manages
+as `pod/NAME`. To get there, each agent lists the pods on its own node from
+the API server with its service account, which may only get and list pods.
+It lists them again every 30 seconds, and at most once a second when it
+meets a pod or container it does not know. Records also carry `namespace`,
+`controller` and `container_name` fields; policy rules can test
+`namespace`, and `--openssl-probe namespace:NAME` probes one namespace.
+
+The agent turns this on by itself when it finds a service account in a pod
+(`--kubernetes auto`); `--kubernetes off` names pods' processes by container
+ID as on a plain host. If the API server cannot be reached, or refuses, at
+start, the agent stops and says so.
+
+Captures are kept on each node in `/var/lib/ariadne/captures`; there is no
+central collector yet. CI deploys the DaemonSet to a kind cluster and checks
+that a Deployment's TLS handshakes are named by pod
+(`scripts/test-kubernetes.sh`).
+
 ## Limits you should know
 
 - The built-in profiles are the author's reading of the guidance they name.

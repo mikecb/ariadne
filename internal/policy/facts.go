@@ -25,7 +25,8 @@ var FieldDocs = map[string][][2]string{
 	"handshake": {
 		{"protocol", "tls, quic, ssh or ike"},
 		{"role", "client or server (this host's side)"},
-		{"workload", "systemd service, container or executable"},
+		{"workload", "Kubernetes workload (k8s:NAMESPACE/KIND/NAME/CONTAINER), container, systemd service or executable"},
+		{"namespace", "Kubernetes namespace; empty outside Kubernetes"},
 		{"endpoint", "server name or address and port (client), or :port (server)"},
 		{"version", "TLSv1.3, TLSv1.2, ...; 2.0 for SSH; IKEv2 or IKEv1"},
 		{"kex", "TLS group, SSH key exchange method, or IKE key exchanges joined with +; empty if not observed"},
@@ -56,7 +57,8 @@ var FieldDocs = map[string][][2]string{
 		{"format", "LUKS1 or LUKS2 for dm-crypt"},
 	},
 	"library-op": {
-		{"workload", "systemd service, container or executable"},
+		{"workload", "Kubernetes workload (k8s:NAMESPACE/KIND/NAME/CONTAINER), container, systemd service or executable"},
+		{"namespace", "Kubernetes namespace; empty outside Kubernetes"},
 		{"library", "openssl, go, java, boringssl, or from Rust programs aws-lc, ring, or a pure-Rust crate (elliptic-curve, ecdsa, rsa, ml-kem, ed25519-dalek, x25519-dalek)"},
 		{"provider", "from a JVM, the security provider that supplied the algorithm, e.g. SunEC or BC"},
 		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac; from a JVM, where what is seen is a request for an algorithm, also signature, kem, cipher, digest"},
@@ -68,7 +70,7 @@ var FieldDocs = map[string][][2]string{
 // FromHandshake flattens a handshake.
 func FromHandshake(h inventory.Handshake) Fact {
 	f := map[string]string{
-		"kind": "handshake", "protocol": h.Protocol, "role": h.Role, "workload": h.Workload.Name(),
+		"kind": "handshake", "protocol": h.Protocol, "role": h.Role, "workload": h.Workload.Name(), "namespace": h.Workload.Namespace,
 		"kex_quantum": h.KexQuantum, "client_offers_pq": strconv.FormatBool(h.ClientOffersPQ),
 	}
 	endpoint := h.Remote
@@ -154,7 +156,7 @@ func FromKernel(k inventory.KernelUse) []Fact {
 func FromLibraryOp(o inventory.LibraryOp) Fact {
 	w := o.Workload.Name()
 	return Fact{
-		Fields: map[string]string{"kind": "library-op", "workload": w, "library": o.Library, "op": o.Op,
+		Fields: map[string]string{"kind": "library-op", "workload": w, "namespace": o.Workload.Namespace, "library": o.Library, "op": o.Op,
 			"algorithm": o.Algorithm, "quantum": o.Quantum, "provider": o.Provider},
 		Weight:  o.Count,
 		Subject: w + " " + o.Library + " " + o.Op + " " + o.Algorithm,

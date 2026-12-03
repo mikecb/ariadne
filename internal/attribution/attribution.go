@@ -17,6 +17,9 @@ import (
 // are cached briefly because one process usually makes many connections.
 type Resolver struct {
 	Proc string // default "/proc"
+	// Pods, if set, names the Kubernetes pod and container a process runs
+	// in, from the IDs its cgroup carries.
+	Pods Pods
 
 	mu    sync.Mutex
 	cache map[int]cached
@@ -28,6 +31,13 @@ type cached struct {
 }
 
 const cacheTTL = 5 * time.Second
+
+// Pods describes Kubernetes pods.
+type Pods interface {
+	// Pod returns the namespace, controller and container name for a pod's
+	// UID and a container's ID, or false if they are not known.
+	Pod(uid, container string) (namespace, controller, name string, ok bool)
+}
 
 // Lookup resolves a process. comm is the name observed in the kernel and is
 // used when the process has already exited. It never fails: fields that cannot
@@ -62,6 +72,11 @@ func (r *Resolver) Lookup(pid int, comm string) inventory.Workload {
 	if b, err := os.ReadFile(dir + "/cgroup"); err == nil {
 		w.Cgroup = cgroupPath(string(b))
 		w.Unit, w.Container = ParseCgroup(w.Cgroup)
+		if uid := PodUID(w.Cgroup); uid != "" && r.Pods != nil {
+			if ns, ctl, name, ok := r.Pods.Pod(uid, w.Container); ok {
+				w.Namespace, w.Controller, w.ContainerName = ns, ctl, name
+			}
+		}
 	}
 	if r.cache == nil || len(r.cache) > 4096 {
 		r.cache = map[int]cached{}
@@ -92,22 +107,36 @@ func cgroupPath(content string) string {
 var (
 	unitRe      = regexp.MustCompile(`([^/]+\.(?:service|scope|socket))$`)
 	containerRe = regexp.MustCompile(`([0-9a-f]{64})`)
+	// A pod's cgroup: "pod<uid>" with the cgroupfs driver, and
+	// "...-pod<uid with _ for ->.slice" with the systemd one.
+	podRe = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})(?:\.slice)?(?:/|$)`)
 )
 
 // ParseCgroup extracts a systemd unit name and a container ID from a cgroup
-// path, when present.
+// path, when present. The container is the innermost one: on a node that is
+// itself a container, as in kind, the path names both.
 func ParseCgroup(path string) (unit, container string) {
-	if m := containerRe.FindStringSubmatch(path); m != nil {
-		container = m[1]
+	if m := containerRe.FindAllString(path, -1); m != nil {
+		container = m[len(m)-1]
 	}
 	// Walk up from the leaf: the innermost systemd unit names the workload.
 	for p := path; p != "" && p != "/"; p = p[:strings.LastIndex(p, "/")] {
 		if m := unitRe.FindStringSubmatch(p); m != nil {
-			// A container's own scope is not a useful unit name.
-			if container == "" || !strings.Contains(m[1], container) {
+			// A container's own scope is not a useful unit name, nor is the
+			// scope of a node that is itself a container.
+			if !containerRe.MatchString(m[1]) {
 				return m[1], container
 			}
 		}
 	}
 	return "", container
+}
+
+// PodUID returns the UID of the Kubernetes pod a cgroup path is in, or "".
+func PodUID(path string) string {
+	m := podRe.FindAllStringSubmatch(path, -1)
+	if m == nil {
+		return ""
+	}
+	return strings.ReplaceAll(m[len(m)-1][1], "_", "-")
 }
