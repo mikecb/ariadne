@@ -1,4 +1,5 @@
-# Ariadne on every node of a Kubernetes cluster.
+# Ariadne on every node of a Kubernetes cluster, sending what it sees to an
+# aggregator that keeps the fleet's inventory.
 #
 #   kubectl apply -f deploy/kubernetes/ariadne.yaml
 #
@@ -9,8 +10,21 @@
 #
 # Each agent names workloads by pod: k8s:NAMESPACE/deployment/NAME/CONTAINER.
 # For that it lists the pods on its own node, which is all its service account
-# may do. Observations go to the pod's log as JSON lines (kubectl logs), for
-# whatever collects the cluster's logs.
+# may do. Observations go to the aggregator over OTLP, and to the pod's log as
+# JSON lines (kubectl logs), for whatever collects the cluster's logs.
+#
+# The aggregator keeps one store per node on its volume. For a report of the
+# whole cluster:
+#
+#   kubectl -n ariadne exec deploy/ariadne-aggregator -- ariadne report /var/lib/ariadne
+#
+# Agents prove who they are with a service account token issued for the
+# audience "ariadne", which is no use anywhere else; the aggregator checks it
+# with the API server and files the records under the node the token's pod
+# runs on (Kubernetes 1.30 and later; before that, under the node the agent
+# says it is on). Traffic between them is plain HTTP inside the cluster: for
+# TLS, give the aggregator --tls-cert and --tls-key and the agents an https
+# URL and --otlp-ca.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -82,6 +96,8 @@ spec:
             - --cgroup=/host/cgroup
             - --state-dir=/var/lib/ariadne
             - --metrics-addr=:9477
+            - --otlp=http://ariadne-aggregator.ariadne.svc:4318
+            - --otlp-token-file=/var/run/secrets/ariadne/token
           env:
             - name: NODE_NAME
               valueFrom:
@@ -121,7 +137,18 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/ariadne
+            - name: aggregator-token
+              mountPath: /var/run/secrets/ariadne
+              readOnly: true
       volumes:
+        # A token for the aggregator alone, renewed by the kubelet.
+        - name: aggregator-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: ariadne
+                  expirationSeconds: 3600
+                  path: token
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup
@@ -132,3 +159,124 @@ spec:
           hostPath:
             path: /var/lib/ariadne
             type: DirectoryOrCreate
+---
+# The aggregator: receives every agent's records and keeps them, one store
+# per node. One replica, since the store is one volume.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ariadne-aggregator
+  namespace: ariadne
+---
+# To check the agents' tokens.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ariadne-aggregator
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ariadne-aggregator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ariadne-aggregator
+subjects:
+  - kind: ServiceAccount
+    name: ariadne-aggregator
+    namespace: ariadne
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ariadne-aggregator
+  namespace: ariadne
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ariadne-aggregator
+  namespace: ariadne
+  labels:
+    app.kubernetes.io/name: ariadne-aggregator
+spec:
+  selector:
+    app.kubernetes.io/name: ariadne-aggregator
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ariadne-aggregator
+  namespace: ariadne
+  labels:
+    app.kubernetes.io/name: ariadne-aggregator
+spec:
+  replicas: 1
+  # The old pod lets go of the volume before the new one takes it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ariadne-aggregator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ariadne-aggregator
+    spec:
+      serviceAccountName: ariadne-aggregator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: aggregator
+          image: ariadne:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - aggregate
+            - --listen=:4318
+            - --store=/var/lib/ariadne
+            - --retention=720h
+            - --kubernetes-auth=ariadne:ariadne
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: otlp-http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: store
+              mountPath: /var/lib/ariadne
+      volumes:
+        - name: store
+          persistentVolumeClaim:
+            claimName: ariadne-aggregator

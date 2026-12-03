@@ -32,6 +32,11 @@ type Workload struct {
 	Namespace     string `json:"namespace,omitempty"`
 	Controller    string `json:"controller,omitempty"`
 	ContainerName string `json:"container_name,omitempty"`
+	// Host is the machine the process ran on. Agents leave it out, since a
+	// capture's meta record names the host; a reader fills it in, so that
+	// records from many hosts can be told apart. It is not part of Name:
+	// the same service on many hosts is one workload.
+	Host string `json:"host,omitempty"`
 }
 
 // Name is the most stable human-readable identity available: Kubernetes
@@ -173,6 +178,8 @@ type KernelUse struct {
 	Count  uint64 `json:"count,omitempty"`
 	Source string `json:"source"` // "event" or "snapshot"
 	Note   string `json:"note,omitempty"`
+	// Host is filled in by a reader, as for Workload.
+	Host string `json:"host,omitempty"`
 }
 
 // KernelAlg is one algorithm in a KernelUse.
@@ -239,6 +246,11 @@ type LibraryOp struct {
 	Requests bool `json:"requests,omitempty"`
 	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
 	Log2NS []uint64 `json:"log2_ns,omitempty"`
+}
+
+// Key identifies what a LibraryOp counts, within one host and run.
+func (o LibraryOp) Key() string {
+	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
 }
 
 // Meta describes the capture a file came from. It is written once at the

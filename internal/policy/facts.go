@@ -27,6 +27,7 @@ var FieldDocs = map[string][][2]string{
 		{"role", "client or server (this host's side)"},
 		{"workload", "Kubernetes workload (k8s:NAMESPACE/KIND/NAME/CONTAINER), container, systemd service or executable"},
 		{"namespace", "Kubernetes namespace; empty outside Kubernetes"},
+		{"host", "host the handshake was seen on"},
 		{"endpoint", "server name or address and port (client), or :port (server)"},
 		{"version", "TLSv1.3, TLSv1.2, ...; 2.0 for SSH; IKEv2 or IKEv1"},
 		{"kex", "TLS group, SSH key exchange method, or IKE key exchanges joined with +; empty if not observed"},
@@ -48,6 +49,7 @@ var FieldDocs = map[string][][2]string{
 		{"mac", "SSH client-to-server MAC"},
 	},
 	"kernel": {
+		{"host", "host the kernel belongs to"},
 		{"subsystem", "crypto-api, ipsec, wireguard, dm-crypt, ktls, af-alg"},
 		{"object", "interface, mapped device or SA"},
 		{"use", "cipher, aead, hash, kdf, key-agreement, signature, ..."},
@@ -70,7 +72,7 @@ var FieldDocs = map[string][][2]string{
 // FromHandshake flattens a handshake.
 func FromHandshake(h inventory.Handshake) Fact {
 	f := map[string]string{
-		"kind": "handshake", "protocol": h.Protocol, "role": h.Role, "workload": h.Workload.Name(), "namespace": h.Workload.Namespace,
+		"kind": "handshake", "protocol": h.Protocol, "role": h.Role, "workload": h.Workload.Name(), "namespace": h.Workload.Namespace, "host": h.Workload.Host,
 		"kex_quantum": h.KexQuantum, "client_offers_pq": strconv.FormatBool(h.ClientOffersPQ),
 	}
 	endpoint := h.Remote
@@ -130,11 +132,14 @@ func forwardSecrecy(t *inventory.TLS) string {
 // FromKernel flattens a kernel record into one fact per algorithm, or a
 // single fact if it lists none.
 func FromKernel(k inventory.KernelUse) []Fact {
-	base := map[string]string{"kind": "kernel", "subsystem": k.Subsystem, "object": k.Object}
+	base := map[string]string{"kind": "kernel", "subsystem": k.Subsystem, "object": k.Object, "host": k.Host}
 	if k.Subsystem == "dm-crypt" && strings.HasPrefix(k.Note, "LUKS") {
 		base["format"] = strings.TrimSuffix(strings.Fields(k.Note)[0], ";")
 	}
 	subject := strings.TrimSpace("kernel " + k.Subsystem + " " + k.Object)
+	if k.Host != "" {
+		subject += " on " + k.Host
+	}
 	if len(k.Algorithms) == 0 {
 		return []Fact{{Fields: base, Weight: 1, Subject: subject}}
 	}

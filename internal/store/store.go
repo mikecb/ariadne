@@ -134,6 +134,55 @@ func list(dir string) ([]dayFile, error) {
 	return out, nil
 }
 
+// Stream is the capture files of one agent, oldest first, to be read in
+// order. Name is the subdirectory they are in, for a fleet store, or "".
+type Stream struct {
+	Name  string
+	Files []string
+}
+
+// Streams returns what to read for a path: a capture file; a store
+// directory, as one agent writes; or a fleet store, as the aggregator
+// writes, with one store directory per host in it. For a directory, only
+// day files that can contain records at or after since (zero means all) are
+// included.
+func Streams(path string, since time.Time) ([]Stream, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		return []Stream{{Files: []string{path}}}, nil
+	}
+	if files, err := list(path); err != nil {
+		return nil, err
+	} else if len(files) > 0 {
+		f, err := Files(path, since)
+		if err != nil {
+			return nil, err
+		}
+		return []Stream{{Files: f}}, nil
+	}
+	ents, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []Stream
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		f, err := Files(filepath.Join(path, e.Name()), since)
+		if err == nil {
+			out = append(out, Stream{Name: e.Name(), Files: f})
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no capture files in %s for the requested period", path)
+	}
+	return out, nil
+}
+
 // Files returns the capture files to read for a path, oldest first. A file
 // path is returned as is. For a store directory it returns the day files
 // that can contain records at or after since (zero means all).

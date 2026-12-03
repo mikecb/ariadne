@@ -141,6 +141,9 @@ type Report struct {
 	LibraryOps []inventory.LibraryOp
 	ProbesOn   bool
 	Window     string // human-readable observation window
+	// Hosts names the hosts of a capture from more than one; with one it is
+	// empty and the tables have no host column.
+	Hosts []string
 	// Gaps are things this capture could not see, stated on every report.
 	Gaps []string
 }
@@ -236,20 +239,27 @@ func Table(w io.Writer, r Report) error {
 		fmt.Fprintln(w, "Nothing in use was found.")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "SUBSYSTEM\tOBJECT\tALGORITHMS\tTASK\tUSERS\tNOTE")
+		fmt.Fprintln(tw, hostCol(r, "HOST\t")+"SUBSYSTEM\tOBJECT\tALGORITHMS\tTASK\tUSERS\tNOTE")
 		for _, k := range kernel {
 			users := "-"
 			if k.Count > 0 {
 				users = fmt.Sprint(k.Count)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", k.Subsystem, dash(k.Object), algs(k.Algorithms), dash(k.Comm), users, k.Note)
+			fmt.Fprintf(tw, "%s%s\t%s\t%s\t%s\t%s\t%s\n", hostCol(r, dash(k.Host)+"\t"), k.Subsystem, dash(k.Object), algs(k.Algorithms), dash(k.Comm), users, k.Note)
 		}
 		if err := tw.Flush(); err != nil {
 			return err
 		}
 	}
-	if fips != "" {
+	if fips != "" && len(r.Hosts) == 0 {
 		fmt.Fprintf(w, "Kernel FIPS mode: %s\n", fips)
+	}
+	if len(r.Hosts) > 0 {
+		for _, k := range r.Kernel {
+			if k.Subsystem == "fips-mode" {
+				fmt.Fprintf(w, "Kernel FIPS mode on %s: %s\n", dash(k.Host), k.Object)
+			}
+		}
 	}
 
 	fmt.Fprintln(w, "\nCRYPTO LIBRARIES LOADED (calls inside them are not observed)")
@@ -257,9 +267,9 @@ func Table(w io.Writer, r Report) error {
 		fmt.Fprintln(w, "None found.")
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "WORKLOAD\tPROCESSES\tLIBRARIES")
+		fmt.Fprintln(tw, hostCol(r, "HOST\t")+"WORKLOAD\tPROCESSES\tLIBRARIES")
 		for _, l := range r.Libraries {
-			fmt.Fprintf(tw, "%s\t%d\t%s\n", shorten(l.Workload.Name()), l.Processes, strings.Join(l.Libraries, ", "))
+			fmt.Fprintf(tw, "%s%s\t%d\t%s\n", hostCol(r, dash(l.Workload.Host)+"\t"), shorten(l.Workload.Name()), l.Processes, strings.Join(l.Libraries, ", "))
 		}
 		if err := tw.Flush(); err != nil {
 			return err
@@ -312,6 +322,9 @@ func Table(w io.Writer, r Report) error {
 	}
 
 	fmt.Fprintln(w)
+	if len(r.Hosts) > 0 {
+		fmt.Fprintf(w, "Hosts: %d (%s). Handshakes and library operations are totals over them.\n", len(r.Hosts), strings.Join(r.Hosts, ", "))
+	}
 	if r.Window != "" {
 		fmt.Fprintf(w, "Observation window: %s. Anything not listed was not observed in this window, which does not mean it is not used.\n", r.Window)
 	}
@@ -319,6 +332,14 @@ func Table(w io.Writer, r Report) error {
 		fmt.Fprintln(w, "Not covered:", g)
 	}
 	return nil
+}
+
+// hostCol returns s when the report covers several hosts, and "" otherwise.
+func hostCol(r Report, s string) string {
+	if len(r.Hosts) == 0 {
+		return ""
+	}
+	return s
 }
 
 func micros(us float64) string {
