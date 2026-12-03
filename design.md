@@ -819,18 +819,27 @@ with each source, plus a table in the CBOM exporter).
   list is refreshed every 30 seconds and, at most once a second, on a miss.
   A watch would be cheaper on large nodes and is not done.
 
+  Process IDs: the eBPF programs report them as the kernel's initial PID
+  namespace numbers them, and the agent looks them up in its own `/proc`.
+  With `hostPID` on a node that is a machine, the two agree. On a node that
+  is itself a container, as in kind, they do not, and the first CI run in
+  kind found every handshake without a process. Translating in the programs
+  (`bpf_get_ns_current_pid_tgid`) would fix it, but reaches packet programs
+  only from 6.10, so it is not done; the agent and `doctor` warn instead.
+
   Checked: the parsing against systemd, cgroupfs, CRI-O and kind paths; the
   API client against a fake API server; the image's runtime stage, run in
   Docker with exactly the manifest's capabilities and the host's PID
   namespace, recorded another container's handshakes and named it by
-  container ID; and CI runs the DaemonSet in kind (`scripts/test-kubernetes.sh`).
+  container ID; and CI runs the DaemonSet in k3s on the runner
+  (`scripts/test-kubernetes.sh`).
   Not tried: managed clusters (GKE, EKS, AKS), CRI-O and cgroupfs nodes,
   nodes with cgroup v1, and large nodes.
 - **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
   tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner; the distribution
   OpenSSL matrix on x86_64 and ARM64; kernels 5.8 to 6.5 in QEMU; and
   builds, installs and runs both packages; and deploys the DaemonSet to a
-  kind cluster.
+  k3s cluster.
 
 ## 12. Milestones
 

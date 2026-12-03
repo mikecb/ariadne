@@ -140,3 +140,20 @@ func PodUID(path string) string {
 	}
 	return strings.ReplaceAll(m[len(m)-1][1], "_", "-")
 }
+
+// initialPIDNamespace is the inode of the kernel's first PID namespace, which
+// is fixed (PROC_PID_INIT_INO).
+const initialPIDNamespace = "pid:[4026531836]"
+
+// HostPIDs reports whether this process is in the kernel's initial PID
+// namespace. The eBPF programs report process IDs as that namespace numbers
+// them, so outside it they name no process here, or the wrong one. That is
+// the case in a container without the host's PID namespace, and on a node
+// that is itself a container, as in kind, even with it.
+func HostPIDs() bool {
+	ns, err := os.Readlink("/proc/self/ns/pid")
+	return err != nil || ns == initialPIDNamespace
+}
+
+// HostPIDsWarning explains what HostPIDs being false means.
+const HostPIDsWarning = "not in the host's PID namespace, so handshakes and probed operations cannot be tied to processes: run in the host's (hostPID in Kubernetes, --pid host in Docker); a node that is itself a container, as in kind, does not have it"

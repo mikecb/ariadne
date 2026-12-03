@@ -413,6 +413,9 @@ func cmdRun(args []string) error {
 		st.OnRotate = col.reemit // runs inside a write, so the collector lock is already held
 	}
 	var res attribution.Resolver
+	if !attribution.HostPIDs() {
+		fmt.Fprintln(os.Stderr, "ariadne: warning: "+attribution.HostPIDsWarning)
+	}
 	if pods, err := openKubernetes(*kubernetes); err != nil {
 		return err
 	} else if pods != nil {

@@ -131,13 +131,19 @@ jobs:
         run: sudo scripts/test-rpm.sh dist/ariadne-*.x86_64.rpm
 
   kubernetes:
-    # The DaemonSet in a kind cluster: the image builds, the agent starts with
-    # the manifest's capabilities, and names a Deployment's handshakes by
-    # namespace, controller and container.
+    # The DaemonSet in a k3s cluster on the runner: the image builds, the
+    # agent starts with the manifest's capabilities, and names a Deployment's
+    # handshakes by namespace, controller and container. Not kind, whose
+    # nodes have their own PID namespace (scripts/test-kubernetes.sh).
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: helm/kind-action@v1
-        with:
-          cluster_name: kind
+      - name: Install k3s
+        run: |
+          curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--write-kubeconfig-mode=644" sh -
+          echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
+      - name: Wait for the node
+        run: |
+          for _ in $(seq 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
+          kubectl get nodes -o wide
       - run: scripts/test-kubernetes.sh

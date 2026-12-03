@@ -3,8 +3,9 @@
 #   kubectl apply -f deploy/kubernetes/ariadne.yaml
 #
 # Build the image first and make it available to the nodes, then set its name
-# below: docker build -t ariadne:dev . (and push it, or "kind load docker-image
-# ariadne:dev" on kind).
+# below: docker build -t ariadne:dev . and push it. Nodes must not be
+# containers themselves, as kind's are: see "Running on Kubernetes" in the
+# README.
 #
 # Each agent names workloads by pod: k8s:NAMESPACE/deployment/NAME/CONTAINER.
 # For that it lists the pods on its own node, which is all its service account

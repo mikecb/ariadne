@@ -314,7 +314,7 @@ an AlmaLinux 9 container.
 node. Build the image and make it available to the nodes, then apply it:
 
 ```
-docker build -t ariadne:dev .             # push it, or: kind load docker-image ariadne:dev
+docker build -t ariadne:dev .             # then push it to a registry the nodes can pull from
 kubectl apply -f deploy/kubernetes/ariadne.yaml
 kubectl -n ariadne logs ds/ariadne        # one JSON object per observation
 ```
@@ -323,7 +323,10 @@ Each agent sees the whole node, not only its own pod: it shares the node's
 process namespace (`hostPID`) and attaches the capture program at the node's
 cgroup root, mounted at `/host/cgroup`. It holds the systemd unit's
 capabilities, plus `CAP_SYS_RESOURCE` for older kernels, rather than running
-privileged. Nodes need cgroup v2.
+privileged. Nodes need cgroup v2, and must not themselves be containers:
+on a kind node, which has its own PID namespace, the kernel's process IDs
+name nothing the agent can see, so handshakes have no process and no pod.
+`ariadne doctor` and the agent's start-up warn of this.
 
 Workloads in pods are named by namespace, controller and container:
 `k8s:shop/deployment/web/nginx`. Every replica of a Deployment shares that
@@ -343,7 +346,7 @@ start, the agent stops and says so.
 
 Observations go to the pod's log, one JSON object per line, for whatever
 collects the cluster's logs; there is no central collector yet. Save a log
-to a file and `ariadne report` and `verify` read it as a capture. CI deploys the DaemonSet to a kind cluster and checks
+to a file and `ariadne report` and `verify` read it as a capture. CI deploys the DaemonSet to a k3s cluster and checks
 that a Deployment's TLS handshakes are named by pod
 (`scripts/test-kubernetes.sh`).
 

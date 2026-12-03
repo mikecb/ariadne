@@ -1,10 +1,13 @@
 #!/bin/bash
-# End-to-end test of the DaemonSet: deploy Ariadne to a kind cluster, run a
+# End-to-end test of the DaemonSet: deploy Ariadne to a cluster, run a
 # Deployment that makes TLS handshakes, and check that the agent names them
-# by namespace, controller and container. Needs docker, kind and kubectl, and
-# a kind cluster named by $KIND_CLUSTER (default "kind"). CI runs it.
+# by namespace, controller and container. Needs docker, kubectl and a k3s
+# cluster on this host. CI runs it.
+#
+# Not kind: its nodes are containers with their own PID namespace, and the
+# kernel reports processes as the host numbers them, so the agent cannot
+# find them there (see "ariadne doctor").
 set -euo pipefail
-cluster=${KIND_CLUSTER:-kind}
 cd "$(dirname "$0")/.."
 # The agent's log so far. Read whole before searching it: with pipefail, grep
 # -q or head ending a pipe early would fail it.
@@ -23,7 +26,7 @@ docker build -t ariadne-tls-test:dev - <<'DOCKERFILE'
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends openssl curl && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
-kind load docker-image ariadne:dev ariadne-tls-test:dev --name "$cluster"
+docker save ariadne:dev ariadne-tls-test:dev | sudo k3s ctr -n k8s.io images import -
 
 kubectl apply -f deploy/kubernetes/ariadne.yaml
 kubectl -n ariadne rollout status ds/ariadne --timeout=180s || fail "the DaemonSet did not start"
@@ -33,6 +36,7 @@ for _ in $(seq 30); do
 done
 grep -v '^{' <<<"$(logs)" || true
 grep -q 'naming workloads by Kubernetes pod' <<<"$(logs)" || fail "the agent did not find the API server"
+grep -q '^ariadne: warning' <<<"$(logs)" && fail "the agent warned at start"
 
 kubectl apply -f - <<'YAML'
 apiVersion: v1
