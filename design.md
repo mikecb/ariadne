@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.16 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.17 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -560,8 +560,8 @@ probes as AWS-LC in §5.6, of which BoringSSL is the ancestor.
 Built in `internal/ossl` (`sharedlib.go`). Both are shared libraries
 whose exported functions say enough to name the operation, so they are
 probed by their dynamic symbols, stripped or not, and timed with return
-probes. `attach` takes each mapped `libhogweed.so*` and `libnss3.so` as
-candidates beside `libcrypto`.
+probes. `attach` takes each mapped `libhogweed.so*`, `libleancrypto*`
+and `libnss3.so` as candidates beside `libcrypto`.
 
 - **GnuTLS** does public-key arithmetic with Nettle. The probes are named
   targets (§5.6) on `libhogweed`'s exports: RSA (PKCS #1, PSS, OAEP, and
@@ -570,8 +570,18 @@ candidates beside `libcrypto`.
   to its curve, and Nettle exports its curves (`_nettle_secp_256r1`, ...)
   as dynamic objects; their addresses are relocated by the library's own
   load address, from the process's first mapping of the file. The version
-  reported is `libhogweed`'s, from its file name. Not covered: ML-KEM and
-  ML-DSA, which GnuTLS does with leancrypto where built with it, and GOST.
+  reported is `libhogweed`'s, from its file name. Not covered: GOST.
+- **leancrypto** does GnuTLS's ML-KEM and ML-DSA where GnuTLS is built
+  with it (`--with-leancrypto`). GnuTLS calls its generic functions
+  (`lc_kyber_keypair`, `lc_kyber_enc`, `lc_dilithium_sign`, ...), which
+  take the parameter set as an enum argument (key generation) or as the
+  first field of the key, ciphertext or signature. Cookie bit 46 or 45 says
+  which, and the kernel side turns the enum (1 to 3) into a marker,
+  `ML-KEM-768` and so on; markers are the sets in the enum's order. The
+  per-set ML-DSA functions, which the generic ones call, are named
+  targets too, for programs that call them directly; nested in a generic
+  call they are not counted again. The version is the release, from the
+  file name.
 - **NSS** does its arithmetic in freebl behind softoken, which export only
   their function tables. The probes are on the PK11 functions of
   `libnss3.so` that NSS's TLS calls, flavor 18. Each target says which
@@ -584,13 +594,21 @@ candidates beside `libcrypto`.
   OID into an algorithm. The version is the `3.xx` string NSS keeps in
   its read-only data.
 - **Checked** in CI with the Nettle and NSS of Ubuntu 22.04 and 24.04
-  (Nettle 3.9.1, NSS 3.98), on x86_64 and ARM64: a C program doing a known number of
-  each operation gives exact counts with Nettle and at least those with NSS.
-  Not checked: GnuTLS or NSS TLS handshakes end to end, other
-  distributions' builds.
+  (Nettle 3.9.1, NSS 3.98), on x86_64 and ARM64: a C program doing a known
+  number of each operation gives exact counts with Nettle and at least
+  those with NSS. Servers of each (`gnutls-serv`, `selfserv`), probed
+  through TLS 1.3 handshakes with Go clients over X25519 and P-256 with an
+  ECDSA certificate and TLS 1.2 handshakes with RSA key transport, have
+  each of their key shares, agreements, signatures and RSA decryptions
+  counted. leancrypto 1.9.1, built from source
+  (`scripts/build-leancrypto.sh`), gives exact counts from a C program
+  calling it as GnuTLS does. Not checked: a GnuTLS built with leancrypto
+  (no Ubuntu release builds one), other distributions' builds.
 - **Limits.** An NSS signature has no curve: the private key does not
-  carry it in a public structure. Static links of either library. NSS's
-  Kyber parameter sets after 3.98 are reported as `ML-KEM`.
+  carry it in a public structure. Static links of any of these libraries,
+  leancrypto's included. NSS's Kyber parameter sets after 3.98 are
+  reported as `ML-KEM`. leancrypto's SLH-DSA and its own hybrids are not
+  probed.
 
 ## 6. Discovery and coverage
 
@@ -598,7 +616,7 @@ As built in M2 (`internal/libscan`):
 
 - Every process's memory map is checked for known crypto shared libraries
   (OpenSSL, GnuTLS, NSS, libgcrypt, libsodium, wolfSSL, Mbed TLS, Nettle,
-  Botan, s2n, the JVM), and its executable for Go build information and for
+  Botan, s2n, leancrypto, the JVM), and its executable for Go build information and for
   statically linked OpenSSL, BoringSSL, AWS-LC, GnuTLS or wolfSSL symbols.
 - Scans run at start, on an interval, and at the end. A process is also
   inspected the moment its first handshake is seen, because clients are often
@@ -949,7 +967,7 @@ with each source, plus a table in the CBOM exporter).
 | After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6), statically linked BoringSSL (§5.7) |
 | After M5 | Done. Kubernetes DaemonSet and pod attribution (§11) |
 | After M5 | Done. OTLP export and the aggregator, fleet reports, Kubernetes token authentication (§9) |
-| After M5 | Done. GnuTLS (through Nettle) and NSS probes (§5.8) |
+| After M5 | Done. GnuTLS (through Nettle, and leancrypto for ML-KEM and ML-DSA) and NSS probes, checked through handshakes (§5.8) |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -979,7 +997,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
 2. **Coverage is partial by design** (no libgcrypt probes, nor
-   stripped static BoringSSL, nor GnuTLS's post-quantum algorithms;
+   stripped static BoringSSL, nor a GnuTLS built with leancrypto checked
+   end to end;
    Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.

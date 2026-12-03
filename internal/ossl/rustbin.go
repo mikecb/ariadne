@@ -42,6 +42,8 @@ const (
 	markerBit   = 1 << 42 // a marker, not an operation
 	untimedBit  = 1 << 43 // counted on entry only
 	pointMulBit = 1 << 44 // EC_POINT_mul: keygen, or the next target
+	setPtrBit   = 1 << 45 // the key argument's first field is a parameter set
+	setValueBit = 1 << 46 // the key argument is a parameter set
 	presetBit   = 48      // and up: a marker known from the function's name
 )
 
@@ -67,6 +69,11 @@ type namedTarget struct {
 	// pointMul: the function is EC_POINT_mul, a key generation or, by its
 	// arguments, the agreement that is the next target.
 	pointMul bool
+	// set names the markers of a leancrypto parameter set, "ML-KEM" or
+	// "ML-DSA": the argument after ":" is a structure that starts with the
+	// set, or with setValue is the set.
+	set      string
+	setValue bool
 }
 
 // namedMarker completes an algorithm: for the call one of its functions is
@@ -77,6 +84,9 @@ type namedMarker struct {
 	// object is a variable's symbol: AWS-LC keeps each built-in curve in
 	// one, and every key on that curve points at it.
 	object string
+	// set: the marker is one of leancrypto's parameter sets for this
+	// algorithm, numbered in the order of the enum (see namedTarget.set).
+	set string
 }
 
 // The libraries, and the prefix each puts on its C symbols, which for the
@@ -202,6 +212,8 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 	t = append(t, pureRustTargets()...)
 	t = append(t, nettleTargets()...)
 	m = append(m, nettleMarkers()...)
+	t = append(t, leancryptoTargets()...)
+	m = append(m, leancryptoMarkers()...)
 	m = append(m,
 		namedMarker{library: r, name: "P-256", funcs: []string{suiteB + "ops::p256::p256_point_mul_base_impl", suiteB + "ops::p256::twin_mul_nistz256", suiteB + "ops::p256::p256_scalar_inv_to_mont", "p256_point_mul", "p256_point_mul_base", "p256_point_mul_base_vartime"}},
 		namedMarker{library: r, name: "P-384", funcs: []string{suiteB + "ops::p384::p384_point_mul_base_impl", suiteB + "ops::p384::p384_scalar_inv_to_mont", "p384_point_mul"}},
@@ -354,6 +366,13 @@ func namedCookie(target int, keyArg, preset uint64) uint64 {
 	}
 	if namedTargets[target].pointMul {
 		c |= pointMulBit
+	}
+	if set := namedTargets[target].set; set != "" {
+		c |= setPtrBit
+		if namedTargets[target].setValue {
+			c = c&^setPtrBit | setValueBit
+		}
+		c |= uint64(setMarkers[set]) << presetBit
 	}
 	return c
 }

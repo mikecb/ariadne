@@ -28,6 +28,7 @@ var sharedLibs = []struct{ prefix, name string }{
 	{"libwolfssl.so", "wolfssl"},
 	{"libmbedtls.so", "mbedtls"}, {"libmbedcrypto.so", "mbedtls"},
 	{"libnettle.so", "nettle"},
+	{"libleancrypto", "leancrypto"},
 	{"libbotan", "botan"},
 	{"libs2n.so", "s2n"},
 	{"libjvm.so", "jvm"},

@@ -89,8 +89,9 @@ type Options struct {
 	NoRust bool
 	// NoBoringSSL leaves BoringSSL linked into programs unprobed.
 	NoBoringSSL bool
-	// NoNettle leaves Nettle, GnuTLS's public-key library, unprobed.
-	NoNettle bool
+	// NoGnuTLS leaves GnuTLS's public-key libraries unprobed: Nettle, and
+	// leancrypto for its post-quantum algorithms.
+	NoGnuTLS bool
 	// NoNSS leaves NSS unprobed.
 	NoNSS bool
 }
@@ -190,13 +191,13 @@ func (m *Manager) library(path string) library {
 	if l.flavor == flavorNSS && m.opts.NoNSS {
 		l = library{}
 	}
-	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoNettle) {
+	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS) {
 		l = l.without(func(library string) bool {
 			switch library {
 			case "boringssl":
 				return m.opts.NoBoringSSL
-			case "nettle":
-				return m.opts.NoNettle
+			case "nettle", "leancrypto":
+				return m.opts.NoGnuTLS
 			}
 			return m.opts.NoRust
 		})
@@ -480,8 +481,8 @@ func (e unsupportedError) Error() string {
 // attach finds libcrypto in a process and probes it for that process only.
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
-	// Candidates: mapped libcrypto, Nettle's libhogweed and NSS's libnss3,
-	// then the executable itself (static link).
+	// Candidates: mapped libcrypto, Nettle's libhogweed, leancrypto and
+	// NSS's libnss3, then the executable itself (static link).
 	type candidate struct{ path, mapped string }
 	var candidates []candidate
 	mapped := ""
@@ -498,7 +499,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			if crypto && mapped != "" {
 				continue // one libcrypto
 			}
-			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libnss3.so") {
+			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") {
 				seen[fields[5]] = true
 				// Through the process's own root, so container copies resolve.
 				candidates = append(candidates, candidate{filepath.Join(root, "root", fields[5]), fields[5]})

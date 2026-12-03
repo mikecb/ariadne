@@ -212,8 +212,8 @@ type LibraryOp struct {
 	// Layout is the struct layout family the probes used for OpenSSL ("1.1",
 	// "3" or "4"), the Go version for a Go program, the JDK version for a
 	// JVM, and for a Rust program the version of the crate that built the
-	// library (aws-lc-sys or ring), libhogweed's for Nettle and NSS's for
-	// NSS.
+	// library (aws-lc-sys or ring), libhogweed's for Nettle, and
+	// leancrypto's and NSS's own.
 	Layout string `json:"layout"`
 	// Provider is the Java security provider that supplied the algorithm,
 	// e.g. "SunEC" or "BC".

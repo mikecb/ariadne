@@ -236,3 +236,88 @@ func TestNSSProbes(t *testing.T) {
 	}
 	compareCounts(t, got, want, true)
 }
+
+// TestLeancryptoSets checks how a leancrypto parameter set, as the kernel
+// side reads it, completes an algorithm.
+func TestLeancryptoSets(t *testing.T) {
+	found := map[string]bool{}
+	for i, tg := range namedTargets {
+		if tg.library != "leancrypto" || tg.set == "" {
+			continue
+		}
+		for _, f := range tg.funcs {
+			name, arg, _ := strings.Cut(f, ":")
+			if arg == "" {
+				t.Errorf("%s: no argument for the parameter set", name)
+			}
+			found[name] = true
+		}
+		c := namedCookie(i, 1, 0)
+		base := c >> presetBit
+		if c&(setPtrBit|setValueBit) == 0 || (c&setValueBit != 0) != tg.setValue || base == 0 {
+			t.Errorf("%s: cookie %#x", tg.funcs[0], c)
+		}
+		// The kernel side: the marker is the base plus the set, less one.
+		names := map[string][]string{"ML-KEM": {"1024", "768", "512"}, "ML-DSA": {"87", "65", "44"}}[tg.set]
+		for set, n := range names {
+			nid := int32(i) | int32(base+uint64(set))<<16
+			if _, alg, _, _, _ := namedAlgorithm(nid); alg != tg.set+"-"+n {
+				t.Errorf("%s, set %d: %q", tg.funcs[0], set+1, alg)
+			}
+		}
+		// An unknown set: the kernel side leaves the marker at 0.
+		if _, alg, _, _, _ := namedAlgorithm(int32(i)); alg != tg.set {
+			t.Errorf("%s, no set: %q", tg.funcs[0], alg)
+		}
+	}
+	for _, f := range []string{"lc_kyber_keypair", "lc_kyber_enc", "lc_kyber_dec", "lc_dilithium_keypair_from_seed", "lc_dilithium_sign", "lc_dilithium_verify"} {
+		if !found[f] {
+			t.Errorf("%s, which GnuTLS calls, is not a target", f)
+		}
+	}
+	for _, alg := range []string{"ML-KEM", "ML-KEM-768", "ML-DSA-65"} {
+		if _, q := classify(opSign, alg); q != "pq" {
+			t.Errorf("%s classified %q", alg, q)
+		}
+	}
+}
+
+// TestLeancryptoProbes runs a program that uses leancrypto as GnuTLS does
+// and compares the counts. ARIADNE_LEANCRYPTO names an installation, as
+// scripts/build-leancrypto.sh leaves one in DIR/install.
+func TestLeancryptoProbes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	dir := os.Getenv("ARIADNE_LEANCRYPTO")
+	if dir == "" {
+		t.Skip("set ARIADNE_LEANCRYPTO to a leancrypto installation (scripts/build-leancrypto.sh)")
+	}
+	lib := filepath.Join(dir, "lib")
+	bin := filepath.Join(t.TempDir(), "lc")
+	if out, err := exec.Command("cc", "-O2", "-I", filepath.Join(dir, "include"), "-I", filepath.Join(dir, "include", "leancrypto"),
+		"testdata/leancrypto/lc.c", "-L", lib, "-Wl,-rpath,"+lib, "-lleancrypto", "-o", bin).CombinedOutput(); err != nil {
+		t.Fatalf("cc: %v\n%s", err, out)
+	}
+	matches, _ := filepath.Glob(filepath.Join(lib, "libleancrypto.so.*.*.*"))
+	if len(matches) == 0 {
+		t.Fatalf("no libleancrypto.so in %s", lib)
+	}
+	if l := detect(matches[0]); l.flavor != flavorNamed || !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(l.versions["leancrypto"]) {
+		t.Fatalf("%s not recognised: flavor %d, versions %v", matches[0], l.flavor, l.versions)
+	}
+	got := map[string]uint64{}
+	for _, o := range runProbed(t, bin) {
+		if o.Library != "leancrypto" || o.Layout == "" || o.Untimed || o.MeanMicros <= 0 || o.Quantum != "pq" {
+			t.Errorf("record: %+v", o)
+		}
+		got[o.Op+" "+o.Algorithm] = o.Count
+	}
+	compareCounts(t, got, map[string]uint64{
+		"keygen ML-KEM-768": 1, "encapsulate ML-KEM-768": 2, "decapsulate ML-KEM-768": 2,
+		"keygen ML-KEM-1024": 1, "encapsulate ML-KEM-1024": 1, "decapsulate ML-KEM-1024": 1,
+		// Generic, then per set.
+		"keygen ML-DSA-65": 1 + 1, "sign ML-DSA-65": 3 + 2, "verify ML-DSA-65": 3 + 2,
+		"keygen ML-DSA-44": 1, "sign ML-DSA-44": 1, "verify ML-DSA-44": 1,
+	}, false)
+}
