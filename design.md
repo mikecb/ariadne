@@ -358,7 +358,14 @@ budget and BPF programs. It is on wherever those probes are.
 - **Detection.** An executable with Go build information. Function addresses
   come from `.gopclntab`, which survives stripping, joined with the ELF
   symbol table, because Go 1.20 and 1.21 abbreviate generic instantiations
-  in the former.
+  in the former. The table counts addresses from where Go's code starts,
+  which is the start of `.text` only when Go linked the program. An
+  external linker, used for cgo programs, can put C code first; that is
+  the case for k3s, whose API server the probes crashed in the first CI run
+  of the Kubernetes DaemonSet (§11), every probe landing 256 bytes early,
+  inside other functions. The start is now read from the table's header or,
+  where that is left for a relocation to fill, from the runtime's module
+  record, which points at the table.
 - **What is probed.** One function per operation and algorithm, listed
   newest name first, since `crypto/*` was reorganised in 1.22 and again in
   1.24 (`crypto/internal/fips140`). Where the exported function is a thin
@@ -371,11 +378,14 @@ budget and BPF programs. It is on wherever those probes are.
 - **After the stack check.** A Go function that needs more stack calls the
   runtime and then starts again from its first instruction, which would
   count that call twice. The probe is placed on the instruction after the
-  prologue's stack check, recognised on amd64 and arm64; a function whose
-  prologue is not recognised is probed at its entry.
+  prologue's stack check, recognised on amd64 and arm64. A function whose
+  prologue is not recognised is not probed, and a program where fewer than
+  half are recognised is not probed at all: its addresses are wrong, and a
+  probe inside an instruction crashes the program.
 - **Checked** against a program doing a known number of each operation,
-  built by Go 1.20, 1.21, 1.22, 1.23, 1.24, 1.25 and 1.26 and by the current
-  toolchain stripped: the counts are exact. CI runs three of the older ones.
+  built by Go 1.20, 1.21, 1.22, 1.23, 1.24, 1.25 and 1.26, by the current
+  toolchain stripped, and by it with cgo's external linker and stripped:
+  the counts are exact. CI runs three of the older ones.
 - **Limits.** A call inlined in a build this was not tried on is missed, so
   counts are a lower bound. No latency, no symmetric ciphers or digests, no
   key sizes. `golang.org/x/crypto` and other modules are not probed. In a

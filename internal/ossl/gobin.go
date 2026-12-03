@@ -128,7 +128,7 @@ func goFunctions(f *elf.File) map[string]uint64 {
 	out := map[string]uint64{}
 	if pcln, text := f.Section(".gopclntab"), f.Section(".text"); pcln != nil && text != nil {
 		if data, err := pcln.Data(); err == nil {
-			if tab, err := gosym.NewTable(nil, gosym.NewLineTable(data, text.Addr)); err == nil {
+			if tab, err := gosym.NewTable(nil, gosym.NewLineTable(data, goTextStart(f, data, text.Addr))); err == nil {
 				for _, fn := range tab.Funcs {
 					out[fn.Name] = fn.Entry
 				}
@@ -146,6 +146,75 @@ func goFunctions(f *elf.File) map[string]uint64 {
 	return out
 }
 
+// goTextStart returns the address the runtime's table counts function
+// addresses from: where Go's own code starts. That is the start of .text
+// only when Go linked the program itself. An external linker, used for cgo
+// programs such as k3s, can put C code first, and addresses counted from
+// .text then land inside other functions, where a probe crashes the
+// program. Since Go 1.18 the table's header records the start, but it may be
+// left for a relocation to fill, and read 0 from the file. The runtime's
+// module record also holds it, and points at the table, so it is found by
+// that pointer.
+func goTextStart(f *elf.File, pcln []byte, text uint64) uint64 {
+	if len(pcln) < 8 {
+		return text
+	}
+	switch f.ByteOrder.Uint32(pcln) {
+	case 0xfffffff0, 0xfffffff1: // Go 1.18 and 1.20 onwards
+	default:
+		return text // older tables hold whole addresses
+	}
+	ptr := int(pcln[7])
+	if ptr != 8 && ptr != 4 {
+		return text
+	}
+	word := func(b []byte) uint64 {
+		if ptr == 8 {
+			return f.ByteOrder.Uint64(b)
+		}
+		return uint64(f.ByteOrder.Uint32(b))
+	}
+	executable := func(addr uint64) bool {
+		for _, p := range f.Progs {
+			if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
+				return true
+			}
+		}
+		return false
+	}
+	if at := 8 + 2*ptr; len(pcln) >= at+ptr {
+		if start := word(pcln[at:]); start != 0 && executable(start) {
+			return start
+		}
+	}
+	// The module record begins with a pointer to the table, then six slices
+	// (three words each), findfunctab, minpc, maxpc and text. It is in
+	// .noptrdata, or since Go 1.26 a section of its own, .go.module.
+	tab := f.Section(".gopclntab")
+	if tab == nil {
+		return text
+	}
+	for _, sec := range f.Sections {
+		if sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_WRITE == 0 {
+			continue
+		}
+		data, err := sec.Data()
+		if err != nil {
+			continue
+		}
+		for i := 0; i+23*ptr <= len(data); i += ptr {
+			if word(data[i:]) != tab.Addr {
+				continue
+			}
+			minpc, start := word(data[i+20*ptr:]), word(data[i+22*ptr:])
+			if start != 0 && start == minpc && executable(start) {
+				return start
+			}
+		}
+	}
+	return text
+}
+
 // detectGo describes a Go executable's crypto functions, or returns a zero
 // library for anything else.
 func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool)) (lib library) {
@@ -160,6 +229,7 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 	}
 	sort.Strings(names)
 	families, taken := map[string]bool{}, map[uint64]bool{}
+	candidates := 0
 	for _, fallbacks := range []bool{false, true} {
 		for i, t := range goTargets {
 			if (t.fallback != "") != fallbacks || (fallbacks && families[t.fallback]) {
@@ -174,7 +244,15 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 					// One function can go by two spellings of its name.
 					if off, ok := offset(funcs[name]); ok && !taken[off] {
 						taken[off] = true
-						off += pastStackCheck(f, off)
+						candidates++
+						// A probe goes only where a Go function's
+						// prologue is: one placed inside an instruction
+						// would crash the program.
+						past := pastStackCheck(f, off)
+						if past == 0 {
+							continue
+						}
+						off += past
 						lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, goCookie(i))
 						found = true
 					}
@@ -188,7 +266,10 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 			}
 		}
 	}
-	if len(lib.offsets) == 0 {
+	// Bytes inside a function can look like a prologue by chance. Where most
+	// addresses show none, they are wrong, and so may be the rest: the
+	// program is not probed.
+	if len(lib.offsets) == 0 || len(lib.offsets)*2 < candidates {
 		return library{}
 	}
 	lib.flavor, lib.version = flavorGo, info.GoVersion
@@ -215,8 +296,8 @@ func goMatch(name, want string) bool {
 // and then starts again from its first instruction. A probe on that first
 // instruction would count such a call twice, and a goroutine's first calls
 // are exactly where stacks grow. So the probe goes after the check. Where the
-// prologue is not one of the forms known here, 0 is returned and the entry is
-// probed: that call may then be counted twice.
+// prologue is not one of the forms known here, 0 is returned and the
+// function is not probed: the address may not be a function's start at all.
 func pastStackCheck(f *elf.File, off uint64) uint64 {
 	var b [32]byte
 	n := 0
