@@ -6,6 +6,9 @@
 set -euo pipefail
 cluster=${KIND_CLUSTER:-kind}
 cd "$(dirname "$0")/.."
+# The agent's log so far. Read whole before searching it: with pipefail, grep
+# -q or head ending a pipe early would fail it.
+logs() { kubectl -n ariadne logs ds/ariadne 2>/dev/null || true; }
 fail() {
 	echo "FAIL: $*" >&2
 	kubectl -n ariadne get pods -o wide >&2 || true
@@ -25,11 +28,11 @@ kind load docker-image ariadne:dev ariadne-tls-test:dev --name "$cluster"
 kubectl apply -f deploy/kubernetes/ariadne.yaml
 kubectl -n ariadne rollout status ds/ariadne --timeout=180s || fail "the DaemonSet did not start"
 for _ in $(seq 30); do
-	kubectl -n ariadne logs ds/ariadne 2>/dev/null | grep -q capturing && break
+	grep -q capturing <<<"$(logs)" && break
 	sleep 1
 done
-kubectl -n ariadne logs ds/ariadne | grep -v '^{' || true
-kubectl -n ariadne logs ds/ariadne | grep -q 'naming workloads by Kubernetes pod' || fail "the agent did not find the API server"
+grep -v '^{' <<<"$(logs)" || true
+grep -q 'naming workloads by Kubernetes pod' <<<"$(logs)" || fail "the agent did not find the API server"
 
 kubectl apply -f - <<'YAML'
 apiVersion: v1
@@ -64,7 +67,7 @@ YAML
 kubectl -n demo rollout status deploy/tls --timeout=180s || fail "the test workload did not start"
 
 for _ in $(seq 60); do
-	line=$(kubectl -n ariadne logs ds/ariadne | grep '"type":"handshake"' | grep '"namespace":"demo"' | head -1) || true
+	line=$(logs | grep '"type":"handshake"' | grep -m1 '"namespace":"demo"') || true
 	[ -n "$line" ] && break
 	sleep 2
 done
