@@ -143,10 +143,10 @@ func classify(op uint32, alg string) (label, quantum string) {
 		return "mac", ""
 	case strings.Contains(u, "MLKEM") && u != "MLKEM": // X25519MLKEM768, SecP256r1MLKEM768, ...
 		return label, "pq-hybrid"
-	case strings.HasPrefix(u, "ML-KEM"), strings.HasPrefix(u, "ML-DSA"), strings.HasPrefix(u, "SLH-DSA"):
+	case strings.HasPrefix(u, "ML-KEM"), strings.HasPrefix(u, "ML-DSA"), strings.HasPrefix(u, "SLH-DSA"), strings.HasPrefix(u, "KYBER"):
 		return label, "pq"
 	case strings.HasPrefix(u, "RSA"), strings.HasPrefix(u, "ECDSA"), strings.HasPrefix(u, "ECDH"), u == "EC", strings.HasPrefix(u, "EC-"), u == "DH", u == "DHX", u == "DSA", u == "SM2",
-		u == "X25519", u == "X448", u == "ED25519", u == "ED448":
+		u == "EDDSA", u == "X25519", u == "X448", u == "ED25519", u == "ED448":
 		return label, "vulnerable"
 	}
 	return label, ""

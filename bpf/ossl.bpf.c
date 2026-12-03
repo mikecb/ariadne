@@ -14,7 +14,8 @@
 // ciphertext argument. The only data read from the process is the
 // algorithm's name (OpenSSL 3) or numeric ID (OpenSSL 1.1), found through
 // the context pointer, and, for AWS-LC's elliptic-curve functions, the
-// address of the curve a key is on.
+// address of the curve a key is on (AWS-LC, BoringSSL and Nettle), and for
+// NSS, a key's type and a public key's curve.
 #include <linux/bpf.h>
 #include <linux/types.h>
 #include "ptregs.h"
@@ -52,9 +53,29 @@
  * function's name, such as the curve in a generic Rust function's type
  * arguments. With bit 43 set the call is counted on entry and not timed,
  * for a function that is only part of an operation.
+ *
+ * Flavor 18 is an NSS PK11_* function, timed like an OpenSSL call. Its
+ * arguments say the algorithm through NSS's public, ABI-stable structures:
+ *   bits  8-11  the argument that is a PKCS#11 mechanism number
+ *   bits 12-15  the argument that is a key; its KeyType is read
+ *   bits 24-27  another argument to read, as bits 28-31 say:
+ *               1  a SECKEYPublicKey: its KeyType, and for an EC key the
+ *                  curve's DER-encoded OID, for a Kyber key its parameters
+ *               2  a SECItem of DER-encoded EC parameters (key generation)
+ *               3  a SECItem, of which only the length is wanted
+ * The mechanism becomes the record's nid; the rest goes into its name:
+ *   [0] the key's KeyType, [1] the public key's, [2-3] Kyber parameters or
+ *   a length, [4] the OID's length, [5..] the OID.
  */
 #define FLAVOR_GO 16
 #define FLAVOR_NAMED 17
+#define FLAVOR_NSS 18
+#define NSS_EC_KEY 6
+#define NSS_KYBER_KEY 9
+#define CKM_EC_KEY_PAIR_GEN 0x1040
+#define CKM_EC_EDWARDS_KEY_PAIR_GEN 0x1055
+#define CKM_EC_MONTGOMERY_KEY_PAIR_GEN 0x1056
+#define OID_MAX 24
 #define EVP_PKEY_OP_KEYGEN 4
 #define OP_CALIBRATE 255
 
@@ -133,6 +154,85 @@ static __always_inline void count_hit(__u32 tgid)
 	}
 }
 
+/* What an NSS function's arguments say about the algorithm; see flavor 18.
+ * Every read is of a structure in NSS's public interface. */
+/* The arguments, read from the registers at constant offsets, and one of
+ * them chosen by number (1 to 6, or 0 for none) with branches: older
+ * verifiers refuse a stack array indexed by a value from the cookie more
+ * than once in a program, and any verifier refuses a register read at an
+ * offset from it. */
+struct regs {
+	__u64 a[6];
+};
+
+static __always_inline __u64 nth_arg(const struct regs *r, __u32 i)
+{
+	__u64 v = 0;
+	if (i == 1) v = r->a[0];
+	if (i == 2) v = r->a[1];
+	if (i == 3) v = r->a[2];
+	if (i == 4) v = r->a[3];
+	if (i == 5) v = r->a[4];
+	if (i == 6) v = r->a[5];
+	return v;
+}
+
+static __always_inline void nss_args(struct call *n, __u64 cookie, struct pt_regs *ctx)
+{
+	__u32 mech_arg = (cookie >> 8) & 7, key_arg = (cookie >> 12) & 7;
+	__u32 param_arg = (cookie >> 24) & 7, mode = (cookie >> 28) & 0xf;
+	struct regs r = { { PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
+			    PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx) } };
+	if (mech_arg)
+		n->nid = (__s32)nth_arg(&r, mech_arg);
+	void *key = (void *)nth_arg(&r, key_arg);
+	if (key) {
+		__u32 t = 0;
+		bpf_probe_read_user(&t, sizeof(t), key + 8);
+		n->name[0] = t;
+	}
+	void *p = (void *)nth_arg(&r, param_arg);
+	if (!p)
+		return;
+	__u64 data = 0;
+	__u32 len = 0;
+	if (mode == 1) {
+		/* SECKEYPublicKey: arena, keyType, slot, handle, then the
+		 * union: for EC, a SECItem of DER parameters; for Kyber, its
+		 * parameter set. */
+		__u32 t = 0;
+		bpf_probe_read_user(&t, sizeof(t), p + 8);
+		n->name[1] = t;
+		if (t == NSS_EC_KEY) {
+			bpf_probe_read_user(&data, sizeof(data), p + 40);
+			bpf_probe_read_user(&len, sizeof(len), p + 48);
+		} else if (t == NSS_KYBER_KEY) {
+			__u32 params = 0;
+			bpf_probe_read_user(&params, sizeof(params), p + 32);
+			n->name[2] = params & 0xff;
+			n->name[3] = (params >> 8) & 0xff;
+		}
+	} else if (mode == 2) {
+		/* Only an EC key generation's parameters are a SECItem. */
+		if (n->nid == CKM_EC_KEY_PAIR_GEN || n->nid == CKM_EC_EDWARDS_KEY_PAIR_GEN || n->nid == CKM_EC_MONTGOMERY_KEY_PAIR_GEN) {
+			bpf_probe_read_user(&data, sizeof(data), p + 8);
+			bpf_probe_read_user(&len, sizeof(len), p + 16);
+		}
+	} else if (mode == 3) {
+		__u32 l = 0;
+		bpf_probe_read_user(&l, sizeof(l), p + 16);
+		n->name[2] = l & 0xff;
+		n->name[3] = (l >> 8) & 0xff;
+	}
+	len &= 31;
+	if (len > OID_MAX)
+		len = OID_MAX;
+	if (data && len) {
+		n->name[4] = len;
+		bpf_probe_read_user(&n->name[5], len, (void *)data);
+	}
+}
+
 static __always_inline int entry(struct pt_regs *ctx)
 {
 	__u64 cookie = bpf_get_attach_cookie(ctx);
@@ -195,6 +295,11 @@ static __always_inline int entry(struct pt_regs *ctx)
 
 	struct call n = { .start_ns = now, .depth = 1, .op = op };
 	n.flavor = (cookie >> 16) & 0xff;
+	if (n.flavor == FLAVOR_NSS) {
+		nss_args(&n, cookie, ctx);
+		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+		return 0;
+	}
 	if (n.flavor == FLAVOR_NAMED) {
 		n.nid = (cookie >> 24) & 0xffff;
 		n.mark = cookie >> 48;

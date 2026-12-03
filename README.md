@@ -214,6 +214,49 @@ Checked with BoringSSL at commit 1008a51 (December 2026), built by
 operation gives exact counts, and so do TLS 1.3 handshakes between a
 BoringSSL client and server over X25519MLKEM768, P-256 and X25519.
 
+### GnuTLS and NSS
+
+Where probes are on they also cover GnuTLS and NSS, as the shared
+libraries distributions ship (`--gnutls-probes=false` and
+`--nss-probes=false` leave them out). Their exported functions are
+probed, so unlike Rust programs and BoringSSL they are covered even
+stripped. Operations are counted and timed, at about two probe hits each.
+
+GnuTLS does its public-key arithmetic with Nettle, and the probes are on
+Nettle's `libhogweed`: `nettle_ecdsa_sign`, `nettle_rsa_pss_sha256_sign_digest_tr`,
+`nettle_curve25519_mul` and the rest, each of which names its operation.
+Operations are reported with library `nettle` and the version of
+`libhogweed` (6.8 is Nettle 3.9), and also count programs that use Nettle
+without GnuTLS. The curve of an ECDSA or ECDH operation comes from the
+key's pointer to one of Nettle's curves.
+
+NSS does its arithmetic in a library that exports nothing to probe, so the
+probes are on its PK11 interface in `libnss3.so` (`PK11_SignWithMechanism`,
+`PK11_PubDeriveWithKDF`, `PK11_GenerateKeyPair`, `PK11_Encapsulate`, ...),
+which NSS's own TLS and every NSS application go through. The algorithm
+comes from the PKCS#11 mechanism the call names or the type of the key it
+is given, and the curve from the public key or the key generation's
+parameters. These are NSS's public structures, which keep their layout
+across releases. Operations are reported with library `nss` and NSS's
+version.
+
+What it cannot do:
+
+- GnuTLS's ML-KEM and ML-DSA (done by leancrypto, where GnuTLS is built
+  with it) and its GOST algorithms are not probed.
+- In NSS, a signature names no curve (the private key does not carry it in
+  a public structure): `sign ECDSA`, where the verification is
+  `verify ECDSA-P-256`. NSS 3.98's Kyber is reported as `KYBER768`;
+  later parameter sets as `ML-KEM`, and a decapsulation, whose key does not
+  say, by its ciphertext's size.
+- A program that links either library statically is not probed.
+
+Checked in CI with the Nettle and NSS of Ubuntu 22.04 and 24.04 (Nettle
+3.9.1 and NSS 3.98 on 24.04), on x86_64 and ARM64: a C program doing a
+known number of each operation gives exact counts with Nettle, and at least
+those counts with NSS. GnuTLS and NSS TLS handshakes have not been checked
+end to end.
+
 ### Java
 
 ```

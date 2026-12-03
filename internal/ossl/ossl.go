@@ -89,6 +89,10 @@ type Options struct {
 	NoRust bool
 	// NoBoringSSL leaves BoringSSL linked into programs unprobed.
 	NoBoringSSL bool
+	// NoNettle leaves Nettle, GnuTLS's public-key library, unprobed.
+	NoNettle bool
+	// NoNSS leaves NSS unprobed.
+	NoNSS bool
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -183,9 +187,18 @@ func (m *Manager) library(path string) library {
 	if l.flavor == flavorGo && m.opts.NoGo {
 		l = library{}
 	}
-	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL) {
+	if l.flavor == flavorNSS && m.opts.NoNSS {
+		l = library{}
+	}
+	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoNettle) {
 		l = l.without(func(library string) bool {
-			return library == "boringssl" && m.opts.NoBoringSSL || library != "boringssl" && m.opts.NoRust
+			switch library {
+			case "boringssl":
+				return m.opts.NoBoringSSL
+			case "nettle":
+				return m.opts.NoNettle
+			}
+			return m.opts.NoRust
 		})
 	}
 	if m.libs == nil {
@@ -467,26 +480,41 @@ func (e unsupportedError) Error() string {
 // attach finds libcrypto in a process and probes it for that process only.
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
-	// Candidates: mapped libcrypto, then the executable itself (static link).
-	var candidates []string
+	// Candidates: mapped libcrypto, Nettle's libhogweed and NSS's libnss3,
+	// then the executable itself (static link).
+	type candidate struct{ path, mapped string }
+	var candidates []candidate
 	mapped := ""
 	if f, err := os.Open(filepath.Join(root, "maps")); err == nil {
+		seen := map[string]bool{}
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			fields := strings.Fields(sc.Text())
-			if len(fields) >= 6 && strings.HasPrefix(filepath.Base(fields[5]), "libcrypto.so") {
+			if len(fields) < 6 || seen[fields[5]] {
+				continue
+			}
+			base := filepath.Base(fields[5])
+			crypto := strings.HasPrefix(base, "libcrypto.so")
+			if crypto && mapped != "" {
+				continue // one libcrypto
+			}
+			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libnss3.so") {
+				seen[fields[5]] = true
 				// Through the process's own root, so container copies resolve.
-				candidates = append(candidates, filepath.Join(root, "root", fields[5]))
-				mapped = fields[5]
-				break
+				candidates = append(candidates, candidate{filepath.Join(root, "root", fields[5]), fields[5]})
+				if crypto {
+					mapped = fields[5]
+				}
 			}
 		}
 		f.Close()
 	}
-	candidates = append(candidates, filepath.Join(root, "exe"))
-	// A process can have both: a Go program that also loads libcrypto.
+	candidates = append(candidates, candidate{path: filepath.Join(root, "exe")})
+	// A process can have several: a Go program that also loads libcrypto,
+	// or a program using GnuTLS whose libraries load OpenSSL too.
 	p := &proc{workload: w}
-	for _, path := range candidates {
+	for _, c := range candidates {
+		path := c.path
 		lib := m.library(path)
 		if lib.flavor == 0 || len(lib.offsets) == 0 {
 			continue
@@ -503,11 +531,24 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 		if lib.flavor == flavorGo {
 			m.goVer[pid] = lib.version
 		}
+		if lib.flavor == flavorNamed || lib.flavor == flavorNSS {
+			if m.namedVer[pid] == nil {
+				m.namedVer[pid] = map[string]string{}
+			}
+			for l, v := range lib.versions {
+				m.namedVer[pid][l] = v
+			}
+		}
 		if lib.flavor == flavorNamed {
-			m.namedVer[pid] = lib.versions
-			// Without these the curve of an AWS-LC key is not known,
-			// and its operations are reported without one.
-			if bias, ok := loadBias(m.opts.Proc, pid, lib.entry); ok {
+			// Without these the curve of a key is not known, and its
+			// operations are reported without one.
+			bias, ok := uint64(0), false
+			if lib.shared {
+				bias, ok = sharedBias(m.opts.Proc, pid, c.mapped, lib.base)
+			} else {
+				bias, ok = loadBias(m.opts.Proc, pid, lib.entry)
+			}
+			if ok {
 				for addr, mark := range lib.objects {
 					k := osslGroupKey{Tgid: uint32(pid), Addr: addr + bias}
 					if m.objs.Groups.Put(k, mark) == nil {
@@ -629,10 +670,14 @@ type library struct {
 	// with the file's entry point to tell where a process has loaded it.
 	objects map[uint64]uint32
 	entry   uint64
+	// shared: the file is a shared library, and where a process has loaded
+	// it is told by its first mapping, which holds the address base.
+	shared bool
+	base   uint64
 }
 
 func detectFlavor(path string) int {
-	if f := detect(path).flavor; f != flavorGo && f != flavorNamed {
+	if f := detect(path).flavor; f != flavorGo && f != flavorNamed && f != flavorNSS {
 		return f
 	}
 	return 0
@@ -665,6 +710,9 @@ func detect(path string) (lib library) {
 				}
 			}
 			return 0, false
+		}
+		if lib = detectShared(f, path, offset); lib.flavor != 0 {
+			return lib
 		}
 		if lib = detectGo(path, f, offset); lib.flavor == 0 {
 			lib = detectNamed(f, offset)
@@ -795,6 +843,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			}
 			op, q := classify(nop, alg)
 			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg}, q
+		} else if k.Flavor == flavorNSS {
+			alg := nssAlgorithm(k.Op, uint32(k.Nid), k.Name)
+			op, q := classify(k.Op, alg)
+			mk, quantum = key{w.Name(), "nss", m.namedVer[int(k.Tgid)]["nss"], op, alg}, q
 		} else if k.Flavor == flavorGo {
 			if k.Nid < 0 || int(k.Nid) >= len(goTargets) {
 				continue

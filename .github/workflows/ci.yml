@@ -35,12 +35,15 @@ jobs:
         run: cargo build --release --locked --manifest-path internal/ossl/testdata/rustcrypto/Cargo.toml --target-dir "$RUNNER_TEMP/rust"
       - name: Build BoringSSL
         run: scripts/build-boringssl.sh "$RUNNER_TEMP/boringssl"
+      - name: Nettle and NSS headers, for the GnuTLS and NSS probe tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nettle-dev libnss3-dev pkg-config
       - name: Tests that load eBPF programs (root)
         # The Go probes are also checked against programs built by older
         # toolchains, the Rust ones against the programs built above, the
-        # BoringSSL ones against a C program linked with it, and the Java
-        # recording against each JDK on the runner. A test that cannot load
-        # its probes fails here, where elsewhere it is skipped.
+        # BoringSSL ones against a C program linked with it, the GnuTLS and
+        # NSS ones against C programs using the runner's Nettle and NSS, and
+        # the Java recording against each JDK on the runner. A test that
+        # cannot load its probes fails here, where elsewhere it is skipped.
         run: >-
           sudo env "PATH=$PATH" ARIADNE_REQUIRE_PROBES=1 "ARIADNE_RUST_BIN=$RUNNER_TEMP/rust/release"
           "ARIADNE_BORINGSSL=$RUNNER_TEMP/boringssl"
