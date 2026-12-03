@@ -30,10 +30,18 @@ jobs:
         run: make build
       - name: What this runner supports
         run: sudo bin/ariadne doctor
+      - name: Build the Rust test programs
+        # As the runner's user: cargo is not set up for root.
+        run: cargo build --release --locked --manifest-path internal/ossl/testdata/rustcrypto/Cargo.toml --target-dir "$RUNNER_TEMP/rust"
       - name: Tests that load eBPF programs (root)
         # The Go probes are also checked against programs built by older
-        # toolchains, and the Java recording against each JDK on the runner.
-        run: sudo env "PATH=$PATH" "ARIADNE_GO_VERSIONS=go1.20.14 go1.22.12 go1.24.13" go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/ ./internal/jvm/
+        # toolchains, the Rust ones against the programs built above, and
+        # the Java recording against each JDK on the runner. A test that
+        # cannot load its probes fails here, where elsewhere it is skipped.
+        run: >-
+          sudo env "PATH=$PATH" ARIADNE_REQUIRE_PROBES=1 "ARIADNE_RUST_BIN=$RUNNER_TEMP/rust/release"
+          "ARIADNE_GO_VERSIONS=go1.20.14 go1.22.12 go1.24.13"
+          go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/ ./internal/jvm/
 
   distro-openssl:
     # The OpenSSL probes read private struct fields, so they are run against

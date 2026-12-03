@@ -145,7 +145,7 @@ func classify(op uint32, alg string) (label, quantum string) {
 		return label, "pq-hybrid"
 	case strings.HasPrefix(u, "ML-KEM"), strings.HasPrefix(u, "ML-DSA"), strings.HasPrefix(u, "SLH-DSA"):
 		return label, "pq"
-	case strings.HasPrefix(u, "RSA"), strings.HasPrefix(u, "ECDSA"), strings.HasPrefix(u, "ECDH"), u == "EC", u == "DH", u == "DHX", u == "DSA", u == "SM2",
+	case strings.HasPrefix(u, "RSA"), strings.HasPrefix(u, "ECDSA"), strings.HasPrefix(u, "ECDH"), u == "EC", strings.HasPrefix(u, "EC-"), u == "DH", u == "DHX", u == "DSA", u == "SM2",
 		u == "X25519", u == "X448", u == "ED25519", u == "ED448":
 		return label, "vulnerable"
 	}

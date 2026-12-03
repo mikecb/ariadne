@@ -57,10 +57,10 @@ var FieldDocs = map[string][][2]string{
 	},
 	"library-op": {
 		{"workload", "systemd service, container or executable"},
-		{"library", "openssl, go or java"},
+		{"library", "openssl, go, java, or from Rust programs aws-lc or ring"},
 		{"provider", "from a JVM, the security provider that supplied the algorithm, e.g. SunEC or BC"},
 		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac; from a JVM, where what is seen is a request for an algorithm, also signature, kem, cipher, digest"},
-		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768; from Go programs also ECDSA-P-256, ECDH-P-384, ML-KEM-768"},
+		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768; from Go and Rust programs also ECDSA-P-256, ECDH-P-384, EC-P-256 (a key generated for either), ML-KEM-768"},
 		{"quantum", "vulnerable, pq-hybrid or pq"},
 	},
 }

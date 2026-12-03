@@ -91,3 +91,14 @@ func TestScanLive(t *testing.T) {
 	}
 	t.Error("the test process was not reported")
 }
+
+func TestCratesIn(t *testing.T) {
+	data := []byte("x\x00/root/.cargo/registry/src/index.crates.io-6f17d22bba15001f/ring-0.17.14/src/ec/suite_b.rs\x00" +
+		"/cargo/registry/src/x/rustls-0.23.47/src/client/hs.rs\x00/x/ml-kem-0.3.0-pre.2/src/kem.rs\x00" +
+		// Not these: another crate whose name ends the same way, a
+		// directory that is not a crate's source, a name with no version.
+		"/x/my-rsa-0.9.0/src/lib.rs\x00/x/p256-notes/src/a\x00/x/k256-0.13.0/README\x00/srv/ecdsa-/src/\x00")
+	if got := cratesIn(data); !slices.Equal(got, []string{"rustls", "ring", "ml-kem"}) {
+		t.Errorf("got %v", got)
+	}
+}

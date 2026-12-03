@@ -83,6 +83,8 @@ type Options struct {
 	Proc    string // default /proc
 	// NoGo leaves Go programs' own crypto unprobed.
 	NoGo bool
+	// NoRust leaves the crypto libraries in Rust programs unprobed.
+	NoRust bool
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -106,6 +108,7 @@ type Manager struct {
 	procs    map[int]*proc
 	known    map[int]inventory.Workload // every pid ever probed, for records that outlive it
 	goVer    map[int]string             // and, for Go programs, the Go version
+	namedVer map[int]map[string]string  // and, for Rust programs, each crypto library's
 	skipped  map[int]time.Time          // examined and not probed; re-examined later
 	over     map[int]bool               // removed for exceeding the budget
 	lastHits map[int]uint64
@@ -173,7 +176,7 @@ func (m *Manager) library(path string) library {
 		return l
 	}
 	l := detect(path)
-	if l.flavor == flavorGo && m.opts.NoGo {
+	if l.flavor == flavorGo && m.opts.NoGo || l.flavor == flavorNamed && m.opts.NoRust {
 		l = library{}
 	}
 	if m.libs == nil {
@@ -187,6 +190,7 @@ type proc struct {
 	workload inventory.Workload
 	library  string // the first probed file
 	links    []link.Link
+	groups   []osslGroupKey // what was put in the groups map for it
 }
 
 // Open loads the programs and measures what a probe hit costs here.
@@ -207,7 +211,7 @@ func Open(opts Options) (*Manager, error) {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
 	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
-		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}, goVer: map[int]string{}}
+		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}, goVer: map[int]string{}, namedVer: map[int]map[string]string{}}
 	m.multi = true
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
 		// Perhaps only the multi-uprobe programs are refused.
@@ -257,6 +261,9 @@ func (m *Manager) detach(pids ...int) {
 	for _, pid := range pids {
 		if p := m.procs[pid]; p != nil {
 			links = append(links, p.links...)
+			for _, k := range p.groups {
+				m.objs.Groups.Delete(k)
+			}
 			delete(m.procs, pid)
 		}
 		delete(m.lastHits, pid)
@@ -487,6 +494,19 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 		if lib.flavor == flavorGo {
 			m.goVer[pid] = lib.version
 		}
+		if lib.flavor == flavorNamed {
+			m.namedVer[pid] = lib.versions
+			// Without these the curve of an AWS-LC key is not known,
+			// and its operations are reported without one.
+			if bias, ok := loadBias(m.opts.Proc, pid, lib.entry); ok {
+				for addr, mark := range lib.objects {
+					k := osslGroupKey{Tgid: uint32(pid), Addr: addr + bias}
+					if m.objs.Groups.Put(k, mark) == nil {
+						p.groups = append(p.groups, k)
+					}
+				}
+			}
+		}
 	}
 	if len(p.links) > 0 {
 		return p, nil
@@ -512,9 +532,21 @@ func (m *Manager) probe(pid int, path string, lib library) (links []link.Link, e
 	if err != nil {
 		return nil, err
 	}
-	returns := lib.flavor != flavorGo
+	links, err = m.probeSet(ex, pid, lib.symbols, lib.offsets, lib.cookies, lib.flavor != flavorGo)
+	if err != nil || len(lib.markOffsets) == 0 {
+		return links, err
+	}
+	marks, err := m.probeSet(ex, pid, lib.markSymbols, lib.markOffsets, lib.markCookies, false)
+	if err != nil {
+		closeAll(links)
+		return nil, err
+	}
+	return append(links, marks...), nil
+}
+
+func (m *Manager) probeSet(ex *link.Executable, pid int, symbols []string, offsets, cookies []uint64, returns bool) (links []link.Link, err error) {
 	if m.multi {
-		opts := &link.UprobeMultiOptions{PID: uint32(pid), Addresses: lib.offsets, Cookies: lib.cookies}
+		opts := &link.UprobeMultiOptions{PID: uint32(pid), Addresses: offsets, Cookies: cookies}
 		entry, err := ex.UprobeMulti(nil, m.objs.OsslEntryMulti, opts)
 		if err != nil {
 			return nil, err
@@ -531,19 +563,19 @@ func (m *Manager) probe(pid int, path string, lib library) (links []link.Link, e
 		}
 		return links, nil
 	}
-	for i, off := range lib.offsets {
-		opts := &link.UprobeOptions{PID: pid, Cookie: lib.cookies[i], Address: off}
-		entry, err := ex.Uprobe(lib.symbols[i], m.objs.OsslEntry, opts)
+	for i, off := range offsets {
+		opts := &link.UprobeOptions{PID: pid, Cookie: cookies[i], Address: off}
+		entry, err := ex.Uprobe(symbols[i], m.objs.OsslEntry, opts)
 		if err != nil {
 			closeAll(links)
-			return nil, fmt.Errorf("%s: %w", lib.symbols[i], err)
+			return nil, fmt.Errorf("%s: %w", symbols[i], err)
 		}
 		links = append(links, entry)
 		if returns {
-			ret, err := ex.Uretprobe(lib.symbols[i], m.objs.OsslReturn, opts)
+			ret, err := ex.Uretprobe(symbols[i], m.objs.OsslReturn, opts)
 			if err != nil {
 				closeAll(links)
-				return nil, fmt.Errorf("%s return: %w", lib.symbols[i], err)
+				return nil, fmt.Errorf("%s return: %w", symbols[i], err)
 			}
 			links = append(links, ret)
 		}
@@ -579,10 +611,19 @@ type library struct {
 	symbols []string // the targets this file has
 	offsets []uint64 // their file offsets
 	cookies []uint64 // and attach cookies
+	// Rust executables: the version of each crypto library in it, and the
+	// marker functions, which are probed at entry only (see rustbin.go).
+	versions                 map[string]string
+	markSymbols              []string
+	markOffsets, markCookies []uint64
+	// and the variables that stand for a marker, by address in the file,
+	// with the file's entry point to tell where a process has loaded it.
+	objects map[uint64]uint32
+	entry   uint64
 }
 
 func detectFlavor(path string) int {
-	if f := detect(path).flavor; f != flavorGo {
+	if f := detect(path).flavor; f != flavorGo && f != flavorNamed {
 		return f
 	}
 	return 0
@@ -608,14 +649,18 @@ func detect(path string) (lib library) {
 		}
 	})
 	if lib.flavor == 0 {
-		return detectGo(path, f, func(addr uint64) (uint64, bool) {
+		offset := func(addr uint64) (uint64, bool) {
 			for _, p := range f.Progs {
 				if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
 					return addr - p.Vaddr + p.Off, true
 				}
 			}
 			return 0, false
-		})
+		}
+		if lib = detectGo(path, f, offset); lib.flavor == 0 {
+			lib = detectNamed(f, offset)
+		}
+		return lib
 	}
 	for _, name := range lib.symbols {
 		lib.cookies = append(lib.cookies, cookie(targetIndex[name], lib.flavor))
@@ -731,7 +776,14 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		}
 		var mk key
 		var quantum string
-		if k.Flavor == flavorGo {
+		if k.Flavor == flavorNamed {
+			library, alg, nop, ok := namedAlgorithm(k.Nid)
+			if !ok {
+				continue
+			}
+			op, q := classify(nop, alg)
+			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg}, q
+		} else if k.Flavor == flavorGo {
 			if k.Nid < 0 || int(k.Nid) >= len(goTargets) {
 				continue
 			}
@@ -775,7 +827,7 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		// entry and return, plus two hits for every nested probed call.
 		overhead := float64(m.HitCost) / 1e3 * (1 + 2*float64(a.nested)/float64(a.count))
 		out = append(out, inventory.LibraryOp{
-			Time: now, Workload: a.w, Library: "openssl", Layout: mk.layout, Op: mk.op, Algorithm: mk.alg,
+			Time: now, Workload: a.w, Library: mk.library, Layout: mk.layout, Op: mk.op, Algorithm: mk.alg,
 			Quantum: a.quantum, Count: a.count, MeanMicros: round(mean),
 			P50Micros: inventory.Log2Quantile(a.hist[:], a.count, 0.50), P99Micros: inventory.Log2Quantile(a.hist[:], a.count, 0.99),
 			ProbeOverheadMicros: round(overhead), LatencyReliable: mean >= 5*overhead,

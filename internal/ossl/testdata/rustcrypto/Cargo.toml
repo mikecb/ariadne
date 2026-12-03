@@ -1,0 +1,16 @@
+# Test programs for the Rust probes: each performs a known number of each
+# public-key operation with one crypto backend.
+[package]
+name = "rustcrypto"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+aws-lc-rs = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "aws_lc_rs", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+debug = false

@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.11 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.12 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -40,7 +40,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5). |
+| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5), as are aws-lc-rs and ring in Rust programs (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -426,6 +426,57 @@ something.
   flight recorder directory until it exits. If the agent is killed, the
   recording stays on until the next run finds and stops it.
 
+### 5.6 Rust programs (uprobes)
+
+Built in `internal/ossl` (`rustbin.go`), on the same manager as §5.1 and
+§5.4. It covers aws-lc-rs and ring, the two crypto providers of rustls.
+
+- **Detection.** Symbols with the prefix each library's build puts on its C
+  code, `aws_lc_0_47_0_` or `ring_core_0_17_14_`, which also gives the
+  version reported. There is no fallback for a stripped executable: Rust
+  has nothing like Go's function table.
+- **Named functions.** As for Go, the algorithm comes from which function
+  was called. Unlike Go, return probes are safe, so calls are timed, and
+  the rule of §5.1 that only the outermost probed call on a thread is
+  recorded lets an operation list every function that may implement it.
+  - aws-lc-rs: AWS-LC's own C functions below the EVP layer, such as
+    `ECDSA_do_sign`, `X25519_keypair`, `ml_kem_768_encapsulate`. The EVP
+    layer above would need AWS-LC's struct layouts to name an algorithm.
+  - ring: mostly Rust functions, such as
+    `ring::ec::suite_b::ecdh::p256_ecdh`. ring's algorithms are tables of
+    function pointers, so these cannot have been inlined away.
+- **Rust names without a demangler.** Both of Rust's manglings spell a path
+  as its identifiers, each preceded by its length. A function is recognised
+  by those appearing in order with its own name last, which also leaves out
+  closures. This handles plain functions, methods and trait methods; it
+  does not handle generic functions, which is what the pure-Rust crates
+  would need.
+- **Curves.** Where one function serves every curve:
+  - ring has a function per curve further down (a scalar multiplication,
+    a scalar inversion). These are probed at entry as *markers*: a marker
+    is not an operation, it labels the operation it is reached from. About
+    one extra probe hit per operation.
+  - AWS-LC's per-curve functions are too hot for that (about 40 hits per
+    operation when tried). Instead the probe reads the first field of the
+    `EC_KEY` argument, a pointer to the key's curve, and looks it up in a
+    map of where that process keeps AWS-LC's built-in curves, which the
+    loader fills from the symbol table and the process's load address.
+    One pointer is read; an unknown one leaves the algorithm as `ECDSA`.
+- **Checked** on x86_64 with aws-lc-rs 1.19 and ring 0.17.14, built by Rust
+  1.90 (legacy mangling) and 1.97 (v0): exact counts from a program doing a
+  known number of each operation, and from three full handshakes between a
+  rustls 0.23 client and server on each provider, with the ML-KEM hybrid
+  group on aws-lc-rs. A stripped copy must be left alone and still be
+  listed by §6. CI runs the same on ARM64.
+- **Limits.** Stripped programs. Other versions of either library were not
+  tried, and AWS-LC's internal function names can change. The FIPS build of
+  AWS-LC and the `boring` crate were not tried. The pure-Rust crates
+  (RustCrypto, dalek) are detected and not probed: their operations are
+  generic functions compiled into the calling crate, which needs real
+  demangling, and how much survives inlining there is not known. Symmetric
+  ciphers, digests and key sizes are not reported. A hybrid key exchange
+  is reported as its parts.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -439,7 +490,13 @@ As built in M2 (`internal/libscan`):
   gone before the next scan.
 - Results are grouped by workload and reported as "loaded, calls not
   observed". Their protocol crypto is still visible through §5.2.
-- Not detected: Rust TLS stacks (no stable marker), stripped static binaries,
+- Rust has no marker like Go's build information, but a crate's panic
+  messages name its source files (`.../ring-0.17.14/src/...`), and those
+  strings survive stripping. An executable's read-only data is searched for
+  the source paths of rustls, ring, aws-lc-rs and the pure-Rust public-key
+  crates, and reported as `rust/<crate>`. A build with its paths remapped
+  is missed, except for ring and aws-lc-rs where it has symbols.
+- Not detected: stripped static binaries of C libraries,
   and libraries loaded and unloaded between scans.
 
 The OpenSSL probes find library files the same way: paths are resolved through `/proc/<pid>/root` so container copies
@@ -685,8 +742,8 @@ with each source, plus a table in the CBOM exporter).
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
-| After M5 | Done. Go `crypto/*` probes (§5.4) and JVM flight recordings (§5.5) |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, GnuTLS/NSS, OTLP export |
+| After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), aws-lc-rs and ring probes in Rust programs (§5.6) |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, the pure-Rust crypto crates, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,

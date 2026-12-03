@@ -339,7 +339,7 @@ func cmdRun(args []string) error {
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
 	var selectors, excluded []ossl.Selector
 	probeMode := "auto"
-	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL and Go programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
+	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL, Go programs and Rust programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
 		switch v {
 		case "auto", "none":
 			probeMode, selectors = v, nil
@@ -362,6 +362,7 @@ func cmdRun(args []string) error {
 	})
 	javaInterval := fs.Duration("java-interval", time.Minute, "how often a recorded JVM is asked for what it has recorded")
 	goProbes := fs.Bool("go-probes", true, "where probes are on, also count public-key operations in Go programs' own crypto")
+	rustProbes := fs.Bool("rust-probes", true, "where probes are on, also probe public-key operations in the aws-lc-rs and ring libraries of Rust programs")
 	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
@@ -466,7 +467,7 @@ func cmdRun(args []string) error {
 			sel = []ossl.Selector{all}
 		}
 		m, err := ossl.Open(ossl.Options{Selectors: sel, Exclude: excluded, Budget: *budget / 100,
-			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup, NoGo: !*goProbes})
+			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup, NoGo: !*goProbes, NoRust: !*rustProbes})
 		switch {
 		case err != nil && probeMode == "explicit":
 			return fmt.Errorf("OpenSSL probes: %w", err)
@@ -495,7 +496,7 @@ func cmdRun(args []string) error {
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}
-		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL and Go probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL, Go and Rust probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
 		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
 		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying library probes.")
 		hitCost.Set(probes.HitCost.Seconds())
@@ -689,7 +690,7 @@ func cmdRun(args []string) error {
 			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
 		}
 		if probes != nil {
-			gaps = append([]string{fmt.Sprintf("OpenSSL and Go operations in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
+			gaps = append([]string{fmt.Sprintf("OpenSSL, Go and Rust operations in processes that started and exited within one %s poll interval; Rust programs that are stripped or use other crypto crates than aws-lc-rs and ring; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
 		}
 		if java != nil {
 			gaps = append([]string{"in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8"}, gaps...)

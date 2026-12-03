@@ -49,7 +49,8 @@ Inside the kernel:
 - whether FIPS mode is on.
 
 And as a statement of what it cannot see into: which workloads have OpenSSL,
-GnuTLS, NSS, a JVM, a statically linked TLS library and so on loaded.
+GnuTLS, NSS, a JVM, a statically linked TLS library, Rust crypto crates and
+so on loaded.
 
 Inside OpenSSL 1.1 and 3, on by default where it is cheap (see below):
 
@@ -61,6 +62,11 @@ Inside Go programs, wherever the OpenSSL probes are on:
 
 - the same operations in Go's own `crypto/*` packages (RSA, ECDSA, Ed25519,
   ECDH, X25519, ML-KEM, ML-DSA), counted but not timed.
+
+Inside Rust programs, wherever the OpenSSL probes are on:
+
+- the same operations in aws-lc-rs and ring, the two libraries rustls runs
+  on, with counts and latency, unless the program has been stripped.
 
 Inside JVMs, only where you ask for it with `--java`:
 
@@ -124,6 +130,34 @@ its caller is not seen, which makes the counts a lower bound; the functions
 probed were chosen to be ones it does not inline, and the test program's
 counts are exact on every version listed. In a stripped program built with
 Go 1.20 or 1.21, ECDH is reported without its curve.
+
+### Rust programs
+
+Where probes are on they also cover the two crypto libraries rustls can run
+on, aws-lc-rs and ring, in any Rust program that has them
+(`--rust-probes=false` leaves them out). Operations are counted and timed,
+at about two probe hits each. The curve of an elliptic-curve operation is
+reported (`ECDSA-P-256`); a key generated without saying what it is for is
+`EC-P-256`. A hybrid key exchange appears as its parts, ML-KEM-768 and
+X25519.
+
+What it cannot do:
+
+- A stripped program is not probed. The functions are found by name, and
+  Rust keeps names only in the symbol table. The program is still listed
+  under the libraries it has (`rust/ring`, `rust/rustls`, ...), which are
+  recognised from strings that stripping leaves.
+- The pure-Rust crates (`p256`, `rsa`, `ed25519-dalek`, `ml-kem` and the
+  rest) are listed as present and not probed.
+- For aws-lc-rs, the curve comes from reading one pointer out of the key
+  (which curve it is on, nothing of the key itself). If a future AWS-LC
+  moves that pointer, the operation is still counted, as `ECDSA`.
+
+Checked with aws-lc-rs 1.19 (AWS-LC built by aws-lc-sys 0.47) and ring
+0.17.14, built by Rust 1.90 and 1.97, which name functions differently: a
+program doing a known number of each operation gives exact counts, and so
+do handshakes between a rustls 0.23 client and server on each library. Not
+run on ARM64 outside CI, and not against other versions of either library.
 
 ### Java
 

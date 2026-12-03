@@ -189,10 +189,11 @@ type Library struct {
 type LibraryOp struct {
 	Time     time.Time `json:"time"`
 	Workload Workload  `json:"workload"`
-	Library  string    `json:"library"` // "openssl", "go" or "java"
+	Library  string    `json:"library"` // "openssl", "go", "java", "aws-lc" or "ring"
 	// Layout is the struct layout family the probes used for OpenSSL ("1.1",
-	// "3" or "4"), the Go version for a Go program, and the JDK version for
-	// a JVM.
+	// "3" or "4"), the Go version for a Go program, the JDK version for a
+	// JVM, and for a Rust program the version of the crate that built the
+	// library (aws-lc-sys or ring).
 	Layout string `json:"layout"`
 	// Provider is the Java security provider that supplied the algorithm,
 	// e.g. "SunEC" or "BC".

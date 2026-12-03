@@ -192,7 +192,7 @@ func (s *Scanner) exeLibs(link string) []string {
 	if f, err := elf.Open(link); err == nil {
 		syms, _ := f.Symbols()
 		dyn, _ := f.DynamicSymbols()
-		f.Close()
+		defer f.Close()
 		names := make(map[string]bool, len(syms)+len(dyn))
 		for _, group := range [][]elf.Symbol{syms, dyn} {
 			for _, sym := range group {
@@ -208,6 +208,9 @@ func (s *Scanner) exeLibs(link string) []string {
 				break
 			}
 		}
+		if len(libs) == 0 || libs[0] != "go" {
+			libs = append(libs, rustLibs(f, names)...)
+		}
 	}
 	s.mu.Lock()
 	if s.exeCache == nil {
@@ -217,6 +220,10 @@ func (s *Scanner) exeLibs(link string) []string {
 	s.mu.Unlock()
 	return libs
 }
+
+// Executable names the crypto compiled into an executable file: "go", a
+// statically linked TLS library, Rust crates.
+func (s *Scanner) Executable(path string) []string { return s.exeLibs(path) }
 
 func readFile(path string) string {
 	b, _ := os.ReadFile(path)
