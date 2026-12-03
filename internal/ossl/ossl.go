@@ -97,7 +97,7 @@ type Manager struct {
 	Calibrated     bool
 	CalibrationErr error
 	// LayoutsChecked is false on architectures where the struct offsets the
-	// probes rely on have never been tested.
+	// probes rely on have never been tested: anything but amd64 and arm64.
 	LayoutsChecked bool
 
 	procs    map[int]*proc
@@ -175,7 +175,7 @@ func Open(opts Options) (*Manager, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
-	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
+	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}}
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
 		// The probes tell their targets apart by attach cookie, new in 5.15.

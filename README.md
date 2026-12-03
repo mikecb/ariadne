@@ -10,11 +10,11 @@ running processes have loaded, and public-key operations inside OpenSSL. It chec
 exports a CycloneDX CBOM. It was developed on one x86_64 VM (kernel 6.18,
 Ubuntu 24.04), and CI runs the full suite, including the tests that load the
 eBPF programs, on Ubuntu 22.04 (kernel 6.8) and 24.04 on x86_64 and on
-Ubuntu 24.04 on ARM64. On the development VM it has also been run on
-kernels 5.8 to 6.5 in QEMU, against the OpenSSL of eleven distributions in
-their container images, and as a systemd service on AlmaLinux 9 (see
-[Platforms](#platforms)). It has not been run on a real RHEL, Debian or SUSE
-host, or against any production workload.
+Ubuntu 24.04 on ARM64. CI also runs it on kernels 5.8 to 6.5 in QEMU,
+against the OpenSSL of a dozen distributions in their container images, and
+as a systemd service from both packages (see [Platforms](#platforms)). It
+has not been run on a real RHEL, Debian or SUSE host, or against any
+production workload.
 
 ## What it does today
 
@@ -103,18 +103,20 @@ also need `CAP_SYS_ADMIN`. Root has all of them.
 
 | | Works | Notes |
 |---|---|---|
-| Linux 5.15 and later | everything | 5.15, 5.19, 6.2, 6.5 in QEMU; 6.8, 6.18, 7.0 on real machines |
+| Linux 5.15 and later | everything | 5.15, 5.19, 6.2, 6.5 in QEMU; 6.8, 6.18, 7.0 on cloud VMs |
 | Linux 5.8 to 5.14 | capture and kernel crypto | no OpenSSL probes; no process for accepted connections (5.8 and 5.11 in QEMU) |
 | Linux 5.4 | kernel crypto polling only | the capture program does not load; earlier kernels were not tried |
 
-The kernels in QEMU were Ubuntu's builds, on x86_64, under emulation.
+The kernels in QEMU were Ubuntu's builds, on x86_64.
 `ariadne doctor` says which of these a host supports.
 
-The OpenSSL probes were checked on x86_64 against the OpenSSL shipped by:
-Debian 11 (1.1.1w), 12 (3.0) and 13 (3.5); Ubuntu 22.04 and 24.04;
-AlmaLinux, Rocky Linux and Oracle Linux 9 (3.5); openSUSE Leap 15.6 (3.1)
-and Tumbleweed (3.5); Alpine (3.5, musl); Clear Linux (3.4); and Arch Linux
-(4.1). A libcrypto they do not recognise, such as a future OpenSSL 5,
+The OpenSSL probes are checked in CI, on x86_64 and ARM64, against the
+OpenSSL shipped by: Debian 12 (3.0) and 13 (3.5); Ubuntu 22.04 and 24.04;
+AlmaLinux 8 (1.1.1k), 9 and 10 (3.5); Fedora (4.0); Amazon Linux 2023
+(3.5); openSUSE Leap 15.6 (3.1); Alpine (3.5, musl); and, on x86_64 only,
+Arch Linux (4.1). Debian 11 (1.1.1w), Rocky and Oracle Linux 9, openSUSE
+Tumbleweed and Clear Linux were checked once by hand on x86_64. A libcrypto
+they do not recognise, such as a future OpenSSL 5,
 BoringSSL or AWS-LC, is not probed, and the report says so.
 `scripts/test-distro-openssl.sh` reruns this.
 
@@ -140,11 +142,13 @@ The packages are not signed. Fedora's `rpm` refuses unsigned packages unless
 given `--nosignature` (or `dnf install --nogpgcheck`). Removing the RPM
 leaves `/var/lib/ariadne` in place; `dpkg --purge` deletes it.
 
-The deb installs and purges on Debian 11 to 13, and the RPM installs,
-verifies and removes on AlmaLinux 8 to 10, Fedora, Amazon Linux 2023 and
-openSUSE Leap 15.6, all in container images. The service has been started
-under systemd, captured a handshake and stopped cleanly on AlmaLinux 9, in
-a container; `scripts/test-service.sh` is that check.
+CI installs and purges the deb on Debian 11 to 13 and Ubuntu 20.04 and
+22.04, and installs, verifies and removes the RPM on AlmaLinux 8 to 10,
+Fedora, Amazon Linux 2023 and openSUSE Leap 15.6, all in container images.
+It also starts the service under systemd, checks that it captures a
+handshake and stops cleanly (`scripts/test-service.sh`): from the deb on an
+Ubuntu 24.04 runner, with OpenSSL probes on by default, and from the RPM in
+an AlmaLinux 9 container.
 
 ## Limits you should know
 
@@ -160,9 +164,8 @@ a container; `scripts/test-service.sh` is that check.
   decoded.
 - A handshake is attributed to the process that sent its first bytes.
 - OpenSSL probes rely on three private struct offsets, checked on the
-  builds listed under [Platforms](#platforms) on x86_64, and on ARM64 only
-  on Ubuntu 24.04's. OpenSSL 4 is checked on one build (Arch Linux's 4.1.0);
-  an executable with OpenSSL 4 linked in statically is not probed. Latency
+  builds listed under [Platforms](#platforms). OpenSSL 4 is checked on two
+  builds (Fedora's 4.0.3 and Arch Linux's 4.1.0); an executable with OpenSSL 4 linked in statically is not probed. Latency
   figures include probe
   overhead, which varies a lot by host: about 1 µs per probed call on the
   CI machines, about 30 µs on the development VM, where it exceeds most

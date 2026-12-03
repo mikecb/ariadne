@@ -1,12 +1,10 @@
 # Ariadne — Design
 
 Status: draft v0.9 (2026-12-03). M0 to M5 are built, and CI passes on
-Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64). Other
-distributions' OpenSSL builds, kernels 5.4 to 6.5 and both packages have
-been checked on the development VM (§11). Outstanding: the same checks in
-CI, which has jobs for them that have not yet run; ARM64 beyond Ubuntu's
-OpenSSL; real hosts of other distributions; and any run against production
-workloads. M0 changed several decisions;
+Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
+checks other distributions' OpenSSL builds on both architectures, kernels
+5.8 to 6.5 and both packages (§11). Outstanding: real hosts of other
+distributions, package signing, and any run against production workloads. M0 changed several decisions;
 see `spike/RESULTS.md`. §5, §6 and §8 to §11 describe what was built.
 
 ## 1. Goal
@@ -165,9 +163,11 @@ log2 latency histogram, aggregated in the kernel and polled.
 
 | Family | Read | Checked on |
 |---|---|---|
-| OpenSSL 4 | `EVP_PKEY_CTX.keytype` (offset 24); `EVP_MD_CTX.pctx` at offset 24 | 4.1.0 (Arch Linux) |
-| OpenSSL 3 | `EVP_PKEY_CTX.keytype` (a name string, offset 24); `EVP_MD_CTX.pctx` at offset 40 | 3.0, 3.1, 3.4, 3.5 as built by ten distributions (§11) |
-| OpenSSL 1.1 | `EVP_PKEY_CTX.pmeth->pkey_id` (a numeric ID, both at offset 0); `EVP_MD_CTX.pctx` at offset 32 | 1.1.1w (from source and Debian 11) |
+| OpenSSL 4 | `EVP_PKEY_CTX.keytype` (offset 24); `EVP_MD_CTX.pctx` at offset 24 | 4.0.3 (Fedora), 4.1.0 (Arch Linux) |
+| OpenSSL 3 | `EVP_PKEY_CTX.keytype` (a name string, offset 24); `EVP_MD_CTX.pctx` at offset 40 | 3.0, 3.1, 3.4, 3.5 as built by a dozen distributions (§11) |
+| OpenSSL 1.1 | `EVP_PKEY_CTX.pmeth->pkey_id` (a numeric ID, both at offset 0); `EVP_MD_CTX.pctx` at offset 32 | 1.1.1w (from source and Debian 11), 1.1.1k (AlmaLinux 8) |
+
+The offsets are the same on x86_64 and ARM64.
 
 The family is chosen by the library's soname. OpenSSL 4 made `EVP_MD_CTX`
 smaller, so applying the OpenSSL 3 offsets to it leaves every signature
@@ -518,13 +518,13 @@ with each source, plus a table in the CBOM exporter).
   6.8 (§5.2), which is now fixed and tested there. Not tried: real hosts of
   RHEL-family, Debian or SUSE systems, real server software, and any
   production load.
-- **Older kernels:** Ubuntu's kernel builds booted in QEMU on the
-  development VM, under emulation, with the test binaries in the initramfs
-  (`scripts/test-kernel.sh`):
+- **Older kernels:** Ubuntu's kernel builds booted in QEMU with the test
+  binaries in the initramfs (`scripts/test-kernel.sh`), under emulation on
+  the development VM and with KVM in CI, with the same results:
 
   | Kernel | Capture | Attribution | Kernel events | OpenSSL probes |
   |---|---|---|---|---|
-  | 5.4 | does not load (no ring buffer) | – | no | no |
+  | 5.4 (not in CI) | does not load (no ring buffer) | – | no | no |
   | 5.8 | passes | outgoing connections only | no (no BTF in this build) | no |
   | 5.11 | passes | outgoing connections only | attach | no |
   | 5.15, 5.19, 6.2, 6.5 | passes | connect/accept hooks | attach | pass |
@@ -534,20 +534,21 @@ with each source, plus a table in the CBOM exporter).
   says which version is needed rather than quoting the kernel's error.
   These are Ubuntu's builds on x86_64 only: another vendor's 5.14 (RHEL 9's,
   for one) carries backports and may behave differently, and is untested.
-- **Distribution OpenSSL builds:** the probe test, run inside each
-  distribution's container image on the development VM
-  (`scripts/test-distro-openssl.sh`), passes against Debian 11 (1.1.1w), 12
-  (3.0.22) and 13 (3.5.9); AlmaLinux, Rocky Linux and Oracle Linux 9
-  (3.5.9); openSUSE Leap 15.6 (3.1.4) and Tumbleweed (3.5.3); Alpine (3.5.9,
-  musl); Clear Linux (3.4.1); and Arch Linux (4.1.0). The kernel is the
-  host's in every case. AlmaLinux 8 and 10, Fedora and Amazon Linux 2023
-  are in the CI list but could not be run on the development VM, whose
-  network does not reach their package mirrors.
+- **Distribution OpenSSL builds:** the probe test runs inside each
+  distribution's container image (`scripts/test-distro-openssl.sh`). In CI,
+  on x86_64 and ARM64, it passes against Debian 12 (3.0.22) and 13 (3.5.9);
+  AlmaLinux 8 (1.1.1k), 9 and 10 (3.5.9); Fedora (4.0.3); Amazon Linux 2023
+  (3.5.8); openSUSE Leap 15.6 (3.1.4); Alpine (3.5.10, musl); and, on
+  x86_64 only, Arch Linux (4.1.0), which has no ARM64 image. On the
+  development VM it also passed against Debian 11 (1.1.1w), Rocky Linux and
+  Oracle Linux 9, openSUSE Tumbleweed (3.5.3) and Clear Linux (3.4.1).
+  Debian 11 failed in the first CI run because its archive no longer serves
+  the `openssl` package; CI now uses an image that already contains it. The
+  kernel is the host's in every case.
 - **ARM64:** capture, kernel crypto and the OpenSSL probes pass their tests
-  on the ARM64 runner, against Ubuntu 24.04's OpenSSL 3.0.13. The 1.1 and 4
-  layouts are unchecked on ARM64, and the agent still labels probe results
-  there as less thoroughly checked. CI has a job that runs the distribution
-  matrix on the ARM64 runner; it has not run yet.
+  on the ARM64 runner, and the distribution matrix passes there for all
+  three layouts (1.1.1k, 3.x, 4.0.3). The older kernels were not booted on
+  ARM64.
 - **Requires:** Linux 5.8 and a cgroup v2 mount; BTF for kernel events. There
   is no TC fallback and no kprobe fallback for kernel events.
 - **OpenSSL builds checked:** besides the distribution builds above, 1.1.1w
@@ -566,17 +567,16 @@ with each source, plus a table in the CBOM exporter).
   installs and purges on Debian 11 to 13. The RPM installs, verifies and
   removes on AlmaLinux 8 to 10, Fedora (with `--nosignature`), Amazon Linux
   2023 and openSUSE Leap 15.6. All of that was in container images.
-- **Service:** installed from the RPM in an AlmaLinux 9 container with
-  systemd as its init, the service started with its six capabilities,
-  recorded a TLS handshake, stopped with a clean exit, and was stopped and
-  disabled by removing the package (`scripts/test-service.sh`,
-  `scripts/test-rpm.sh`). It has not been started from the deb, or on a
-  host booted normally; CI has a step for the deb.
+- **Service:** CI installs the deb on an Ubuntu 24.04 runner and the RPM in
+  an AlmaLinux 9 container with systemd as its init. In both the service
+  started with its six capabilities and OpenSSL probes on by default (a hit
+  cost 2 to 3 µs), recorded a TLS handshake and stopped with a clean exit;
+  removing the RPM stopped and disabled it (`scripts/test-service.sh`,
+  `scripts/test-rpm.sh`). It has run for seconds, not days.
 - **CI:** `.github/workflows/ci.yml` runs unit tests, `doctor` and the root
-  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner, and builds the
-  packages. That much passes. Jobs added since, and not yet run there: the
-  distribution OpenSSL matrix on x86_64 and ARM64, kernels 5.8 to 6.5 in
-  QEMU, and installing both packages and running the service.
+  tests on Ubuntu 22.04 and 24.04 and on an ARM64 runner; the distribution
+  OpenSSL matrix on x86_64 and ARM64; kernels 5.8 to 6.5 in QEMU; and
+  builds, installs and runs both packages.
 
 ## 12. Milestones
 
@@ -587,7 +587,7 @@ with each source, plus a table in the CBOM exporter).
 | M2 | Done. Kernel crypto snapshots, opt-in allocation events (unvalidated), library detection, Prometheus |
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
-| M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI passing on three runners; checked on the development VM against eleven distributions' OpenSSL builds and kernels 5.4 to 6.5. Outstanding: the new CI jobs have not run; ARM64 with other distributions' OpenSSL; package signing |
+| M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
 | Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
@@ -597,12 +597,11 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
 ## 13. Risks and open questions
 
 1. **OpenSSL internals drift.** The probes read three private struct fields.
-   They are now checked on eleven distributions' builds (§11), almost all
-   on x86_64 only. A build with a different layout would produce
+   They are now checked on a dozen distributions' builds (§11), on x86_64
+   and ARM64. A build with a different layout would produce
    `unidentified` records (visible) or, if the bytes happen to look like a
    name, a wrong one (not visible). OpenSSL 4 showed the first kind of
-   drift: one offset moved. It is checked on a single build, 4.1.0; 4.0 is
-   assumed to match and has not been tried.
+   drift: one offset moved. It is checked on two builds, 4.0.3 and 4.1.0.
 1a. **Uprobe cost varies thirtyfold between hosts**: 26–35 µs per hit on
    the development VM, about 1 µs on the CI runners. Which is typical of
    production hosts is unknown, so the agent measures it and turns probes

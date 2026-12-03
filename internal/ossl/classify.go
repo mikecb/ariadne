@@ -19,11 +19,12 @@ type layout struct {
 }
 
 var layouts = map[int]layout{
-	1: {name: "1.1", mdPctx: 32},            // checked on 1.1.1w, x86_64
-	3: {name: "3", mdPctx: 40, keytype: 24}, // checked on 3.0.13 and 3.5.4, x86_64
+	// Each is checked on x86_64 and ARM64, by scripts/test-distro-openssl.sh.
+	1: {name: "1.1", mdPctx: 32},            // checked on 1.1.1w and AlmaLinux 8's 1.1.1k
+	3: {name: "3", mdPctx: 40, keytype: 24}, // checked on 3.0, 3.1, 3.4 and 3.5 builds
 	// EVP_MD_CTX is smaller in OpenSSL 4, which moves pctx. The offset agrees
 	// with the library's own EVP_MD_CTX_get_pkey_ctx.
-	4: {name: "4", mdPctx: 24, keytype: 24}, // checked on Arch Linux's 4.1.0, x86_64
+	4: {name: "4", mdPctx: 24, keytype: 24}, // checked on Fedora's 4.0.3 and Arch Linux's 4.1.0
 }
 
 // Operations, as encoded in the attach cookie.

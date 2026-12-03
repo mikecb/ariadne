@@ -13,7 +13,9 @@ cd "$(dirname "$0")/.."
 
 images=("$@")
 if [ ${#images[@]} -eq 0 ]; then
-	images=(debian:11 debian:12 debian:13 almalinux:8 almalinux:9 almalinux:10
+	# Debian 11's package archive no longer serves the openssl its index
+	# lists, so it cannot be installed there; this image of Debian 11 has it.
+	images=(buildpack-deps:bullseye-curl debian:12 debian:13 almalinux:8 almalinux:9 almalinux:10
 		fedora:latest amazonlinux:2023 opensuse/leap:15.6 alpine:latest)
 	# Arch Linux publishes no ARM64 image.
 	[ "$(uname -m)" = x86_64 ] && images+=(archlinux:latest)
