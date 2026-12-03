@@ -200,6 +200,8 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 		nt(r, "RSA", opVerify, false, []string{"<ring::rsa::RsaParameters as ring::signature::VerificationAlgorithm>::verify", "ring::rsa::verification::verify_rsa_"}),
 	)
 	t = append(t, pureRustTargets()...)
+	t = append(t, nettleTargets()...)
+	m = append(m, nettleMarkers()...)
 	m = append(m,
 		namedMarker{library: r, name: "P-256", funcs: []string{suiteB + "ops::p256::p256_point_mul_base_impl", suiteB + "ops::p256::twin_mul_nistz256", suiteB + "ops::p256::p256_scalar_inv_to_mont", "p256_point_mul", "p256_point_mul_base", "p256_point_mul_base_vartime"}},
 		namedMarker{library: r, name: "P-384", funcs: []string{suiteB + "ops::p384::p384_point_mul_base_impl", suiteB + "ops::p384::p384_scalar_inv_to_mont", "p384_point_mul"}},

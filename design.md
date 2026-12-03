@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.15 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.16 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -41,7 +41,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. Agents can send their records over OTLP to an aggregator, the same binary, which keeps the fleet's inventory (§9). |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*`, the JVM and statically linked BoringSSL were on this list and are now sources (§5.4, §5.5, §5.7), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
+| Deferred sources | libgcrypt. Detected and reported as a coverage gap, not probed. Go `crypto/*`, the JVM, statically linked BoringSSL, GnuTLS and NSS were on this list and are now sources (§5.4, §5.5, §5.7, §5.8), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -555,6 +555,43 @@ probes as AWS-LC in §5.6, of which BoringSSL is the ancestor.
   and some of Go's own probed RSA functions wrap the same calls, so it is
   not probed. Older BoringSSL releases were not tried.
 
+### 5.8 GnuTLS and NSS (uprobes)
+
+Built in `internal/ossl` (`sharedlib.go`). Both are shared libraries
+whose exported functions say enough to name the operation, so they are
+probed by their dynamic symbols, stripped or not, and timed with return
+probes. `attach` takes each mapped `libhogweed.so*` and `libnss3.so` as
+candidates beside `libcrypto`.
+
+- **GnuTLS** does public-key arithmetic with Nettle. The probes are named
+  targets (§5.6) on `libhogweed`'s exports: RSA (PKCS #1, PSS, OAEP, and
+  key generation), DSA, ECDSA, ECDH (`nettle_ecc_point_mul`), X25519,
+  X448, Ed25519 and Ed448. An ECC scalar or point starts with a pointer
+  to its curve, and Nettle exports its curves (`_nettle_secp_256r1`, ...)
+  as dynamic objects; their addresses are relocated by the library's own
+  load address, from the process's first mapping of the file. The version
+  reported is `libhogweed`'s, from its file name. Not covered: ML-KEM and
+  ML-DSA, which GnuTLS does with leancrypto where built with it, and GOST.
+- **NSS** does its arithmetic in freebl behind softoken, which export only
+  their function tables. The probes are on the PK11 functions of
+  `libnss3.so` that NSS's TLS calls, flavor 18. Each target says which
+  argument is a PKCS#11 mechanism, which is a `SECKEYPrivateKey` or
+  `SECKEYPublicKey` (whose `keyType` is read), and one more read by mode:
+  a public key's curve (its DER-encoded parameters) or Kyber parameter
+  set, the DER curve OID of an EC key generation, or a ciphertext's
+  length. These are public structures of NSS's API (`keythi.h`) and keep
+  their layout across releases. Userspace turns mechanism, key type and
+  OID into an algorithm. The version is the `3.xx` string NSS keeps in
+  its read-only data.
+- **Checked** in CI with the Nettle and NSS of Ubuntu 22.04 and 24.04
+  (Nettle 3.9.1, NSS 3.98), on x86_64 and ARM64: a C program doing a known number of
+  each operation gives exact counts with Nettle and at least those with NSS.
+  Not checked: GnuTLS or NSS TLS handshakes end to end, other
+  distributions' builds.
+- **Limits.** An NSS signature has no curve: the private key does not
+  carry it in a public structure. Static links of either library. NSS's
+  Kyber parameter sets after 3.98 are reported as `ML-KEM`.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -912,7 +949,7 @@ with each source, plus a table in the CBOM exporter).
 | After M5 | Done. Go `crypto/*` probes (§5.4), JVM flight recordings (§5.5), Rust probes: aws-lc-rs, ring and the pure-Rust crates (§5.6), statically linked BoringSSL (§5.7) |
 | After M5 | Done. Kubernetes DaemonSet and pod attribution (§11) |
 | After M5 | Done. OTLP export and the aggregator, fleet reports, Kubernetes token authentication (§9) |
-| Later | GnuTLS/NSS |
+| After M5 | Done. GnuTLS (through Nettle) and NSS probes (§5.8) |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -941,8 +978,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    (kernel allocation events, and any future kernel-side attribution) has to
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
-2. **Coverage is partial by design** (no GnuTLS or NSS probes, nor
-   stripped static BoringSSL;
+2. **Coverage is partial by design** (no libgcrypt probes, nor
+   stripped static BoringSSL, nor GnuTLS's post-quantum algorithms;
    Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
