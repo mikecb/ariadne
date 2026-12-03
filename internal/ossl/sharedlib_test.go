@@ -141,15 +141,24 @@ func TestNSSAlgorithm(t *testing.T) {
 	}
 }
 
-// buildC compiles a test program against a library pkg-config knows.
+// buildC compiles a test program against libraries pkg-config knows, and
+// any given as linker flags ("-lgmp").
 func buildC(t *testing.T, src string, pkgs ...string) string {
 	t.Helper()
+	var libs []string
+	for i := 0; i < len(pkgs); i++ {
+		if strings.HasPrefix(pkgs[i], "-l") {
+			libs = append(libs, pkgs[i])
+			pkgs = append(pkgs[:i:i], pkgs[i+1:]...)
+			i--
+		}
+	}
 	flags, err := exec.Command("pkg-config", append([]string{"--cflags", "--libs"}, pkgs...)...).Output()
 	if err != nil {
 		skipOrFail(t, "pkg-config "+strings.Join(pkgs, " ")+": install their development packages")
 	}
 	bin := filepath.Join(t.TempDir(), filepath.Base(strings.TrimSuffix(src, ".c")))
-	args := append([]string{"-O2", src, "-o", bin}, strings.Fields(string(flags))...)
+	args := append(append([]string{"-O2", src, "-o", bin}, strings.Fields(string(flags))...), libs...)
 	if out, err := exec.Command("cc", args...).CombinedOutput(); err != nil {
 		t.Fatalf("cc: %v\n%s", err, out)
 	}
@@ -184,7 +193,9 @@ func TestNettleProbes(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	bin := buildC(t, "testdata/nettle/nettle.c", "hogweed", "nettle")
+	// The program uses GMP itself, which hogweed's pkg-config file lists
+	// only for static links.
+	bin := buildC(t, "testdata/nettle/nettle.c", "hogweed", "nettle", "-lgmp")
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
 		if o.Library != "nettle" || !regexp.MustCompile(`^\d+\.\d+$`).MatchString(o.Layout) || o.Untimed || o.MeanMicros <= 0 || o.Quantum != "vulnerable" {
