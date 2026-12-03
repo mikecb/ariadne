@@ -1,9 +1,10 @@
 # Ariadne — Design
 
-Status: draft v0.9 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.10 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
-5.8 to 6.5 and both packages (§11). Outstanding: real hosts of other
+5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
+quic-go (§5.2). Outstanding: real hosts of other
 distributions, package signing, and any run against production workloads. M0 changed several decisions;
 see `spike/RESULTS.md`. §5, §6 and §8 to §11 describe what was built.
 
@@ -133,8 +134,18 @@ them whatever the cost.
 
 Probes are attached to each process individually, so cost is confined to
 probed processes and the budget can remove them from one process without
-affecting others. At most `--probe-max-processes` (256) are probed at once:
-each costs about two dozen perf events and file descriptors. New processes
+affecting others. At most `--probe-max-processes` (256) are probed at once.
+On Linux 6.6 and later a process takes two multi-uprobe links, entry and
+return, each covering all thirteen functions. Earlier kernels need a perf
+event and a link per function and direction, 52 file descriptors a process,
+so there the open-file limit can cap the count below the option, and the
+report says so. Function offsets are read from a library once, not once per
+process. Measured with 400 OpenSSL processes present at start (Linux 6.18):
+all probed in 0.4 s with 800 descriptors; before these changes, 41 s, and
+the 20,000-descriptor limit stopped it at 361. Removal is slower, because
+recent kernels wait for a grace period per link and re-examine every
+process that maps the library: links are closed concurrently, and leaving
+400 live processes still takes about a minute. New processes
 are picked up on the poll interval; one that starts and exits within an
 interval is missed.
 
@@ -255,15 +266,16 @@ binaries that §5.1 cannot see.
 | TLS 1.3 | Version, cipher suite, negotiated group (incl. hybrids), client-offered groups and signature algorithms, SNI/ALPN, resumption (PSK), HelloRetryRequest, ClientHello size, hello latency | Go and OpenSSL stacks |
 | TLS ≤ 1.2 | As above plus server certificate chain (key type and size, signature algorithm, expiry), ServerKeyExchange parameters | Go and OpenSSL stacks |
 | TLS after other data | The same, flagged `upgraded`: STARTTLS, database TLS upgrades, proxy tunnels | An SMTP-style exchange in the test suite |
-| QUIC (v1, v2) | The TLS 1.3 handshake inside the Initial packets: everything listed for TLS 1.3 | Real handshakes from `golang.org/x/net/quic`, v1 only |
+| QUIC (v1, v2) | The TLS 1.3 handshake inside the Initial packets: everything listed for TLS 1.3 | `golang.org/x/net/quic` (v1), and quic-go v1 and v2, each with and without a Retry (`interop/`) |
 | SSH | Offered and negotiated KEX, host-key, cipher, MAC (negotiation is deterministic from both KEXINITs); banner | Go's SSH library |
-| IKEv2 | From IKE_SA_INIT: encryption, PRF, integrity, key exchange, RFC 9370 additional key exchanges, RFC 8784 pre-shared key signalling, what the initiator offered | Messages built from the RFCs only |
-| IKEv1 | That it is in use; proposals are not decoded | Header only |
+| IKEv2 | From IKE_SA_INIT: encryption, PRF, integrity, key exchange, RFC 9370 additional key exchanges, RFC 8784 pre-shared key signalling, what the initiator offered | strongSwan 6.1 live (`scripts/test-ike.sh`), its messages replayed in unit tests, and messages built from the RFCs |
+| IKEv1 | From phase 1, main or aggressive mode: encryption, hash, group and authentication method | strongSwan 5.9 live, and its messages replayed |
 
 How the later additions work:
 
 - **TLS that starts late.** A TCP flow whose first bytes are not TLS or SSH
-  is watched for its next 16 packets. If one of them begins with a TLS
+  is watched for its next 64 packets in each direction
+  (`--tls-upgrade-packets`; -1 never stops). If one of them begins with a TLS
   record carrying a ClientHello or ServerHello, capture starts there with
   the usual handshake-only rule. The bytes before it are examined in the
   kernel and never copied. No per-protocol knowledge is needed, so the same
@@ -277,8 +289,16 @@ How the later additions work:
   discarded.
 - **IKE.** UDP port 500, and 4500 with the NAT-traversal marker. Only the
   first exchange is copied; ESP on port 4500 is ignored. A negotiated
-  additional key exchange with ML-KEM is reported as hybrid; a classical
-  exchange with a signalled pre-shared key as `pq-psk`.
+  additional key exchange with ML-KEM is reported as hybrid; ML-KEM as the
+  only exchange as `pq`; a classical exchange with a signalled pre-shared
+  key as `pq-psk`. A request refused with INVALID_KE_PAYLOAD and repeated
+  with another group is one handshake, marked `retried`. An IKEv1 proposal's
+  hash is reported as both PRF and integrity, since it serves as both.
+  A datagram larger than one event (4 KB) is copied as up to four and put
+  back together, so messages up to 16 KB are read whole.
+- Only packets of stream and datagram sockets are considered. A raw socket
+  sees copies of other sockets' packets (strongSwan's DHCP plugin opens
+  one), and without this check each IKE message was recorded twice.
 - Datagram copies are rate-limited per CPU, so a flood of Initials or IKE
   requests cannot swamp the agent.
 
@@ -289,12 +309,12 @@ process level.
 Client-offered lists are kept deliberately: "which peers do not offer a PQ
 group" is the core migration-planning question.
 
-Known gaps: TLS that begins more than 16 packets into a connection, TLS 1.3
-and QUIC authentication algorithms when the endpoint is not a probed OpenSSL,
-ECH inner ClientHello, QUIC Retry (the handshake after a Retry is not
-followed), handshakes completed before the agent started, IP-fragmented or
-oversized IKE messages beyond 4 KB, and kernel-bypass network stacks (DPDK,
-AF_XDP).
+Known gaps: TLS that begins more than 64 packets into a connection (by
+default), TLS 1.3 and QUIC authentication algorithms when the endpoint is
+not a probed OpenSSL, IKEv2 authentication, ECH inner ClientHello, QUIC
+versions other than 1 and 2, handshakes completed before the agent started,
+IKE messages beyond 16 KB, IKE daemons other than strongSwan (untested), and
+kernel-bypass network stacks (DPDK, AF_XDP).
 
 ### 5.3 Kernel crypto
 
@@ -395,7 +415,7 @@ Shipped profiles:
 | Profile | Covers |
 |---|---|
 | `pqc-readiness` | Quantum-vulnerable key exchange in TLS and SSH, TLS versions that cannot do PQ, clients that did not offer PQ, classical library operations, WireGuard, classical certificates |
-| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, LUKS1 and weak disk cipher modes |
+| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, IKEv1 aggressive mode with a pre-shared key, LUKS1 and weak disk cipher modes |
 | `cnsa-2.0` | Anything other than ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 where Ariadne can see it |
 
 Each profile states its basis and limits. Severities are Ariadne's own
@@ -608,9 +628,10 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    on by default only where a hit is cheap. On a host where they stay off,
    the inventory cannot name the TLS 1.3 authentication algorithm or see
    non-protocol crypto in userspace, and the report says so. Default-on
-   probing has only been exercised on test machines: its effect on a busy
-   host with hundreds of OpenSSL processes is untested, and rests on the
-   per-process budget and the process limit.
+   probing has been run against 400 idle OpenSSL processes (§5.1), which
+   measures attaching and removing probes; what it costs hundreds of busy
+   processes still rests on the per-process budget and has not been
+   measured on a production host.
 1b. **Kernel function hooks are not available everywhere.** The development
    host refuses fentry and LSM programs. Anything that depends on them
    (kernel allocation events, and any future kernel-side attribution) has to

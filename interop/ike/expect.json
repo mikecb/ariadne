@@ -1,0 +1,10 @@
+{
+  "classic": {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "curve25519", "quantum": "vulnerable"},
+  "hybrid":  {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "curve25519", "additional_ke": ["ml-kem-768"], "quantum": "pq-hybrid"},
+  "mlkem":   {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "ml-kem-768", "quantum": "pq"},
+  "ppk":     {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "curve25519", "ppk": true, "quantum": "pq-psk"},
+  "retry":   {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "curve25519", "retried": true, "quantum": "vulnerable"},
+  "v1main":  {"version": "IKEv1", "mode": "main", "encr": "aes-cbc-256", "prf": "hmac-sha2-256", "integrity": "hmac-sha2-256", "ke": "modp2048", "auth": "psk", "quantum": "vulnerable"},
+  "v1aggr":  {"version": "IKEv1", "mode": "aggressive", "encr": "3des", "prf": "hmac-sha1", "integrity": "hmac-sha1", "ke": "modp1536", "auth": "psk", "quantum": "vulnerable"},
+  "v2ecp":   {"version": "IKEv2", "encr": "aes-gcm-16-256", "prf": "hmac-sha2-384", "ke": "ecp384", "quantum": "vulnerable"}
+}

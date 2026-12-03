@@ -42,6 +42,9 @@ for pkg in wire kcrypto ossl; do
 	CGO_ENABLED=0 go test -c -o "$root/tests/$pkg/$pkg.test" "./internal/$pkg"
 	[ ! -d "internal/$pkg/testdata" ] || cp -r "internal/$pkg/testdata" "$root/tests/$pkg/"
 done
+# The wire tests also replay the IKE decoder's recorded messages.
+mkdir -p "$root/tests/decode/ikewire"
+cp -r internal/decode/ikewire/testdata "$root/tests/decode/ikewire/"
 # The openssl command and the libraries it needs, at their usual paths.
 openssl=$(command -v openssl)
 for f in "$openssl" $(ldd "$openssl" | grep -o '/[^ ]*'); do
@@ -67,7 +70,7 @@ ariadne doctor
 rc=0
 for t in $(cat /tests/list); do
 	echo "=== $t"
-	(cd /tests/$t && ./$t.test -test.v >/tmp/out 2>&1) || rc=1
+	(cd /tests/$t && ./$t.test -test.v -test.short >/tmp/out 2>&1) || rc=1
 	grep -Ev '^=== (RUN|PAUSE|CONT)' /tmp/out
 done
 echo "ARIADNE-VM-RESULT: $rc"

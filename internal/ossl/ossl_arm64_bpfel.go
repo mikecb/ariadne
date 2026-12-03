@@ -48,11 +48,13 @@ type osslCall struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	osslMapAggs        = "aggs"
-	osslMapCalls       = "calls"
-	osslMapHits        = "hits"
-	osslProgOsslEntry  = "ossl_entry"
-	osslProgOsslReturn = "ossl_return"
+	osslMapAggs             = "aggs"
+	osslMapCalls            = "calls"
+	osslMapHits             = "hits"
+	osslProgOsslEntry       = "ossl_entry"
+	osslProgOsslEntryMulti  = "ossl_entry_multi"
+	osslProgOsslReturn      = "ossl_return"
+	osslProgOsslReturnMulti = "ossl_return_multi"
 )
 
 // loadOssl returns the embedded CollectionSpec for ossl.
@@ -97,8 +99,10 @@ type osslSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type osslProgramSpecs struct {
-	OsslEntry  *ebpf.ProgramSpec `ebpf:"ossl_entry"`
-	OsslReturn *ebpf.ProgramSpec `ebpf:"ossl_return"`
+	OsslEntry       *ebpf.ProgramSpec `ebpf:"ossl_entry"`
+	OsslEntryMulti  *ebpf.ProgramSpec `ebpf:"ossl_entry_multi"`
+	OsslReturn      *ebpf.ProgramSpec `ebpf:"ossl_return"`
+	OsslReturnMulti *ebpf.ProgramSpec `ebpf:"ossl_return_multi"`
 }
 
 // osslMapSpecs contains maps before they are loaded into the kernel.
@@ -159,14 +163,18 @@ type osslVariables struct {
 //
 // It can be passed to loadOsslObjects or ebpf.CollectionSpec.LoadAndAssign.
 type osslPrograms struct {
-	OsslEntry  *ebpf.Program `ebpf:"ossl_entry"`
-	OsslReturn *ebpf.Program `ebpf:"ossl_return"`
+	OsslEntry       *ebpf.Program `ebpf:"ossl_entry"`
+	OsslEntryMulti  *ebpf.Program `ebpf:"ossl_entry_multi"`
+	OsslReturn      *ebpf.Program `ebpf:"ossl_return"`
+	OsslReturnMulti *ebpf.Program `ebpf:"ossl_return_multi"`
 }
 
 func (p *osslPrograms) Close() error {
 	return _OsslClose(
 		p.OsslEntry,
+		p.OsslEntryMulti,
 		p.OsslReturn,
+		p.OsslReturnMulti,
 	)
 }
 

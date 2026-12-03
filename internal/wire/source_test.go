@@ -92,7 +92,10 @@ func tlsExchange(t *testing.T, ccfg, scfg *tls.Config, chunk int, appData string
 }
 
 // starttlsExchange speaks a few lines of an SMTP-like protocol in the clear
-// and then upgrades the same connection to TLS, as STARTTLS does.
+// and then upgrades the same connection to TLS, as STARTTLS does. The TLS
+// hello is each side's 24th packet or so: well past the first few.
+const lateRounds = 20
+
 func starttlsExchange(t *testing.T, greeting, appData string) (serverPort int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -124,6 +127,13 @@ func starttlsExchange(t *testing.T, greeting, appData string) (serverPort int) {
 			return
 		}
 		fmt.Fprint(c, "250-mail.example\r\n250 STARTTLS\r\n")
+		for i := 0; i < lateRounds; i++ {
+			if err := expect(c, "NOOP\r\n"); err != nil {
+				done <- err
+				return
+			}
+			fmt.Fprint(c, "250 OK\r\n")
+		}
 		if err := expect(c, "STARTTLS\r\n"); err != nil {
 			done <- err
 			return
@@ -141,7 +151,11 @@ func starttlsExchange(t *testing.T, greeting, appData string) (serverPort int) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	steps := []struct{ read, write string }{{greeting, "EHLO client.example\r\n"}, {"250-mail.example\r\n250 STARTTLS\r\n", "STARTTLS\r\n"}, {"220 go ahead\r\n", ""}}
+	steps := []struct{ read, write string }{{greeting, "EHLO client.example\r\n"}, {"250-mail.example\r\n250 STARTTLS\r\n", "NOOP\r\n"}}
+	for i := 1; i < lateRounds; i++ {
+		steps = append(steps, struct{ read, write string }{"250 OK\r\n", "NOOP\r\n"})
+	}
+	steps = append(steps, struct{ read, write string }{"250 OK\r\n", "STARTTLS\r\n"}, struct{ read, write string }{"220 go ahead\r\n", ""})
 	for _, st := range steps {
 		if err := expect(c, st.read); err != nil {
 			t.Fatal(err)
@@ -227,11 +241,15 @@ func ikeExchange(t *testing.T, port int, addKE uint16, ppk bool) bool {
 	if ppk {
 		use := ikt.Payload{Type: 41, Body: []byte{0, 0, 0x40, 0x33}}
 		reqPayloads, respPayloads = append(reqPayloads, use), append(respPayloads, use)
+		// And make these messages larger than one event carries, with
+		// the proposals behind 6 KB of vendor ID.
+		big := []ikt.Payload{{Type: 43, Body: make([]byte, 6000)}}
+		reqPayloads, respPayloads = append(big, reqPayloads...), append(big, respPayloads...)
 	}
 	if _, err := init.Write(wrap(ikt.Message(false, reqPayloads...))); err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 4096)
+	buf := make([]byte, 16384)
 	resp.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, from, err := resp.ReadFromUDP(buf)
 	if err != nil {

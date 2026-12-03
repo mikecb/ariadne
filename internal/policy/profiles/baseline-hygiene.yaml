@@ -62,6 +62,11 @@ rules:
     severity: high
     advice: IKEv1 is deprecated (RFC 9395); move to IKEv2.
     match: {kind: handshake, protocol: ike, version: IKEv1}
+  - id: ike-v1-aggressive-psk
+    title: IKEv1 aggressive mode with a pre-shared key
+    severity: high
+    advice: Aggressive mode sends a hash made from the pre-shared key unencrypted, so anyone who records the exchange can guess the key offline.
+    match: {kind: handshake, protocol: ike, ike_mode: aggressive, ike_auth: ["psk", "xauth-psk"]}
   - id: ike-weak-key-exchange
     title: Weak IKE key-exchange group
     severity: high

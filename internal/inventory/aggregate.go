@@ -65,7 +65,7 @@ func (a *Aggregator) Add(h Handshake) {
 	case h.SSH != nil:
 		k.version, k.kex, k.cipher, k.auth = "2.0", h.SSH.Kex, h.SSH.CipherC2S, h.SSH.HostKey
 	case h.IKE != nil:
-		k.version, k.kex, k.cipher = h.IKE.Version, h.IKE.Kex(), h.IKE.Encr
+		k.version, k.kex, k.cipher, k.auth = h.IKE.Version, h.IKE.Kex(), h.IKE.Encr, h.IKE.Auth
 	}
 	if a.m == nil {
 		a.m = map[usageKey]*Usage{}

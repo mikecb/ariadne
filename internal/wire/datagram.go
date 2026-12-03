@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mikecb/ariadne/internal/decode/ikewire"
@@ -19,6 +20,49 @@ import (
 type dgramKey struct {
 	cookie uint64
 	remote netip.AddrPort
+}
+
+// A datagram larger than one event arrives as several, in order: the offset
+// of each is in Seq, and FlagLast marks the final one.
+type partKey struct {
+	dgramKey
+	dir uint8
+}
+
+type part struct {
+	data []byte
+	wall time.Time
+}
+
+// whole returns the datagram e completes, if it completes one.
+func (t *Tracker) whole(e Event, now time.Time) (Event, bool) {
+	last := e.Flags&FlagLast != 0
+	if e.Seq == 0 && last && len(t.parts) == 0 {
+		return e, true
+	}
+	k := partKey{dgramKey{e.Cookie, remoteOf(e)}, e.Dir}
+	p := t.parts[k]
+	delete(t.parts, k)
+	if int(e.Seq) != len(p.data) {
+		// An event was lost. What is left is no use unless it is a start.
+		if e.Seq != 0 {
+			return e, false
+		}
+		p.data = nil
+	}
+	if e.Seq == 0 && last {
+		return e, true
+	}
+	p.data, p.wall = append(p.data, e.Data...), now
+	if !last {
+		if t.parts == nil {
+			t.parts = map[partKey]part{}
+		}
+		t.parts[k] = p
+		return e, false
+	}
+	e.Data, e.Seq = p.data, 0
+	return e, true
 }
 
 // endpoint is what the QUIC and IKE handlers share.
@@ -137,6 +181,9 @@ type ikeConn struct {
 	endpoint
 	req, resp      *ikewire.Message
 	initiatorLocal bool
+	// retried is set when the responder turned the first request down with
+	// a notification, and the initiator is expected to send another.
+	retried bool
 }
 
 func (t *Tracker) ike(e Event, now time.Time) {
@@ -154,12 +201,26 @@ func (t *Tracker) ike(e Event, now time.Time) {
 	if c.emitted {
 		return
 	}
-	if m.Response {
+	switch {
+	case m.Version == "IKEv1" && len(m.Proposals) == 0:
+		// The later messages of main mode: key exchange and identities.
+		return
+	case m.Response && len(m.Proposals) == 0:
+		// IKEv2: no proposal was selected. The responder wants another
+		// key-exchange method or a cookie, and the initiator starts again
+		// with the same SPI. If it never does, the request is reported
+		// when the connection goes idle.
+		c.retried = true
+		if c.req == nil {
+			c.initiatorLocal = e.Dir == DirIngress
+		}
+		return
+	case m.Response:
 		c.resp = m
 		if c.req == nil {
 			c.initiatorLocal = e.Dir == DirIngress
 		}
-	} else {
+	default:
 		c.req, c.initiatorLocal = m, e.Dir == DirEgress
 	}
 	if c.req != nil && c.resp != nil {
@@ -177,10 +238,10 @@ func (t *Tracker) finishIKE(c *ikeConn) {
 	if c.initiatorLocal {
 		h.Role = "client"
 	}
-	out := &inventory.IKE{}
+	out := &inventory.IKE{Retried: c.retried}
 	h.IKE = out
 	if c.req != nil {
-		out.Version = c.req.Version
+		out.Version, out.Mode = c.req.Version, c.req.Mode
 		for _, p := range c.req.Proposals {
 			for _, g := range p.KE {
 				out.OfferedKE = appendUnique(out.OfferedKE, ikewire.KEName(g))
@@ -195,30 +256,34 @@ func (t *Tracker) finishIKE(c *ikeConn) {
 	if c.resp == nil {
 		h.Partial = append(h.Partial, "no-response")
 	} else {
-		out.Version = c.resp.Version
+		out.Version, out.Mode = c.resp.Version, c.resp.Mode
 	}
 	if c.req == nil {
 		h.Partial = append(h.Partial, "no-request")
 	}
-	// IKEv1 proposals are not decoded, and a response without a selected
-	// proposal (for example a request to retry with another group) settles nothing.
 	if c.resp != nil && len(c.resp.Proposals) > 0 {
 		p := c.resp.Proposals[0]
-		out.Encr, out.PRF, out.Integrity = first(p.Encr), first(p.PRF), first(p.Integ)
+		out.Encr, out.PRF, out.Integrity, out.Auth = first(p.Encr), first(p.PRF), first(p.Integ), first(p.Auth)
+		if out.Version == "IKEv2" && isAEAD(out.Encr) {
+			out.Integrity = ""
+		}
 		group := c.resp.KEGroup
 		if group == 0 && len(p.KE) > 0 {
 			group = p.KE[0]
 		}
-		pq := ikewire.IsPQ(group)
+		// Post-quantum alone, or alongside a classical exchange?
+		pq, classical := ikewire.IsPQ(group), group != 0 && !ikewire.IsPQ(group)
 		if group != 0 {
 			out.KE = ikewire.KEName(group)
 		}
 		for _, g := range p.AddKE {
 			out.AddKE = append(out.AddKE, ikewire.KEName(g))
-			pq = pq || ikewire.IsPQ(g)
+			pq, classical = pq || ikewire.IsPQ(g), classical || !ikewire.IsPQ(g)
 		}
 		out.PPK = c.resp.UsePPK && (c.req == nil || c.req.UsePPK)
 		switch {
+		case pq && !classical:
+			h.KexQuantum = inventory.QuantumPQ
 		case pq:
 			h.KexQuantum = inventory.QuantumHybrid
 		case out.PPK:
@@ -235,6 +300,11 @@ func (t *Tracker) finishIKE(c *ikeConn) {
 // sweepDatagrams reports idle handshakes with what was recovered and forgets
 // connections that have gone quiet.
 func (t *Tracker) sweepDatagrams(now time.Time, flush bool) {
+	for k, p := range t.parts {
+		if flush || now.Sub(p.wall) >= t.Idle {
+			delete(t.parts, k)
+		}
+	}
 	for k, c := range t.quics {
 		if idle := now.Sub(c.lastWall); flush || idle >= t.Idle {
 			t.finishQUIC(c, true)
@@ -251,6 +321,10 @@ func (t *Tracker) sweepDatagrams(now time.Time, flush bool) {
 			}
 		}
 	}
+}
+
+func isAEAD(encr string) bool {
+	return strings.Contains(encr, "gcm") || strings.Contains(encr, "ccm") || strings.HasPrefix(encr, "chacha20")
 }
 
 func first(s []string) string {

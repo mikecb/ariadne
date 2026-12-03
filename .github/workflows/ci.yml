@@ -72,6 +72,20 @@ jobs:
       - name: Kernel ${{ matrix.version }}
         run: sudo env "PATH=$PATH" scripts/test-kernel.sh ${{ matrix.release }} ${{ matrix.version }} "${{ matrix.tests }}"
 
+  interop:
+    # Against other implementations: QUIC with quic-go, IKE between
+    # strongSwan daemons.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: QUIC versions 1 and 2, with and without Retry, against quic-go
+        run: cd interop && sudo env "PATH=$PATH" go test -count=1 -v ./...
+      - name: IKEv2 and IKEv1 between strongSwan daemons
+        run: sudo env "PATH=$PATH" scripts/test-ike.sh
+
   package:
     runs-on: ubuntu-24.04
     steps:
