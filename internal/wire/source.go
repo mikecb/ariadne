@@ -24,6 +24,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/kver"
 )
 
 // Options configures a Source.
@@ -143,7 +144,8 @@ func Open(opts Options) (*Source, error) {
 	}
 	s.ownersSpec = spec.Maps["owners"].Copy()
 	if s.coll, err = ebpf.NewCollection(spec); err != nil {
-		return nil, fmt.Errorf("load BPF programs: %w", err)
+		// 5.8 brought the ring buffer the capture program reports through.
+		return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "handshake capture", 5, 8)
 	}
 	for _, a := range []struct {
 		t    ebpf.AttachType

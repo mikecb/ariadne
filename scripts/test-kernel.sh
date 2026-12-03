@@ -2,10 +2,13 @@
 # Run the tests that load eBPF programs on another kernel: boot one of
 # Ubuntu's kernel builds in QEMU with the test binaries in its initramfs.
 #
-# Usage: scripts/test-kernel.sh RELEASE VERSION
-#   e.g. scripts/test-kernel.sh focal 5.4     Ubuntu 20.04's 5.4
-#        scripts/test-kernel.sh jammy 5.15    Ubuntu 22.04's 5.15
+# Usage: scripts/test-kernel.sh RELEASE VERSION [TESTS]
+#   e.g. scripts/test-kernel.sh jammy 5.15         Ubuntu 22.04's 5.15, everything
+#        scripts/test-kernel.sh focal 5.8 "wire kcrypto"
 # VERSION is a prefix; the newest matching build in RELEASE-updates is used.
+# TESTS are the packages whose tests must pass, default "wire kcrypto ossl".
+# The OpenSSL probes need 5.15, and capture needs 5.8, so older kernels are
+# run with a shorter list; "ariadne doctor" output shows what they refuse.
 #
 # Needs qemu-system-x86_64, busybox-static, cpio, curl and the openssl command.
 # x86_64 only. Uses KVM when /dev/kvm is usable and emulation otherwise, which
@@ -13,8 +16,9 @@
 # varies the kernel and nothing else.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-release=${1:?usage: test-kernel.sh RELEASE VERSION}
-want=${2:?usage: test-kernel.sh RELEASE VERSION}
+release=${1:?usage: test-kernel.sh RELEASE VERSION [TESTS]}
+want=${2:?usage: test-kernel.sh RELEASE VERSION [TESTS]}
+tests=${3:-wire kcrypto ossl}
 archive=http://archive.ubuntu.com/ubuntu
 
 work=$(mktemp -d)
@@ -45,6 +49,7 @@ for f in "$openssl" $(ldd "$openssl" | grep -o '/[^ ]*'); do
 	cp -L "$f" "$root$f"
 done
 echo "127.0.0.1 localhost" >"$root/etc/hosts"
+echo "$tests" >"$root/tests/list"
 cat >"$root/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
@@ -60,7 +65,7 @@ ip link set lo up
 echo "=== kernel $(uname -r)"
 ariadne doctor
 rc=0
-for t in wire kcrypto ossl; do
+for t in $(cat /tests/list); do
 	echo "=== $t"
 	(cd /tests/$t && ./$t.test -test.v >/tmp/out 2>&1) || rc=1
 	grep -Ev '^=== (RUN|PAUSE|CONT)' /tmp/out

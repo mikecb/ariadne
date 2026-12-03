@@ -54,13 +54,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {release: focal, version: "5.4"}
-          - {release: focal, version: "5.8"}
-          - {release: focal, version: "5.11"}
-          - {release: jammy, version: "5.15"}
-          - {release: jammy, version: "5.19"}
-          - {release: jammy, version: "6.2"}
-          - {release: jammy, version: "6.5"}
+          # Capture and kernel crypto work from 5.8; the OpenSSL probes
+          # need 5.15. Nothing loads on 5.4, so it is not run.
+          - {release: focal, version: "5.8", tests: "wire kcrypto"}
+          - {release: focal, version: "5.11", tests: "wire kcrypto"}
+          - {release: jammy, version: "5.15", tests: "wire kcrypto ossl"}
+          - {release: jammy, version: "5.19", tests: "wire kcrypto ossl"}
+          - {release: jammy, version: "6.2", tests: "wire kcrypto ossl"}
+          - {release: jammy, version: "6.5", tests: "wire kcrypto ossl"}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +70,7 @@ jobs:
           go-version-file: go.mod
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio
       - name: Kernel ${{ matrix.version }}
-        run: sudo env "PATH=$PATH" scripts/test-kernel.sh ${{ matrix.release }} ${{ matrix.version }}
+        run: sudo env "PATH=$PATH" scripts/test-kernel.sh ${{ matrix.release }} ${{ matrix.version }} "${{ matrix.tests }}"
 
   package:
     runs-on: ubuntu-24.04

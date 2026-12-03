@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/kver"
 )
 
 // Selector chooses workloads to probe.
@@ -177,7 +178,8 @@ func Open(opts Options) (*Manager, error) {
 	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}}
 	if err := loadOsslObjects(&m.objs, nil); err != nil {
-		return nil, fmt.Errorf("load BPF programs: %w", err)
+		// The probes tell their targets apart by attach cookie, new in 5.15.
+		return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "OpenSSL probes", 5, 15)
 	}
 	if cost, err := m.calibrate(); err == nil {
 		m.HitCost, m.Calibrated = cost, true
