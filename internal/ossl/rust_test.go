@@ -156,9 +156,10 @@ func TestRustProbes(t *testing.T) {
 		}},
 		{bin: "rustcrypto", pure: true, want: map[string]uint64{
 			"keygen X25519": 3, "key-agreement X25519": 3,
-			// Each ECDSA key, and each party to an agreement.
-			"keygen EC-P-256": 9, "key-agreement ECDH-P-256": 3, "sign ECDSA-P-256": 3, "verify ECDSA-P-256": 3,
-			"keygen EC-P-384": 9, "key-agreement ECDH-P-384": 3, "sign ECDSA-P-384": 3, "verify ECDSA-P-384": 3,
+			// Each ECDSA key, and the one party to an agreement whose
+			// public key is computed.
+			"keygen EC-P-256": 6, "key-agreement ECDH-P-256": 3, "sign ECDSA-P-256": 3, "verify ECDSA-P-256": 3,
+			"keygen EC-P-384": 6, "key-agreement ECDH-P-384": 3, "sign ECDSA-P-384": 3, "verify ECDSA-P-384": 3,
 			"keygen ED25519": 3, "sign ED25519": 3, "verify ED25519": 3,
 			"keygen ML-KEM-768": 3, "encapsulate ML-KEM-768": 3, "decapsulate ML-KEM-768": 3,
 			"keygen ML-KEM-1024": 3, "encapsulate ML-KEM-1024": 3, "decapsulate ML-KEM-1024": 3,

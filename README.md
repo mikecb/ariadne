@@ -160,8 +160,11 @@ What it cannot do:
 - What the compiler inlined is not seen, which in the pure-Rust crates
   depends on the build. In the builds checked: PKCS #1 v1.5 encryption is
   counted and not timed, and the record that includes it says so; PKCS #1
-  v1.5 decryption is not seen at all. An Ed25519 key loaded from bytes is
-  counted as a key generated. A crate's version is reported where its
+  v1.5 decryption is not seen at all.
+- In the pure-Rust crates a key pair is counted when its public key is
+  computed: an EC, Ed25519 or X25519 key whose public key never is (one
+  side's key in a bare ECDH, say) is not counted, and a key loaded from
+  its secret bytes is. A crate's version is reported where its
   source paths are in the program, which for most is not the case.
 - For aws-lc-rs, the curve comes from reading one pointer out of the key
   (which curve it is on, nothing of the key itself). If a future AWS-LC
@@ -169,8 +172,8 @@ What it cannot do:
 
 Checked with aws-lc-rs 1.19 (AWS-LC built by aws-lc-sys 0.47), ring
 0.17.14, and `p256`/`p384` 0.13, `ecdsa` 0.16, `rsa` 0.9, `ml-kem` 0.2,
-`ed25519-dalek` 2 and `x25519-dalek` 2, built by Rust 1.90 and 1.97, which
-name functions differently: a program doing a known number of each
+`ed25519-dalek` 2 and `x25519-dalek` 2, built by Rust 1.90, 1.97 and 1.100
+(1.90 names functions differently from the others, and 1.100 inlines more): a program doing a known number of each
 operation gives exact counts, and so do handshakes between a rustls 0.23
 client and server on each library. Not run on ARM64 outside CI, and not
 against other versions of these crates.

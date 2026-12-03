@@ -173,8 +173,12 @@ func nt(library, algorithm string, op uint64, curve bool, funcs []string) namedT
 func pureRustTargets() (t []namedTarget) {
 	const ec, ecdsa = "elliptic-curve", "ecdsa"
 	t = append(t,
-		namedTarget{library: ec, algorithm: "EC", op: opKeygen, curve: true, funcs: []string{"elliptic_curve::scalar::nonzero::NonZeroScalar::random",
-			"ecdsa::signing::SigningKey::random"}},
+		// A key is counted when its public key is computed, a scalar
+		// multiplication of the curve's generator that survives inlining
+		// where drawing the secret scalar does not. Inside an agreement or
+		// a signature the multiplication is not counted.
+		namedTarget{library: ec, algorithm: "EC", op: opKeygen, curve: true, funcs: []string{"elliptic_curve::public_key::PublicKey::from_secret_scalar",
+			"ecdsa::signing::SigningKey::random", "<primeorder::projective::ProjectivePoint as core::ops::arith::Mul>::mul"}},
 		namedTarget{library: ec, algorithm: "ECDH", op: opDerive, curve: true, funcs: []string{"elliptic_curve::ecdh::diffie_hellman"}},
 		namedTarget{library: ecdsa, algorithm: "ECDSA", op: opSign, curve: true, funcs: []string{"ecdsa::hazmat::sign_prehashed",
 			"<* as ecdsa::hazmat::SignPrimitive>::try_sign_prehashed_rfc6979", "ecdsa::hazmat::SignPrimitive::try_sign_prehashed_rfc6979",
@@ -508,7 +512,7 @@ func rustCrateIdents() []string {
 			if crate, _, ok := strings.Cut(f, "::"); ok {
 				add(strings.ReplaceAll(t.library, "-", "_"))
 				// A function of another crate's that does the operation.
-				if !strings.Contains(crate, "<") {
+				if crate = strings.TrimPrefix(crate, "<"); !strings.ContainsAny(crate, "* ") {
 					add(crate)
 				}
 			}

@@ -457,6 +457,10 @@ and the pure-Rust public-key crates: RustCrypto's (`elliptic-curve` with
     Where a build inlined one, the next one listed may still be there
     (ML-KEM encapsulation falls back to the K-PKE encryption inside it,
     which a decapsulation also calls but, being nested, is not counted).
+    A key pair is counted when its public key is computed (for EC, the
+    generator multiplication, which Rust 1.100 kept where it inlined every
+    function that draws the secret scalar), and not inside an agreement or
+    signature, where that multiplication is nested.
     PKCS #1 v1.5 encryption is often inlined whole except for its padding
     function, which is then probed at entry and counted without a time
     (cookie bit 43); a record that includes such counts is marked untimed.
@@ -485,7 +489,8 @@ and the pure-Rust public-key crates: RustCrypto's (`elliptic-curve` with
     `ML-KEM`.
 - **Checked** on x86_64 with aws-lc-rs 1.19, ring 0.17.14, and `p256`/`p384`
   0.13, `ecdsa` 0.16, `rsa` 0.9, `ml-kem` 0.2, `ed25519-dalek` 2 and
-  `x25519-dalek` 2, built by Rust 1.90 (legacy mangling) and 1.97 (v0):
+  `x25519-dalek` 2, built by Rust 1.90 (legacy mangling), 1.97 and 1.100
+  (v0):
   exact counts from a program doing a known number of each operation (for
   the pure-Rust one, without curves under the legacy mangling), and from
   three full handshakes between a
@@ -496,8 +501,9 @@ and the pure-Rust public-key crates: RustCrypto's (`elliptic-curve` with
   tried, and AWS-LC's internal function names can change. The FIPS build of
   AWS-LC and the `boring` crate were not tried. In the pure-Rust crates
   what is inlined depends on the build (in the ones checked, PKCS #1 v1.5
-  decryption is not seen, and its encryption is counted untimed); an
-  Ed25519 key loaded from bytes counts as generated; ML-DSA, SLH-DSA and
+  decryption is not seen, and its encryption is counted untimed); a key
+  whose public key is never computed is not counted, one loaded from its
+  secret bytes is; ML-DSA, SLH-DSA and
   `k256`'s ECDSA were not tried. Symmetric ciphers, digests and key sizes
   are not reported. A hybrid key exchange is reported as its parts.
 
