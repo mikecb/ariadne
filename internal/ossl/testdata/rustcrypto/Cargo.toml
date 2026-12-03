@@ -6,6 +6,19 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+# Listed, and not in src/bin, which the repository's ignore rules would hide.
+[[bin]]
+name = "awslc"
+path = "src/awslc.rs"
+
+[[bin]]
+name = "ring"
+path = "src/ring.rs"
+
+[[bin]]
+name = "tls"
+path = "src/tls.rs"
+
 [dependencies]
 aws-lc-rs = "1"
 ring = "0.17"
