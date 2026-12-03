@@ -33,7 +33,11 @@
  *               caller is only asking for the output length
  *   bit  41     only count when EVP_PKEY_CTX.operation is key generation
  *               (EVP_PKEY_generate also serves parameter generation)
+ *
+ * Flavor 16 is a Go function instead: bits 24-39 then identify the algorithm,
+ * the call is counted on entry, and nothing is read from the process.
  */
+#define FLAVOR_GO 16
 #define EVP_PKEY_OP_KEYGEN 4
 #define OP_CALIBRATE 255
 
@@ -107,6 +111,21 @@ static __always_inline int entry(struct pt_regs *ctx)
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
 	count_hit(id >> 32);
+
+	if (((cookie >> 16) & 0xff) == FLAVOR_GO) {
+		/* A Go function: the loader knows the algorithm from which
+		 * function this is. Count the call; there is no return probe. */
+		struct agg_key k = { .tgid = id >> 32, .op = op, .nid = (cookie >> 24) & 0xffff, .flavor = FLAVOR_GO };
+		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
+		if (!v) {
+			static const struct agg_val zero;
+			bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
+			v = bpf_map_lookup_elem(&aggs, &k);
+		}
+		if (v)
+			__sync_fetch_and_add(&v->count, 1);
+		return 0;
+	}
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
 	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {

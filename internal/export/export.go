@@ -267,7 +267,7 @@ func Table(w io.Writer, r Report) error {
 	}
 
 	if r.ProbesOn || len(r.LibraryOps) > 0 {
-		fmt.Fprintln(w, "\nLIBRARY OPERATIONS (opted-in workloads only)")
+		fmt.Fprintln(w, "\nLIBRARY OPERATIONS (probed workloads only)")
 		if len(r.LibraryOps) == 0 {
 			fmt.Fprintln(w, "None observed.")
 		} else {
@@ -275,6 +275,12 @@ func Table(w io.Writer, r Report) error {
 			fmt.Fprintln(tw, "WORKLOAD\tLIBRARY\tOPERATION\tALGORITHM\tQUANTUM\tCOUNT\tMEAN\tP50\tP99\tPROBE COST")
 			unreliable := false
 			for _, o := range r.LibraryOps {
+				if o.Untimed {
+					// Counted, not timed: Go programs.
+					fmt.Fprintf(tw, "%s\t%s %s\t%s\t%s\t%s\t%d\t-\t-\t-\t-\n", shorten(o.Workload.Name()), o.Library, o.Layout,
+						o.Op, o.Algorithm, dash(o.Quantum), o.Count)
+					continue
+				}
 				mark := ""
 				if !o.LatencyReliable {
 					mark, unreliable = "*", true

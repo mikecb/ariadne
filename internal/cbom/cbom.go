@@ -212,6 +212,11 @@ func Write(w io.Writer, in Input) error {
 		wl := b.workload(o.Workload.Name())
 		ref := b.algorithm(publicKey(o.Algorithm, opPrimitive(o.Op)))
 		b.depend(wl, ref)
+		if o.Untimed {
+			b.prop(wl, "ariadne:observed", fmt.Sprintf("%s %s op=%s algorithm=%s quantum=%s count=%d",
+				o.Library, o.Layout, o.Op, o.Algorithm, dash(o.Quantum), o.Count))
+			continue
+		}
 		b.prop(wl, "ariadne:observed", fmt.Sprintf("%s %s op=%s algorithm=%s quantum=%s count=%d mean_us=%.1f latency_reliable=%t",
 			o.Library, o.Layout, o.Op, o.Algorithm, dash(o.Quantum), o.Count, o.MeanMicros, o.LatencyReliable))
 	}

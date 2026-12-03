@@ -189,8 +189,10 @@ type Library struct {
 type LibraryOp struct {
 	Time     time.Time `json:"time"`
 	Workload Workload  `json:"workload"`
-	Library  string    `json:"library"` // "openssl"
-	Layout   string    `json:"layout"`  // struct layout family the probes used: "1.1" or "3"
+	Library  string    `json:"library"` // "openssl" or "go"
+	// Layout is the struct layout family the probes used for OpenSSL ("1.1",
+	// "3" or "4"), and the Go version for a Go program.
+	Layout string `json:"layout"`
 	// Op is keygen, key-agreement, encapsulate, decapsulate, sign, verify,
 	// encrypt, decrypt, kdf or mac.
 	Op        string `json:"op"`
@@ -210,6 +212,9 @@ type LibraryOp struct {
 	// such as hybrid KEMs.
 	ProbeOverheadMicros float64 `json:"probe_overhead_us"`
 	LatencyReliable     bool    `json:"latency_reliable"`
+	// Untimed is true where operations can only be counted (Go programs):
+	// the latency fields are then empty, not zero measurements.
+	Untimed bool `json:"untimed,omitempty"`
 	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
 	Log2NS []uint64 `json:"log2_ns,omitempty"`
 }

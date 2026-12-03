@@ -59,7 +59,7 @@ and CAP_NET_ADMIN) and a cgroup v2 mount.
 var coverageGaps = []string{
 	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
-	"connections established before the capture started, and TLS that begins more than 16 packets into a connection",
+	"connections established before the capture started, and TLS that begins later in a connection than --tls-upgrade-packets looks",
 	"IKEv2 authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
 }
 
@@ -338,7 +338,7 @@ func cmdRun(args []string) error {
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
 	var selectors, excluded []ossl.Selector
 	probeMode := "auto"
-	fs.Func("openssl-probe", "probe OpenSSL public-key operations: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
+	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL and Go programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
 		switch v {
 		case "auto", "none":
 			probeMode, selectors = v, nil
@@ -353,6 +353,7 @@ func cmdRun(args []string) error {
 		excluded = append(excluded, s)
 		return err
 	})
+	goProbes := fs.Bool("go-probes", true, "where probes are on, also count public-key operations in Go programs' own crypto")
 	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
@@ -457,7 +458,7 @@ func cmdRun(args []string) error {
 			sel = []ossl.Selector{all}
 		}
 		m, err := ossl.Open(ossl.Options{Selectors: sel, Exclude: excluded, Budget: *budget / 100,
-			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup})
+			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup, NoGo: !*goProbes})
 		switch {
 		case err != nil && probeMode == "explicit":
 			return fmt.Errorf("OpenSSL probes: %w", err)
@@ -486,9 +487,9 @@ func cmdRun(args []string) error {
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}
-		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL and Go probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
 		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
-		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying OpenSSL probes.")
+		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying library probes.")
 		hitCost.Set(probes.HitCost.Seconds())
 		reg.OnScrape(func() {
 			col.mu.Lock() // Poll runs under the same lock
@@ -629,7 +630,7 @@ func cmdRun(args []string) error {
 			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
 		}
 		if probes != nil {
-			gaps = append([]string{fmt.Sprintf("OpenSSL operations in opted-in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes", *interval)}, gaps...)
+			gaps = append([]string{fmt.Sprintf("OpenSSL and Go operations in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
 		}
 		if *kernel && events == nil {
 			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)
