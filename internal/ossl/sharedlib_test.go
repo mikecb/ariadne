@@ -153,13 +153,19 @@ func buildC(t *testing.T, src string, pkgs ...string) string {
 			i--
 		}
 	}
-	flags, err := exec.Command("pkg-config", append([]string{"--cflags", "--libs"}, pkgs...)...).Output()
-	if err != nil {
-		skipOrFail(t, "pkg-config "+strings.Join(pkgs, " ")+": install their development packages")
+	var flags []byte
+	if len(pkgs) > 0 {
+		var err error
+		if flags, err = exec.Command("pkg-config", append([]string{"--cflags", "--libs"}, pkgs...)...).Output(); err != nil {
+			skipOrFail(t, "pkg-config "+strings.Join(pkgs, " ")+": install their development packages")
+		}
 	}
 	bin := filepath.Join(t.TempDir(), filepath.Base(strings.TrimSuffix(src, ".c")))
 	args := append(append([]string{"-O2", src, "-o", bin}, strings.Fields(string(flags))...), libs...)
 	if out, err := exec.Command("cc", args...).CombinedOutput(); err != nil {
+		if len(pkgs) == 0 && strings.Contains(string(out), "No such file") {
+			skipOrFail(t, "cc "+strings.Join(libs, " ")+": install the development package\n"+string(out))
+		}
 		t.Fatalf("cc: %v\n%s", err, out)
 	}
 	return bin
@@ -253,21 +259,23 @@ func TestLeancryptoSets(t *testing.T) {
 			found[name] = true
 		}
 		c := namedCookie(i, 1, 0)
-		base := c >> presetBit
-		if c&(setPtrBit|setValueBit) == 0 || (c&setValueBit != 0) != tg.setValue || base == 0 {
+		if c&(setPtrBit|setValueBit) == 0 || (c&setValueBit != 0) != tg.setValue || !tg.setValue && c>>presetBit != 0 {
 			t.Errorf("%s: cookie %#x", tg.funcs[0], c)
 		}
-		// The kernel side: the marker is the base plus the set, less one.
-		names := map[string][]string{"ML-KEM": {"1024", "768", "512"}, "ML-DSA": {"87", "65", "44"}}[tg.set]
+		// The kernel side: the set, flagged, is the mark.
+		alg := strings.TrimPrefix(tg.set, "lc-")
+		names := map[string][]string{"ML-KEM": {"1024", "768", "512"}, "ML-DSA": {"87", "65", "44"}}[alg]
 		for set, n := range names {
-			nid := int32(i) | int32(base+uint64(set))<<16
-			if _, alg, _, _, _ := namedAlgorithm(nid); alg != tg.set+"-"+n {
-				t.Errorf("%s, set %d: %q", tg.funcs[0], set+1, alg)
+			nid := int32(i) | int32(setMark|(set+1))<<16
+			if _, got, _, _, _ := namedAlgorithm(nid); got != alg+"-"+n {
+				t.Errorf("%s, set %d: %q", tg.funcs[0], set+1, got)
 			}
 		}
-		// An unknown set: the kernel side leaves the marker at 0.
-		if _, alg, _, _, _ := namedAlgorithm(int32(i)); alg != tg.set {
-			t.Errorf("%s, no set: %q", tg.funcs[0], alg)
+		// An unknown set, and none read.
+		for _, mark := range []int32{setMark | 7, 0} {
+			if _, got, _, _, _ := namedAlgorithm(int32(i) | mark<<16); got != alg {
+				t.Errorf("%s, mark %#x: %q", tg.funcs[0], mark, got)
+			}
 		}
 	}
 	for _, f := range []string{"lc_kyber_keypair", "lc_kyber_enc", "lc_kyber_dec", "lc_dilithium_keypair_from_seed", "lc_dilithium_sign", "lc_dilithium_verify"} {

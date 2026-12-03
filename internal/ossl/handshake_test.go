@@ -84,14 +84,17 @@ func serverCert(t *testing.T, dir, kind string) (certFile, keyFile string) {
 	return certFile, keyFile
 }
 
-// clientConfigs are the handshakes made with each server, by the
+// clientConfig is a kind of handshake made with a server, by the
 // certificate it needs.
-var clientConfigs = []struct {
+type clientConfig struct {
 	cert string
 	cfg  func() *tls.Config
 	// want is what the server does in these handshakes.
 	want map[string]uint64
-}{
+}
+
+// clientConfigs are the handshakes made with each server.
+var clientConfigs = []clientConfig{
 	{"ec", func() *tls.Config {
 		return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}}
 	}, map[string]uint64{"keygen X25519": handshakes, "key-agreement X25519": handshakes}},
@@ -109,9 +112,15 @@ var clientConfigs = []struct {
 // its ECDSA signatures are reported.
 func handshakeServer(t *testing.T, server *exec.Cmd, port int, cert, library, ecSign string) {
 	t.Helper()
+	handshakeWith(t, server, port, cert, library, ecSign, clientConfigs)
+}
+
+// handshakeWith is handshakeServer with other handshakes.
+func handshakeWith(t *testing.T, server *exec.Cmd, port int, cert, library, ecSign string, configs []clientConfig) {
+	t.Helper()
 	var cfgs []*tls.Config
 	want := map[string]uint64{}
-	for _, c := range clientConfigs {
+	for _, c := range configs {
 		if c.cert == cert {
 			cfgs = append(cfgs, c.cfg())
 			for k, n := range c.want {
@@ -260,6 +269,58 @@ func TestNSSHandshakes(t *testing.T) {
 			server := exec.Command("selfserv", "-d", db, "-n", cert, "-p", fmt.Sprint(port), "-V", "tls1.2:tls1.3", "-N", "-U", "0")
 			// A signature names no curve in NSS.
 			handshakeServer(t, server, port, cert, "nss", "sign ECDSA")
+		})
+	}
+}
+
+// tls12 is a TLS 1.2 handshake with one cipher suite and the curves it
+// offers. With an ECDSA certificate, its curve must be among them.
+func tls12(suite uint16, curves ...tls.CurveID) func() *tls.Config {
+	return func() *tls.Config {
+		return &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{suite}, CurvePreferences: curves}
+	}
+}
+
+// TestMbedTLSHandshakes counts an Mbed TLS server's side of TLS 1.2
+// handshakes (Mbed TLS 2 has no TLS 1.3): ECDHE over X25519 and P-256 with
+// an ECDSA certificate, and RSA key transport.
+func TestMbedTLSHandshakes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	bin := buildC(t, "testdata/mbedtls/server.c", "-lmbedtls", "-lmbedx509", "-lmbedcrypto")
+	configs := []clientConfig{
+		{"ec", tls12(tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.X25519, tls.CurveP256), map[string]uint64{"keygen X25519": handshakes, "key-agreement X25519": handshakes}},
+		{"ec", tls12(tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.CurveP256), map[string]uint64{"keygen EC-P-256": handshakes, "key-agreement ECDH-P-256": handshakes}},
+		{"rsa", tls12(tls.TLS_RSA_WITH_AES_128_GCM_SHA256, tls.CurveP256), map[string]uint64{"decrypt RSA": handshakes}},
+	}
+	dir := t.TempDir()
+	for _, cert := range []string{"ec", "rsa"} {
+		t.Run(cert, func(t *testing.T) {
+			certFile, keyFile := serverCert(t, dir, cert)
+			port := freePort(t)
+			handshakeWith(t, exec.Command(bin, fmt.Sprint(port), certFile, keyFile), port, cert, "mbedtls", "sign ECDSA-P-256", configs)
+		})
+	}
+}
+
+// TestWolfSSLHandshakes counts a wolfSSL server's side of TLS 1.3
+// handshakes over X25519 and P-256 with an ECDSA certificate, and of TLS 1.2
+// ECDHE with an RSA one.
+func TestWolfSSLHandshakes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	bin := buildC(t, "testdata/wolfssl/server.c", "wolfssl")
+	configs := append(clientConfigs[:2:2],
+		clientConfig{"rsa", tls12(tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.CurveP256),
+			map[string]uint64{"keygen EC-P-256": handshakes, "key-agreement ECDH-P-256": handshakes, "sign RSA": handshakes}})
+	dir := t.TempDir()
+	for _, cert := range []string{"ec", "rsa"} {
+		t.Run(cert, func(t *testing.T) {
+			certFile, keyFile := serverCert(t, dir, cert)
+			port := freePort(t)
+			handshakeWith(t, exec.Command(bin, fmt.Sprint(port), certFile, keyFile), port, cert, "wolfssl", "sign ECDSA-P-256", configs)
 		})
 	}
 }

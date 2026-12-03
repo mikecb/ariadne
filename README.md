@@ -307,6 +307,58 @@ of each operation, as GnuPG calls them, gives exact counts. A `gpg-agent`,
 probed while `gpg` makes Ed25519, X25519 and P-256 keys, signs and
 decrypts, has each of those counted.
 
+### libsodium, Mbed TLS and wolfSSL
+
+Where probes are on they also cover these three
+(`--sodium-probes=false`, `--mbedtls-probes=false` and
+`--wolfssl-probes=false` leave each out). Their exported public-key
+functions are probed, timed, and reported with library `libsodium`,
+`mbedtls` or `wolfssl` and the release, which each keeps in its read-only
+data.
+
+- **libsodium**'s functions name their algorithm: `crypto_box_*`,
+  `crypto_kx_*` and `crypto_scalarmult*` are X25519 (a box is an
+  agreement as well as a cipher), and `crypto_sign_*` Ed25519.
+- **Mbed TLS**: the probes are on `libmbedcrypto`, whose ECDSA, ECDH and
+  RSA functions its TLS calls (`mbedtls_ecdsa_write_signature`,
+  `mbedtls_ecdh_make_public`, `mbedtls_ecdh_calc_secret`,
+  `mbedtls_rsa_pkcs1_decrypt`, ...). The curve is the first field of the
+  group, ECDSA or ECDH context the call is given, and is read from there:
+  `sign ECDSA-P-256`, `key-agreement X25519`.
+- **wolfSSL**: the probes are on wolfCrypt's functions in `libwolfssl`
+  (`wc_ecc_sign_hash`, `wc_ecc_shared_secret`,
+  `wc_curve25519_shared_secret`, `wc_RsaPSS_Sign`, ...). An ECC key
+  points at its curve's parameters, whose id is read. From 5.8, ML-KEM
+  (`wc_MlKemKey_*`) and ML-DSA (`wc_dilithium_*`) are probed too, and the
+  parameter set is read from the key: `encapsulate ML-KEM-768`,
+  `sign ML-DSA-65`.
+
+What it cannot do:
+
+- Before wolfSSL 5.8 its Kyber functions (`wc_KyberKey_*`) could be
+  either Kyber or ML-KEM, depending on how it was built, and are reported
+  as `KYBER768/ML-KEM-768`.
+- In wolfSSL, an ML-DSA call with a context (`wc_dilithium_sign_ctx_msg`)
+  is reported without its parameter set: `sign ML-DSA`.
+- Mbed TLS is checked only at 2.28. In Mbed TLS 3 the probed functions are
+  the same, but the context layout is not checked; in 4.0 the crypto moved
+  to TF-PSA-Crypto, which is not probed. Its `mbedtls_pk_*` functions call
+  the probed ones and are not probed themselves.
+- Botan is not probed: its API is C++, and few programs use its C one.
+  s2n does its crypto with `libcrypto`, which the OpenSSL probes cover.
+- A program that links any of these statically is not probed.
+
+Checked in CI with the libsodium, Mbed TLS and wolfSSL of Ubuntu 22.04 and
+24.04 (1.0.18, 2.28.8 and 5.6.6 on 24.04), on x86_64 and ARM64, and with
+wolfSSL 5.8.2 built from source with ML-KEM and ML-DSA
+(`scripts/build-wolfssl.sh`): a C program doing a known number of each
+operation gives exact counts. So does an Mbed TLS server through TLS 1.2
+handshakes (Mbed TLS 2 has no TLS 1.3) with ECDHE over X25519 and P-256 and
+an ECDSA certificate, and with RSA key transport; and a wolfSSL server
+through TLS 1.3 handshakes over X25519 and P-256 with an ECDSA certificate
+and TLS 1.2 ECDHE handshakes with an RSA one. Their key shares,
+agreements, signatures and RSA decryptions are all counted.
+
 ### Java
 
 ```

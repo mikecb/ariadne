@@ -96,6 +96,8 @@ type Options struct {
 	NoNSS bool
 	// NoGcrypt leaves libgcrypt unprobed.
 	NoGcrypt bool
+	// NoSodium, NoMbedTLS and NoWolfSSL leave those libraries unprobed.
+	NoSodium, NoMbedTLS, NoWolfSSL bool
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -193,13 +195,19 @@ func (m *Manager) library(path string) library {
 	if l.flavor == flavorNSS && m.opts.NoNSS || l.flavor == flavorGcrypt && m.opts.NoGcrypt {
 		l = library{}
 	}
-	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS) {
+	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS || m.opts.NoSodium || m.opts.NoMbedTLS || m.opts.NoWolfSSL) {
 		l = l.without(func(library string) bool {
 			switch library {
 			case "boringssl":
 				return m.opts.NoBoringSSL
 			case "nettle", "leancrypto":
 				return m.opts.NoGnuTLS
+			case "libsodium":
+				return m.opts.NoSodium
+			case "mbedtls":
+				return m.opts.NoMbedTLS
+			case "wolfssl":
+				return m.opts.NoWolfSSL
 			}
 			return m.opts.NoRust
 		})
@@ -483,8 +491,10 @@ func (e unsupportedError) Error() string {
 // attach finds libcrypto in a process and probes it for that process only.
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
-	// Candidates: mapped libcrypto, Nettle's libhogweed, leancrypto, NSS's
-	// libnss3 and libgcrypt, then the executable itself (static link).
+	// Candidates: mapped libcrypto, the other shared libraries probed by
+	// their exports (Nettle's libhogweed, leancrypto, NSS's libnss3,
+	// libgcrypt, libsodium, libmbedcrypto, libwolfssl), then the executable
+	// itself (static link).
 	type candidate struct{ path, mapped string }
 	var candidates []candidate
 	mapped := ""
@@ -501,7 +511,8 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			if crypto && mapped != "" {
 				continue // one libcrypto
 			}
-			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") || strings.HasPrefix(base, "libgcrypt.so") {
+			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") || strings.HasPrefix(base, "libgcrypt.so") ||
+				strings.HasPrefix(base, "libsodium.so") || strings.HasPrefix(base, "libmbedcrypto.so") || strings.HasPrefix(base, "libwolfssl.so") {
 				seen[fields[5]] = true
 				// Through the process's own root, so container copies resolve.
 				candidates = append(candidates, candidate{filepath.Join(root, "root", fields[5]), fields[5]})
