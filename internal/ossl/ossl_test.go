@@ -74,6 +74,9 @@ func TestClassify(t *testing.T) {
 	if algorithm(3, 0, "X25519") != "X25519" || algorithm(3, 0, "\x01garbage") != "unidentified" || algorithm(3, 0, "") != "unidentified" {
 		t.Error("OpenSSL 3 name validation")
 	}
+	if algorithm(4, 0, "X25519") != "X25519" || algorithm(4, 0, "") != "unidentified" {
+		t.Error("OpenSSL 4 names")
+	}
 	if algorithm(1, 1034, "") != "X25519" || algorithm(1, 77777, "") != "nid:77777" || algorithm(1, -5, "") != "unidentified" {
 		t.Error("OpenSSL 1.1 NID mapping")
 	}
@@ -133,15 +136,43 @@ func builds(t *testing.T) []build {
 		// binary reports. (Looking for a libcrypto file instead is wrong: a
 		// host can have both 1.1 and 3 installed.)
 		switch {
+		case major == 4:
+			b.layout = "4"
 		case major == 3:
 			b.layout = "3"
 		case major == 1 && minor == 1:
 			b.layout = "1.1"
 		}
-		b.mlkem = major == 3 && minor >= 5
+		b.mlkem = major == 3 && minor >= 5 || major == 4
 		usable = append(usable, b)
 	}
 	return usable
+}
+
+// supported returns the builds the probes can attach to, and skips the test
+// if there are none.
+func supported(t *testing.T) []build {
+	var out []build
+	for _, b := range builds(t) {
+		if b.layout != "" {
+			out = append(out, b)
+		}
+	}
+	if len(out) == 0 {
+		skipOrFail(t, "no openssl binary of a supported version available")
+	}
+	return out
+}
+
+// skipOrFail skips, unless ARIADNE_REQUIRE_PROBES is set: the distribution
+// matrix sets it, so that an image where nothing was tested fails instead of
+// passing.
+func skipOrFail(t *testing.T, why string) {
+	t.Helper()
+	if os.Getenv("ARIADNE_REQUIRE_PROBES") != "" {
+		t.Fatal(why)
+	}
+	t.Skip(why)
 }
 
 func (b build) cmd(args ...string) *exec.Cmd {
@@ -226,17 +257,17 @@ func findOp(ops []inventory.LibraryOp, op, alg string) *inventory.LibraryOp {
 // as a missing algorithm.
 func TestProbes(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("needs root")
+		skipOrFail(t, "needs root")
 	}
 	bs := builds(t)
 	if len(bs) == 0 {
-		t.Skip("no openssl binary available")
+		skipOrFail(t, "no openssl binary available")
 	}
 	for _, b := range bs {
 		t.Run(b.name, func(t *testing.T) {
 			t.Logf("OpenSSL %s, expecting layout %q", b.version, b.layout)
 			if b.layout == "" {
-				t.Skipf("OpenSSL %s is not a version the probes support", b.version)
+				skipOrFail(t, fmt.Sprintf("OpenSSL %s is not a version the probes support", b.version))
 			}
 			srv, port := startServer(t, b, t.TempDir())
 			sel, _ := ParseSelector(fmt.Sprintf("pid:%d", srv.Process.Pid))
@@ -328,10 +359,7 @@ func TestExcludeAndLimit(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	bs := builds(t)
-	if len(bs) == 0 {
-		t.Skip("no openssl binary available")
-	}
+	bs := supported(t)
 	a, _ := startServer(t, bs[0], t.TempDir())
 	b, _ := startServer(t, bs[0], t.TempDir())
 	selA, _ := ParseSelector(fmt.Sprintf("pid:%d", a.Process.Pid))
@@ -364,10 +392,7 @@ func TestBudget(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
-	bs := builds(t)
-	if len(bs) == 0 {
-		t.Skip("no openssl binary available")
-	}
+	bs := supported(t)
 	srv, port := startServer(t, bs[0], t.TempDir())
 	sel, _ := ParseSelector(fmt.Sprintf("pid:%d", srv.Process.Pid))
 	// A budget no real workload could meet.
@@ -389,5 +414,34 @@ func TestBudget(t *testing.T) {
 	handshake(t, port, tls.X25519)
 	if _, notices := m.Poll(now.Add(3 * time.Second)); len(notices) != 0 || m.Probed() != 0 {
 		t.Errorf("re-attached after removal: %v", notices)
+	}
+}
+
+// TestUnsupportedLibrary checks that a process using a libcrypto the probes
+// refuse is reported, once, rather than silently left out.
+func TestUnsupportedLibrary(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	proc := t.TempDir()
+	for _, pid := range []string{"101", "102"} {
+		dir := filepath.Join(proc, pid)
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, "comm"), []byte("future\n"), 0o644)
+		os.WriteFile(filepath.Join(dir, "maps"), []byte("7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /usr/lib/libcrypto.so.99\n"), 0o644)
+		os.Symlink("/", filepath.Join(dir, "root"))
+	}
+	all, _ := ParseSelector("all")
+	m, err := Open(Options{Selectors: []Selector{all}, Proc: proc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	_, notices := m.Poll(time.Now())
+	if len(notices) != 1 || !strings.Contains(notices[0], "/usr/lib/libcrypto.so.99 is not an OpenSSL version the probes support") || m.Probed() != 0 {
+		t.Errorf("probed %d, notices %v", m.Probed(), notices)
+	}
+	if _, notices := m.Poll(time.Now().Add(2 * time.Minute)); len(notices) != 0 {
+		t.Errorf("reported again: %v", notices)
 	}
 }
