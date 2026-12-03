@@ -7,7 +7,7 @@
 # curl; run after "make build". CI runs it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-image=${OTELCOL_IMAGE:-otel/opentelemetry-collector-contrib:0.115.0}
+image=${OTELCOL_IMAGE:-otel/opentelemetry-collector-contrib:0.165.0}
 work=$(mktemp -d)
 chmod 777 "$work"
 echo test-token >"$work/token"
@@ -38,7 +38,7 @@ receivers:
 exporters:
   file:
     path: /work/logs.json
-  otlphttp/ariadne:
+  otlp_http/ariadne:
     logs_endpoint: http://127.0.0.1:4319/v1/logs
     encoding: json
     headers:
@@ -47,7 +47,7 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      exporters: [file, otlphttp/ariadne]
+      exporters: [file, otlp_http/ariadne]
 YAML
 docker run -d --name ariadne-otelcol --network host -v "$work:/work" "$image" --config /work/config.yaml >/dev/null
 ready=
