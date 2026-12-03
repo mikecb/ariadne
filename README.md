@@ -332,7 +332,7 @@ as a structured value, and `event.name` says which kind
 kernel and agent run are resource attributes (`host.name`, `os.version`,
 `ariadne.run`). Only OTLP/HTTP with the JSON encoding is spoken; a Collector
 forwarding to the aggregator needs `encoding: json` on its `otlp_http`
-exporter (`otlphttp` before Collector 0.165). The agent also honours `OTEL_EXPORTER_OTLP_ENDPOINT`,
+exporter (`otlphttp` in older Collectors). The agent also honours `OTEL_EXPORTER_OTLP_ENDPOINT`,
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_CERTIFICATE` (or their
 `_LOGS_` forms), so `--otlp` can be left out.
 
