@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mikecb/ariadne/internal/inventory"
 	"github.com/mikecb/ariadne/internal/libscan"
 )
 
@@ -251,44 +252,7 @@ func TestRustProbes(t *testing.T) {
 				if c.arg != "" {
 					arg = c.arg
 				}
-				cmd := exec.Command(bin, arg)
-				in, _ := cmd.StdinPipe()
-				outPipe, _ := cmd.StdoutPipe()
-				if err := cmd.Start(); err != nil {
-					t.Fatal(err)
-				}
-				defer func() { in.Close(); cmd.Wait() }()
-				out := bufio.NewReader(outPipe)
-				expect := func(want string) {
-					t.Helper()
-					for {
-						line, err := out.ReadString('\n')
-						if err != nil {
-							t.Fatalf("waiting for %q: %v", want, err)
-						}
-						if strings.TrimSpace(line) == want {
-							return
-						}
-					}
-				}
-				expect("ready")
-
-				sel, _ := ParseSelector(fmt.Sprintf("pid:%d", cmd.Process.Pid))
-				m, err := Open(Options{Selectors: []Selector{sel}, Budget: 1})
-				if err != nil {
-					skipOrFail(t, err.Error())
-				}
-				defer m.Close()
-				if _, notices := m.Poll(time.Now()); len(notices) != 0 || m.Probed() != 1 {
-					t.Fatalf("probed %d, notices %v", m.Probed(), notices)
-				}
-				fmt.Fprintln(in)
-				expect("done")
-				ops, _ := m.Poll(time.Now().Add(time.Second))
-
-				var hits uint64
-				m.objs.Hits.Lookup(uint32(cmd.Process.Pid), &hits)
-				t.Logf("%d probe hits", hits)
+				ops := runProbed(t, bin, arg)
 				got := map[string]uint64{}
 				for _, o := range ops {
 					library := c.library
@@ -330,4 +294,51 @@ func TestRustProbes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// runProbed starts a test program that prints "ready", waits for a line,
+// performs its operations, prints "done" and waits again; and returns what
+// the probes recorded of them.
+func runProbed(t *testing.T, bin string, args ...string) []inventory.LibraryOp {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	in, _ := cmd.StdinPipe()
+	outPipe, _ := cmd.StdoutPipe()
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { in.Close(); cmd.Wait() }()
+	out := bufio.NewReader(outPipe)
+	expect := func(want string) {
+		t.Helper()
+		for {
+			line, err := out.ReadString('\n')
+			if err != nil {
+				t.Fatalf("waiting for %q: %v", want, err)
+			}
+			if strings.TrimSpace(line) == want {
+				return
+			}
+		}
+	}
+	expect("ready")
+
+	sel, _ := ParseSelector(fmt.Sprintf("pid:%d", cmd.Process.Pid))
+	m, err := Open(Options{Selectors: []Selector{sel}, Budget: 1})
+	if err != nil {
+		skipOrFail(t, err.Error())
+	}
+	defer m.Close()
+	if _, notices := m.Poll(time.Now()); len(notices) != 0 || m.Probed() != 1 {
+		t.Fatalf("probed %d, notices %v", m.Probed(), notices)
+	}
+	fmt.Fprintln(in)
+	expect("done")
+	ops, _ := m.Poll(time.Now().Add(time.Second))
+
+	var hits uint64
+	m.objs.Hits.Lookup(uint32(cmd.Process.Pid), &hits)
+	t.Logf("%d probe hits", hits)
+	return ops
 }

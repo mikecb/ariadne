@@ -39,9 +39,10 @@ const flavorNamed = 17
 
 // Cookie bits beyond those of the OpenSSL probes.
 const (
-	markerBit  = 1 << 42 // a marker, not an operation
-	untimedBit = 1 << 43 // counted on entry only
-	presetBit  = 48      // and up: a marker known from the function's name
+	markerBit   = 1 << 42 // a marker, not an operation
+	untimedBit  = 1 << 43 // counted on entry only
+	pointMulBit = 1 << 44 // EC_POINT_mul: keygen, or the next target
+	presetBit   = 48      // and up: a marker known from the function's name
 )
 
 // namedTarget is one operation on one algorithm in one library.
@@ -63,6 +64,9 @@ type namedTarget struct {
 	// untimed: the function is only part of the operation, so its calls are
 	// counted and not timed.
 	untimed bool
+	// pointMul: the function is EC_POINT_mul, a key generation or, by its
+	// arguments, the agreement that is the next target.
+	pointMul bool
 }
 
 // namedMarker completes an algorithm: for the call one of its functions is
@@ -75,8 +79,9 @@ type namedMarker struct {
 	object string
 }
 
-// The libraries, and the prefix each puts on its C symbols, which carries
-// the version of the crate that built it.
+// The libraries, and the prefix each puts on its C symbols, which for the
+// Rust crates carries the version of the crate that built it. BoringSSL
+// linked into a C or C++ program has no prefix (see detectNamed).
 var namedPrefixes = []struct {
 	library string
 	re      *regexp.Regexp
@@ -85,30 +90,41 @@ var namedPrefixes = []struct {
 	{"ring", regexp.MustCompile(`^ring_core_(\d+)_(\d+)_(\d+)_+`)},
 }
 
+// cppStatic is how a C++ compiler names a file-local variable.
+var cppStatic = regexp.MustCompile(`^_ZL\d+`)
+
+// plainCNames are the C functions and variables of the named targets and
+// markers, wanted from an executable whose library puts no prefix on them.
+var plainCNames = func() map[string]bool {
+	out := map[string]bool{}
+	for _, t := range namedTargets {
+		for _, f := range t.funcs {
+			if !strings.Contains(f, "::") {
+				name, _, _ := strings.Cut(f, ":")
+				out[name] = true
+			}
+		}
+	}
+	for _, m := range namedMarkers {
+		if m.object != "" {
+			out[m.object] = true
+		}
+	}
+	return out
+}()
+
 var namedTargets, namedMarkers = buildNamedTargets()
 
 func buildNamedTargets() (t []namedTarget, m []namedMarker) {
-	// AWS-LC, as aws-lc-rs builds it. The functions are the lowest ones
-	// that still say which operation this is; the EVP layer above them
-	// would need the library's struct layouts to name the algorithm.
+	// AWS-LC, as aws-lc-rs builds it.
 	const lc = "aws-lc"
+	t = append(t, ossLegacyTargets(lc)...)
 	t = append(t,
-		nt(lc, "X25519", opKeygen, false, []string{"X25519_keypair"}),
-		nt(lc, "X25519", opDerive, false, []string{"X25519"}),
-		nt(lc, "ED25519", opKeygen, false, []string{"ED25519_keypair", "ED25519_keypair_from_seed"}),
-		nt(lc, "ED25519", opSign, false, []string{"ED25519_sign", "ED25519ctx_sign", "ED25519ph_sign", "ED25519ph_sign_digest"}),
-		nt(lc, "ED25519", opVerify, false, []string{"ED25519_verify", "ED25519ctx_verify", "ED25519ph_verify", "ED25519ph_verify_digest"}),
-		// Only functions whose arguments are part of the library's public
-		// interface, since the curve is found through one of them.
-		nt(lc, "EC", opKeygen, true, []string{"EC_KEY_generate_key:1", "EC_KEY_generate_key_fips:1"}),
-		nt(lc, "ECDH", opDerive, true, []string{"ECDH_compute_key:4", "ECDH_compute_key_fips:4", "ECDH_compute_shared_secret:4"}),
-		nt(lc, "ECDSA", opSign, true, []string{"ECDSA_sign:6", "ECDSA_do_sign:3"}),
-		nt(lc, "ECDSA", opVerify, true, []string{"ECDSA_verify:6", "ECDSA_do_verify:4"}),
-		nt(lc, "RSA", opKeygen, false, []string{"RSA_generate_key_ex", "RSA_generate_key_fips"}),
-		nt(lc, "RSA", opSign, false, []string{"RSA_sign", "RSA_sign_pss_mgf1", "RSA_sign_raw", "rsa_digestsign_no_self_test"}),
-		nt(lc, "RSA", opVerify, false, []string{"RSA_verify", "RSA_verify_pss_mgf1", "RSA_verify_raw", "rsa_digestverify_no_self_test"}),
-		nt(lc, "RSA", opEncrypt, false, []string{"RSA_encrypt", "RSA_public_encrypt"}),
-		nt(lc, "RSA", opDecrypt, false, []string{"RSA_decrypt", "RSA_private_decrypt"}),
+		nt(lc, "ED25519", opSign, false, []string{"ED25519ctx_sign", "ED25519ph_sign", "ED25519ph_sign_digest"}),
+		nt(lc, "ED25519", opVerify, false, []string{"ED25519ctx_verify", "ED25519ph_verify", "ED25519ph_verify_digest"}),
+		nt(lc, "ECDH", opDerive, true, []string{"ECDH_compute_shared_secret:4"}),
+		nt(lc, "RSA", opSign, false, []string{"rsa_digestsign_no_self_test"}),
+		nt(lc, "RSA", opVerify, false, []string{"rsa_digestverify_no_self_test"}),
 	)
 	for _, k := range []string{"512", "768", "1024"} {
 		f := "ml_kem_" + k + "_"
@@ -123,6 +139,44 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 			nt(lc, "ML-DSA-"+k, opKeygen, false, []string{f + "keypair", f + "keypair_internal"}),
 			nt(lc, "ML-DSA-"+k, opSign, false, []string{f + "sign", f + "sign_internal", f + "extmu_sign"}),
 			nt(lc, "ML-DSA-"+k, opVerify, false, []string{f + "verify", f + "verify_internal", f + "extmu_verify"}))
+	}
+
+	// BoringSSL, linked into a C or C++ program. Its post-quantum
+	// functions are named differently from AWS-LC's.
+	const bs = "boringssl"
+	t = append(t, ossLegacyTargets(bs)...)
+	t = append(t,
+		nt(bs, "ED25519", opSign, false, []string{"ED25519_sign_prehashed"}),
+		nt(bs, "ED25519", opVerify, false, []string{"ED25519_verify_prehashed"}),
+		nt(bs, "ECDSA", opSign, true, []string{"ECDSA_sign_p1363:6"}),
+		nt(bs, "ECDSA", opVerify, true, []string{"ECDSA_verify_p1363:5"}),
+		nt(bs, "RSA", opVerify, false, []string{"RSA_verify_PKCS1_PSS_mgf1"}),
+		// BoringSSL's TLS stack does ECDH on these curves itself, with
+		// EC_POINT_mul. In that order: the probe picks the second by the
+		// call's arguments.
+		namedTarget{library: bs, algorithm: "EC", op: opKeygen, curve: true, pointMul: true, funcs: []string{"EC_POINT_mul"}},
+		nt(bs, "ECDH", opDerive, true, nil),
+	)
+	for _, k := range []string{"768", "1024"} {
+		f := "MLKEM" + k + "_"
+		t = append(t,
+			nt(bs, "ML-KEM-"+k, opKeygen, false, []string{f + "generate_key", f + "private_key_from_seed"}),
+			nt(bs, "ML-KEM-"+k, opEncapsulate, false, []string{f + "encap", f + "encap_external_entropy"}),
+			nt(bs, "ML-KEM-"+k, opDecapsulate, false, []string{f + "decap"}))
+	}
+	for _, k := range []string{"44", "65", "87"} {
+		f := "MLDSA" + k + "_"
+		t = append(t,
+			nt(bs, "ML-DSA-"+k, opKeygen, false, []string{f + "generate_key", f + "private_key_from_seed"}),
+			nt(bs, "ML-DSA-"+k, opSign, false, []string{f + "sign", f + "sign_message_representative"}),
+			nt(bs, "ML-DSA-"+k, opVerify, false, []string{f + "verify", f + "verify_message_representative"}))
+	}
+	for _, v := range [][2]string{{"SHA2_128S", "SHA2-128s"}, {"SHAKE_256F", "SHAKE-256f"}} {
+		f, alg := "SLHDSA_"+v[0]+"_", "SLH-DSA-"+v[1]
+		t = append(t,
+			nt(bs, alg, opKeygen, false, []string{f + "generate_key", f + "generate_key_from_seed"}),
+			nt(bs, alg, opSign, false, []string{f + "sign", f + "prehash_sign", f + "prehash_warning_nonstandard_sign"}),
+			nt(bs, alg, opVerify, false, []string{f + "verify", f + "prehash_verify", f + "prehash_warning_nonstandard_verify"}))
 	}
 
 	// ring. Its algorithms are tables of function pointers, so the
@@ -154,12 +208,41 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 		namedMarker{library: lc, name: "P-384", object: "EC_group_p384_storage"},
 		namedMarker{library: lc, name: "P-521", object: "EC_group_p521_storage"},
 		namedMarker{library: lc, name: "secp256k1", object: "EC_group_secp256k1_storage"},
+		namedMarker{library: bs, name: "P-224", object: "EC_group_p224_storage"},
+		namedMarker{library: bs, name: "P-256", object: "EC_group_p256_storage"},
+		namedMarker{library: bs, name: "P-384", object: "EC_group_p384_storage"},
+		namedMarker{library: bs, name: "P-521", object: "EC_group_p521_storage"},
 	)
 	// Known from names, so for any library.
 	for _, v := range rustVariants {
 		m = append(m, namedMarker{name: v.marker})
 	}
 	return t, m
+}
+
+// ossLegacyTargets are the functions AWS-LC and BoringSSL share, from the
+// OpenSSL interface they both started from: the lowest ones that still say
+// which operation this is. The EVP layer above them would need the
+// library's struct layouts to name the algorithm.
+func ossLegacyTargets(lib string) []namedTarget {
+	return []namedTarget{
+		nt(lib, "X25519", opKeygen, false, []string{"X25519_keypair"}),
+		nt(lib, "X25519", opDerive, false, []string{"X25519"}),
+		nt(lib, "ED25519", opKeygen, false, []string{"ED25519_keypair", "ED25519_keypair_from_seed"}),
+		nt(lib, "ED25519", opSign, false, []string{"ED25519_sign"}),
+		nt(lib, "ED25519", opVerify, false, []string{"ED25519_verify"}),
+		// Only functions whose arguments are part of the library's public
+		// interface, since the curve is found through one of them.
+		nt(lib, "EC", opKeygen, true, []string{"EC_KEY_generate_key:1", "EC_KEY_generate_key_fips:1"}),
+		nt(lib, "ECDH", opDerive, true, []string{"ECDH_compute_key:4", "ECDH_compute_key_fips:4"}),
+		nt(lib, "ECDSA", opSign, true, []string{"ECDSA_sign:6", "ECDSA_do_sign:3"}),
+		nt(lib, "ECDSA", opVerify, true, []string{"ECDSA_verify:6", "ECDSA_do_verify:4"}),
+		nt(lib, "RSA", opKeygen, false, []string{"RSA_generate_key_ex", "RSA_generate_key_fips"}),
+		nt(lib, "RSA", opSign, false, []string{"RSA_sign", "RSA_sign_pss_mgf1", "RSA_sign_raw"}),
+		nt(lib, "RSA", opVerify, false, []string{"RSA_verify", "RSA_verify_pss_mgf1", "RSA_verify_raw"}),
+		nt(lib, "RSA", opEncrypt, false, []string{"RSA_encrypt", "RSA_public_encrypt"}),
+		nt(lib, "RSA", opDecrypt, false, []string{"RSA_decrypt", "RSA_private_decrypt"}),
+	}
 }
 
 func nt(library, algorithm string, op uint64, curve bool, funcs []string) namedTarget {
@@ -267,6 +350,9 @@ func namedCookie(target int, keyArg, preset uint64) uint64 {
 	if namedTargets[target].untimed {
 		c |= untimedBit
 	}
+	if namedTargets[target].pointMul {
+		c |= pointMulBit
+	}
 	return c
 }
 
@@ -310,11 +396,25 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	prefilter := rustCrateIdents()
 	versions := map[string]string{}
 	objects := map[string]uint64{}
+	// Unprefixed, which is BoringSSL's if the program has it and nothing
+	// says AWS-LC.
+	plain, plainObjects := map[string]fn{}, map[string]uint64{}
+	var boring, awslc bool
 	for _, s := range syms {
+		switch s.Name {
+		case "BORINGSSL_self_test":
+			boring = boring || s.Section != elf.SHN_UNDEF
+		case "AWSLC_version_string", "awslc_version_string":
+			awslc = true
+		}
 		if elf.ST_TYPE(s.Info) == elf.STT_OBJECT && s.Value != 0 {
+			name := cppStatic.ReplaceAllString(s.Name, "")
+			if plainCNames[name] {
+				plainObjects[name] = s.Value
+			}
 			for _, p := range namedPrefixes {
-				if m := p.re.FindString(s.Name); m != "" {
-					objects[p.library+" "+s.Name[len(m):]] = s.Value
+				if m := p.re.FindString(name); m != "" {
+					objects[p.library+" "+name[len(m):]] = s.Value
 				}
 			}
 		}
@@ -330,6 +430,9 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			}
 			continue
 		}
+		if plainCNames[s.Name] {
+			plain[s.Name] = fn{s.Value, s.Name}
+		}
 		for _, p := range namedPrefixes {
 			if m := p.re.FindStringSubmatch(s.Name); m != nil {
 				if c[p.library] == nil {
@@ -338,6 +441,15 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 				c[p.library][s.Name[len(m[0]):]] = fn{s.Value, s.Name}
 				versions[p.library] = m[1] + "." + m[2] + "." + m[3]
 			}
+		}
+	}
+	// Only in an executable: for a shared library the curves' addresses
+	// would need its own load address.
+	if boring && !awslc && len(plain) > 0 && !sharedLibrary(f) {
+		// BoringSSL keeps no version in the program.
+		c["boringssl"], versions["boringssl"] = plain, ""
+		for name, addr := range plainObjects {
+			objects["boringssl "+name] = addr
 		}
 	}
 	if len(versions) == 0 && len(rust) == 0 {
@@ -411,6 +523,41 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	}
 	lib.flavor, lib.versions, lib.entry = flavorNamed, versions, f.Entry
 	return lib
+}
+
+// sharedLibrary reports whether an ELF file is a shared library rather
+// than an executable, by its having a soname.
+func sharedLibrary(f *elf.File) bool {
+	names, _ := f.DynString(elf.DT_SONAME)
+	return len(names) > 0
+}
+
+// without returns the library with the named targets and markers of some
+// libraries left out, or an empty one if nothing is left.
+func (l library) without(drop func(library string) bool) library {
+	out := l
+	out.symbols, out.offsets, out.cookies = nil, nil, nil
+	for i, c := range l.cookies {
+		if !drop(namedTargets[(c>>24)&0xffff].library) {
+			out.symbols, out.offsets, out.cookies = append(out.symbols, l.symbols[i]), append(out.offsets, l.offsets[i]), append(out.cookies, c)
+		}
+	}
+	if len(out.offsets) == 0 {
+		return library{}
+	}
+	out.markSymbols, out.markOffsets, out.markCookies = nil, nil, nil
+	for i, c := range l.markCookies {
+		if !drop(namedMarkers[(c>>24)&0xffff-1].library) {
+			out.markSymbols, out.markOffsets, out.markCookies = append(out.markSymbols, l.markSymbols[i]), append(out.markOffsets, l.markOffsets[i]), append(out.markCookies, c)
+		}
+	}
+	out.versions = map[string]string{}
+	for lib, v := range l.versions {
+		if !drop(lib) {
+			out.versions[lib] = v
+		}
+	}
+	return out
 }
 
 var (

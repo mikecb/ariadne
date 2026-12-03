@@ -85,6 +85,8 @@ type Options struct {
 	NoGo bool
 	// NoRust leaves the crypto libraries in Rust programs unprobed.
 	NoRust bool
+	// NoBoringSSL leaves BoringSSL linked into programs unprobed.
+	NoBoringSSL bool
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -176,8 +178,13 @@ func (m *Manager) library(path string) library {
 		return l
 	}
 	l := detect(path)
-	if l.flavor == flavorGo && m.opts.NoGo || l.flavor == flavorNamed && m.opts.NoRust {
+	if l.flavor == flavorGo && m.opts.NoGo {
 		l = library{}
+	}
+	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL) {
+		l = l.without(func(library string) bool {
+			return library == "boringssl" && m.opts.NoBoringSSL || library != "boringssl" && m.opts.NoRust
+		})
 	}
 	if m.libs == nil {
 		m.libs = map[fileID]library{}

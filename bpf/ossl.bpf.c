@@ -40,14 +40,15 @@
  * the call is counted on entry, and nothing is read from the process.
  *
  * Flavor 17 is a function whose name says what it does (the crypto in Rust
- * programs): bits 24-39 identify it, it is timed like an OpenSSL call, and
- * nothing is read from the process. With bit 42 set it is a marker instead:
+ * programs, and BoringSSL): bits 24-39 identify it, it is timed like an
+ * OpenSSL call, and nothing is read from the process. With bit 42 set it is a marker instead:
  * a function that is only reached for one variant of an algorithm, such as
  * one curve's scalar multiplication. A marker is not an operation; it labels
  * the operation it is called from. Without bit 42, bits 8-15 can name an
- * argument (1-6) that is an AWS-LC EC_KEY: its first field points at the
- * key's curve, and the loader has listed where each process's built-in
- * curves are. Bits 48-63 can hold a marker already known from the
+ * argument (1-6) that is an AWS-LC or BoringSSL EC_KEY: its first or
+ * second field points at the key's curve, and the loader has listed where
+ * each process's built-in curves are. Bit 44 marks EC_POINT_mul, whose
+ * arguments say whether it computes a public key or an agreement. Bits 48-63 can hold a marker already known from the
  * function's name, such as the curve in a generic Rust function's type
  * arguments. With bit 43 set the call is counted on entry and not timed,
  * for a function that is only part of an operation.
@@ -98,7 +99,7 @@ struct {
 	__type(value, struct agg_val);
 } aggs SEC(".maps");
 
-/* Where each probed process keeps AWS-LC's built-in curves, and the marker
+/* Where each probed process keeps AWS-LC's or BoringSSL's built-in curves, and the marker
  * each stands for. Filled in by the loader. */
 struct group_key {
 	__u32 tgid;
@@ -202,12 +203,38 @@ static __always_inline int entry(struct pt_regs *ctx)
 		 * accepts. */
 		__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
 				  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
-		void *key = (void *)args[(cookie >> 8) & 7], *group = 0;
-		if (key && bpf_probe_read_user(&group, sizeof(group), key) == 0 && group) {
-			struct group_key gk = { .tgid = id >> 32, .addr = (__u64)group };
-			__u32 *mark = bpf_map_lookup_elem(&groups, &gk);
-			if (mark)
-				n.mark = *mark;
+		__u64 fields[2] = {};
+		if ((cookie >> 44) & 1) {
+			/* EC_POINT_mul(group, r, n, q, m, ctx): the generator
+			 * times a secret is a public key, another point times
+			 * one an agreement (the next target). Both at once is
+			 * neither. */
+			if (args[3] && args[4]) {
+				if (c)
+					c->depth = 0; /* stale, if anything */
+				return 0;
+			}
+			if (args[4])
+				n.nid += 1;
+			fields[0] = args[1];
+		} else {
+			/* The key's curve is its first field (AWS-LC, older
+			 * BoringSSL) or its second, after a reference count
+			 * (BoringSSL in C++). */
+			void *key = (void *)args[(cookie >> 8) & 7];
+			if (key)
+				bpf_probe_read_user(fields, sizeof(fields), key);
+		}
+		{
+#pragma unroll
+			for (int i = 0; i < 2; i++) {
+				struct group_key gk = { .tgid = id >> 32, .addr = fields[i] };
+				__u32 *mark = fields[i] ? bpf_map_lookup_elem(&groups, &gk) : 0;
+				if (mark) {
+					n.mark = *mark;
+					break;
+				}
+			}
 		}
 		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
 		return 0;
