@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.10 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.11 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -40,7 +40,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Kubernetes DaemonSet and central collector later. |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | Go `crypto/*`, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, JVM. Detected and reported as coverage gaps in v1, not probed. |
+| Deferred sources | Statically linked BoringSSL, GnuTLS, NSS, libgcrypt. Detected and reported as coverage gaps in v1, not probed. Go `crypto/*` and the JVM were on this list and are now sources (§5.4, §5.5). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -349,6 +349,83 @@ Consequences and limits:
 - WireGuard pre-shared keys (which add PQ resistance) and fscrypt are not
   inspected.
 
+### 5.4 Go programs (uprobes)
+
+Built in `internal/ossl`, sharing the OpenSSL probes' manager, selection,
+budget and BPF programs. It is on wherever those probes are.
+
+- **Detection.** An executable with Go build information. Function addresses
+  come from `.gopclntab`, which survives stripping, joined with the ELF
+  symbol table, because Go 1.20 and 1.21 abbreviate generic instantiations
+  in the former.
+- **What is probed.** One function per operation and algorithm, listed
+  newest name first, since `crypto/*` was reorganised in 1.22 and again in
+  1.24 (`crypto/internal/fips140`). Where the exported function is a thin
+  wrapper the compiler inlines, the inner function is probed instead. For
+  generic code the instantiation's name carries the curve.
+- **Entry only.** A return probe rewrites the return address on the stack,
+  and Go's runtime, which walks and moves stacks, crashes on that. So a call
+  is counted when it starts, and is not timed. The algorithm is a number in
+  the probe's cookie, and nothing is read from the process.
+- **After the stack check.** A Go function that needs more stack calls the
+  runtime and then starts again from its first instruction, which would
+  count that call twice. The probe is placed on the instruction after the
+  prologue's stack check, recognised on amd64 and arm64; a function whose
+  prologue is not recognised is probed at its entry.
+- **Checked** against a program doing a known number of each operation,
+  built by Go 1.20, 1.21, 1.22, 1.23, 1.24, 1.25 and 1.26 and by the current
+  toolchain stripped: the counts are exact. CI runs three of the older ones.
+- **Limits.** A call inlined in a build this was not tried on is missed, so
+  counts are a lower bound. No latency, no symmetric ciphers or digests, no
+  key sizes. `golang.org/x/crypto` and other modules are not probed. In a
+  stripped Go 1.20 or 1.21 program ECDH has no curve.
+
+### 5.5 JVMs (flight recorder)
+
+Built in `internal/jvm`. Off unless workloads are selected with `--java`,
+because unlike every other source it asks the observed process to do
+something.
+
+- **Why not uprobes.** JIT-compiled code has no stable addresses, and the
+  JDK's providers are Java, not a native library.
+- **Mechanism.** HotSpot's attach protocol, spoken directly: a Unix socket
+  `.java_pid<pid>` in the JVM's temporary directory, reached through
+  `/proc/<pid>/root` and named by the PID in the JVM's own namespace. If it
+  is absent, an `.attach_pid<pid>` file and `SIGQUIT` make the JVM create
+  it. Over it go `jcmd` commands: `JFR.start` an in-memory recording named
+  `ariadne` whose settings file enables only `jdk.SecurityProviderService`,
+  `JFR.dump` on each collection, `JFR.stop` at the end. The dump is parsed
+  by a reader of the JFR chunk format written for this (metadata, constant
+  pools, stack traces); no JDK is needed on the agent's side.
+- **What the event says.** A provider service was asked for: its type
+  (`Signature`, `KeyAgreement`, `Cipher`, …), algorithm and provider, and
+  the stack that asked. That is a request, at most one per operation and
+  usually fewer, so records are marked as requests and the report shows the
+  count with a `+`.
+- **Availability checks.** The TLS stack looks up every algorithm it knows
+  when it loads, RC4 and DES included, to see which exist. Those are told
+  apart by their stack (a static initialiser or an `is…Available` method in
+  the JSSE, Bouncy Castle JSSE or Conscrypt packages) and dropped.
+- **Refusals.** No signal is sent to a process that does not catch
+  `SIGQUIT`, that was started with `-XX:+DisableAttachMechanism`, or that is
+  not HotSpot. Files are created exclusively, without following links, and
+  given to the JVM's user; a dump is read only if it is a regular file
+  owned by that user.
+- **Cost.** One recorded event per provider lookup, with a stack trace, in
+  the JVM's memory; a dump per interval. At most 64 JVMs are recorded at
+  once. Not measured under load.
+- **Checked** on OpenJDK 11.0.33, 17.0.21, 21.0.13 and 25.0.5, with the JVM
+  running as another user, including a TLS handshake whose key agreement
+  and signature check must be reported while the availability checks are
+  not, and in a container. JDK 8 (no such event) is reported as
+  unsupported. The refusals are tested.
+- **Limits.** Requests, not uses. No key sizes or curves. Anything before
+  the recording started or after the last collection of a JVM that then
+  exits. A `Cipher` can appear under both its transformation and its
+  algorithm. Left behind in the JVM: the attach listener, and an empty
+  flight recorder directory until it exits. If the agent is killed, the
+  recording stays on until the next run finds and stops it.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -608,7 +685,8 @@ with each source, plus a table in the CBOM exporter).
 | M3 | Done. Per-process OpenSSL probes (opt-in at first, now on by default where cheap), latency histograms, self-calibrated probe budget |
 | M4 | Done. Policy profiles, `verify` with expectations, CycloneDX CBOM export |
 | M5 | Done except as noted. Built: store and retention, `doctor`, deb and RPM packaging and systemd unit, ARM64 builds, CI on three runners, which also checks a dozen distributions' OpenSSL builds on both architectures and kernels 5.8 to 6.5. Outstanding: package signing; real hosts of other distributions |
-| Later | Kubernetes DaemonSet and pod attribution, central aggregator, Go and BoringSSL probes, GnuTLS/NSS, OTLP export |
+| After M5 | Done. Go `crypto/*` probes (§5.4) and JVM flight recordings (§5.5) |
+| Later | Kubernetes DaemonSet and pod attribution, central aggregator, BoringSSL probes, GnuTLS/NSS, OTLP export |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -637,8 +715,8 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    (kernel allocation events, and any future kernel-side attribution) has to
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
-2. **Coverage is partial by design** in v1 (no Go/BoringSSL/JVM library
-   probes). For compliance use this must be explicit in every report.
+2. **Coverage is partial by design** (no BoringSSL, GnuTLS or NSS probes;
+   Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.
    M1 tests cover segmented handshakes and record headers split across

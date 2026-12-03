@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mikecb/ariadne/internal/jvm"
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/ossl"
 	"github.com/mikecb/ariadne/internal/wire"
@@ -128,6 +129,11 @@ func cmdDoctor(args []string) bool {
 		if !m.LayoutsChecked {
 			line("info", "OpenSSL struct layouts", "no OpenSSL build has been checked on "+runtime.GOARCH+"; probe results may be wrong here")
 		}
+	}
+	if n := jvm.Running(""); n > 0 {
+		line("info", "Java", fmt.Sprintf("%d JVMs running; which algorithms they ask for is recorded only in workloads selected with --java, as it means attaching to each (JDK 11.0.20, 17.0.8, 20 or later)", n))
+	} else {
+		line("info", "Java", "no JVM running")
 	}
 	seen := map[string]bool{}
 	for _, pattern := range []string{"/usr/lib/libcrypto.so*", "/usr/lib64/libcrypto.so*", "/usr/lib/*/libcrypto.so*", "/lib/*/libcrypto.so*", "/usr/local/lib*/libcrypto.so*"} {

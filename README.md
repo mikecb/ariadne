@@ -49,14 +49,24 @@ Inside the kernel:
 - whether FIPS mode is on.
 
 And as a statement of what it cannot see into: which workloads have OpenSSL,
-GnuTLS, NSS, a JVM, Go's crypto, a statically linked TLS library and so on
-loaded.
+GnuTLS, NSS, a JVM, a statically linked TLS library and so on loaded.
 
 Inside OpenSSL 1.1 and 3, on by default where it is cheap (see below):
 
 - key generation, key agreement, KEM, signing and verification, by algorithm,
   with counts and latency. This is how TLS 1.3 authentication algorithms and
   crypto outside TLS (token signing, for example) become visible.
+
+Inside Go programs, wherever the OpenSSL probes are on:
+
+- the same operations in Go's own `crypto/*` packages (RSA, ECDSA, Ed25519,
+  ECDH, X25519, ML-KEM, ML-DSA), counted but not timed.
+
+Inside JVMs, only where you ask for it with `--java`:
+
+- which algorithms the program asks its security providers for (signatures,
+  key agreement, KEMs, ciphers, digests, MACs, KDFs), by provider, with how
+  often.
 
 It never exports keys or application data. The kernel programs copy handshake
 records only, and pass every packet through untouched.
@@ -103,6 +113,55 @@ costs 52, so the open-file limit can set a lower bound than
 `--probe-max-processes`; the report says when it does. Removing probes is
 the slow direction on recent kernels: about a minute to leave 400 running
 processes at once, which is what stopping the agent on such a host takes.
+
+### Go programs
+
+Where probes are on they also cover Go's own crypto, in programs built with
+Go 1.20 to 1.26, stripped or not (`--go-probes=false` leaves them out). A
+return probe would crash a Go program, so calls are counted on entry and not
+timed, and there is one probe hit per call. A call the compiler inlined into
+its caller is not seen, which makes the counts a lower bound; the functions
+probed were chosen to be ones it does not inline, and the test program's
+counts are exact on every version listed. In a stripped program built with
+Go 1.20 or 1.21, ECDH is reported without its curve.
+
+### Java
+
+```
+sudo bin/ariadne run --java unit:tomcat.service   # or exe:, comm:, container:, pid:, all
+```
+
+This is off unless asked for, because it is not passive. For each matching
+HotSpot JVM, Ariadne:
+
+- connects to the JVM's attach socket, the mechanism `jcmd` uses. If the
+  socket is not there yet it asks for it as `jcmd` does, with a file in the
+  JVM's working or temporary directory and a `SIGQUIT`, and the JVM then
+  keeps an attach listener thread;
+- starts an in-memory flight recording with one event enabled,
+  `jdk.SecurityProviderService`, with stack traces;
+- every `--java-interval` (default one minute) has the JVM write the
+  recording to a file in its temporary directory, reads it and deletes it;
+- stops the recording when the capture ends. The JVM keeps an empty flight
+  recorder directory in its temporary directory until it exits.
+
+It does not signal a process that would be harmed by it: one that does not
+handle `SIGQUIT` (`-Xrs`), one started with `-XX:+DisableAttachMechanism`
+(which would print a thread dump), or a JVM that is not HotSpot (OpenJ9).
+
+What is recorded is a request for an algorithm (`Signature.getInstance` and
+the like), not each use: a count of 3 means it was asked for three times,
+and marked `+` in the report because each object may have been used many
+times. Lookups the JDK's TLS stack makes only to see which algorithms exist
+are left out. A `Cipher` may be listed twice, as `AES/GCM/NoPadding` and as
+`AES`, because the JDK looks it up both ways. Key sizes and curves are not
+recorded.
+
+It needs JDK 11.0.20, 17.0.8, 20 or later, and was run against OpenJDK
+11.0.33, 17.0.21, 21.0.13 and 25.0.5, on the host and in a container as
+another user. JDK 8 has no such event, and the report says so. Other JVM
+builds (GraalVM native images, Android) were not tried. Ariadne must run as
+root for this.
 
 Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_PERFMON`; attributing connections to other users'

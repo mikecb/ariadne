@@ -57,9 +57,10 @@ var FieldDocs = map[string][][2]string{
 	},
 	"library-op": {
 		{"workload", "systemd service, container or executable"},
-		{"library", "openssl"},
-		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac"},
-		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768"},
+		{"library", "openssl, go or java"},
+		{"provider", "from a JVM, the security provider that supplied the algorithm, e.g. SunEC or BC"},
+		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac; from a JVM, where what is seen is a request for an algorithm, also signature, kem, cipher, digest"},
+		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768; from Go programs also ECDSA-P-256, ECDH-P-384, ML-KEM-768"},
 		{"quantum", "vulnerable, pq-hybrid or pq"},
 	},
 }
@@ -154,7 +155,7 @@ func FromLibraryOp(o inventory.LibraryOp) Fact {
 	w := o.Workload.Name()
 	return Fact{
 		Fields: map[string]string{"kind": "library-op", "workload": w, "library": o.Library, "op": o.Op,
-			"algorithm": o.Algorithm, "quantum": o.Quantum},
+			"algorithm": o.Algorithm, "quantum": o.Quantum, "provider": o.Provider},
 		Weight:  o.Count,
 		Subject: w + " " + o.Library + " " + o.Op + " " + o.Algorithm,
 	}

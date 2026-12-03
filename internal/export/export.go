@@ -267,14 +267,28 @@ func Table(w io.Writer, r Report) error {
 	}
 
 	if r.ProbesOn || len(r.LibraryOps) > 0 {
-		fmt.Fprintln(w, "\nLIBRARY OPERATIONS (opted-in workloads only)")
+		fmt.Fprintln(w, "\nLIBRARY OPERATIONS (probed workloads only)")
 		if len(r.LibraryOps) == 0 {
 			fmt.Fprintln(w, "None observed.")
 		} else {
 			tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(tw, "WORKLOAD\tLIBRARY\tOPERATION\tALGORITHM\tQUANTUM\tCOUNT\tMEAN\tP50\tP99\tPROBE COST")
-			unreliable := false
+			unreliable, requests, timed := false, false, false
 			for _, o := range r.LibraryOps {
+				if o.Untimed {
+					// Counted, not timed: Go programs and JVMs.
+					lib, count := o.Library+" "+o.Layout, fmt.Sprint(o.Count)
+					if o.Provider != "" {
+						lib += " (" + o.Provider + ")"
+					}
+					if o.Requests {
+						count, requests = count+"+", true
+					}
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t-\t-\t-\t-\n", shorten(o.Workload.Name()), lib,
+						o.Op, o.Algorithm, dash(o.Quantum), count)
+					continue
+				}
+				timed = true
 				mark := ""
 				if !o.LatencyReliable {
 					mark, unreliable = "*", true
@@ -285,7 +299,12 @@ func Table(w io.Writer, r Report) error {
 			if err := tw.Flush(); err != nil {
 				return err
 			}
-			fmt.Fprintln(w, "Latencies include the probe cost shown (an estimate); do not compare them with unprobed figures.")
+			if timed {
+				fmt.Fprintln(w, "Latencies include the probe cost shown (an estimate); do not compare them with unprobed figures.")
+			}
+			if requests {
+				fmt.Fprintln(w, "+ how often the JVM asked for the algorithm. It may have used it more often than that.")
+			}
 			if unreliable {
 				fmt.Fprintln(w, "* the operation is not much slower than the probe itself, so this figure mostly measures the probe.")
 			}

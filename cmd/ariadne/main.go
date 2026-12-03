@@ -25,6 +25,7 @@ import (
 	"github.com/mikecb/ariadne/internal/cbom"
 	"github.com/mikecb/ariadne/internal/export"
 	"github.com/mikecb/ariadne/internal/inventory"
+	"github.com/mikecb/ariadne/internal/jvm"
 	"github.com/mikecb/ariadne/internal/kcrypto"
 	"github.com/mikecb/ariadne/internal/libscan"
 	"github.com/mikecb/ariadne/internal/metrics"
@@ -59,7 +60,7 @@ and CAP_NET_ADMIN) and a cgroup v2 mount.
 var coverageGaps = []string{
 	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
-	"connections established before the capture started, and TLS that begins more than 16 packets into a connection",
+	"connections established before the capture started, and TLS that begins later in a connection than --tls-upgrade-packets looks",
 	"IKEv2 authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
 }
 
@@ -268,7 +269,7 @@ func (c *collector) libraries(libs []inventory.Library, fullScan bool) {
 }
 
 func libOpKey(o inventory.LibraryOp) string {
-	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm
+	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
 }
 
 // libraryOps takes cumulative operation records. A record is written when
@@ -338,7 +339,7 @@ func cmdRun(args []string) error {
 	interval := fs.Duration("interval", 15*time.Second, "how often to poll kernel crypto and rescan libraries")
 	var selectors, excluded []ossl.Selector
 	probeMode := "auto"
-	fs.Func("openssl-probe", "probe OpenSSL public-key operations: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
+	fs.Func("openssl-probe", "probe public-key operations inside OpenSSL and Go programs: auto (the default: every workload, but only where a probe hit is cheap on this host), all, none, or workloads as unit:NAME, exe:PATH, comm:NAME, container:ID, pid:N (repeatable)", func(v string) error {
 		switch v {
 		case "auto", "none":
 			probeMode, selectors = v, nil
@@ -353,6 +354,14 @@ func cmdRun(args []string) error {
 		excluded = append(excluded, s)
 		return err
 	})
+	var javaSel []ossl.Selector
+	fs.Func("java", "record which algorithms matching JVMs ask for, by attaching to each and starting a flight recording in it (off by default; see the README for what that does to the JVM): all, or workloads in the forms --openssl-probe takes (repeatable)", func(v string) error {
+		s, err := ossl.ParseSelector(v)
+		javaSel = append(javaSel, s)
+		return err
+	})
+	javaInterval := fs.Duration("java-interval", time.Minute, "how often a recorded JVM is asked for what it has recorded")
+	goProbes := fs.Bool("go-probes", true, "where probes are on, also count public-key operations in Go programs' own crypto")
 	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
@@ -457,7 +466,7 @@ func cmdRun(args []string) error {
 			sel = []ossl.Selector{all}
 		}
 		m, err := ossl.Open(ossl.Options{Selectors: sel, Exclude: excluded, Budget: *budget / 100,
-			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup})
+			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup, NoGo: !*goProbes})
 		switch {
 		case err != nil && probeMode == "explicit":
 			return fmt.Errorf("OpenSSL probes: %w", err)
@@ -486,15 +495,50 @@ func cmdRun(args []string) error {
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}
-		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
+		fmt.Fprintf(os.Stderr, "ariadne: OpenSSL and Go probes on (%s); one probe hit costs about %s on this host\n", probeMode, probes.HitCost.Round(100*time.Nanosecond))
 		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
-		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying OpenSSL probes.")
+		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying library probes.")
 		hitCost.Set(probes.HitCost.Seconds())
 		reg.OnScrape(func() {
 			col.mu.Lock() // Poll runs under the same lock
 			n := probes.Probed()
 			col.mu.Unlock()
 			probed.Set(float64(n))
+		})
+	}
+
+	// Java is only ever asked for: recording means signalling the JVM and
+	// having it run a flight recording.
+	var java *jvm.Manager
+	if len(javaSel) > 0 {
+		java = jvm.Open(jvm.Options{Resolve: res.Lookup, Interval: *javaInterval, Match: func(w inventory.Workload) bool {
+			for _, s := range excluded {
+				if s.Match(w) {
+					return false
+				}
+			}
+			for _, s := range javaSel {
+				if s.Match(w) {
+					return true
+				}
+			}
+			return false
+		}})
+		// The last poll stops the recordings; this is for the ways out
+		// that do not reach it. Stopping twice does nothing.
+		defer func() {
+			col.mu.Lock()
+			java.Close(time.Now())
+			col.mu.Unlock()
+		}()
+		col.probes = true
+		fmt.Fprintln(os.Stderr, "ariadne: Java flight recordings on for the selected workloads")
+		recorded := reg.Gauge("ariadne_recorded_jvms", "JVMs currently carrying Ariadne's flight recording.")
+		reg.OnScrape(func() {
+			col.mu.Lock()
+			n := java.Recorded()
+			col.mu.Unlock()
+			recorded.Set(float64(n))
 		})
 	}
 
@@ -510,7 +554,7 @@ func cmdRun(args []string) error {
 			meta.Kernel = strings.TrimSpace(string(b))
 		}
 		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
-			"libraries": *libs, "openssl-probes": probes != nil} {
+			"libraries": *libs, "openssl-probes": probes != nil, "java": java != nil} {
 			if on {
 				meta.Sources = append(meta.Sources, name)
 			}
@@ -590,6 +634,22 @@ func cmdRun(args []string) error {
 			}
 			col.libraryOps(ops)
 		}
+		if java != nil {
+			col.mu.Lock()
+			var ops []inventory.LibraryOp
+			var notices []string
+			if ctx.Err() != nil {
+				// The last poll: collect, and take the recordings out.
+				ops, notices = java.Close(now)
+			} else {
+				ops, notices = java.Poll(now)
+			}
+			col.mu.Unlock()
+			for _, n := range notices {
+				col.notice("%s", n)
+			}
+			col.libraryOps(ops)
+		}
 	}
 	pollDone := make(chan struct{})
 	go func() {
@@ -629,7 +689,12 @@ func cmdRun(args []string) error {
 			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
 		}
 		if probes != nil {
-			gaps = append([]string{fmt.Sprintf("OpenSSL operations in opted-in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes", *interval)}, gaps...)
+			gaps = append([]string{fmt.Sprintf("OpenSSL and Go operations in processes that started and exited within one %s poll interval; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
+		}
+		if java != nil {
+			gaps = append([]string{"in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8"}, gaps...)
+		} else {
+			gaps = append([]string{"which algorithms JVMs use outside handshakes (off by default; enable per workload with --java)"}, gaps...)
 		}
 		if *kernel && events == nil {
 			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)

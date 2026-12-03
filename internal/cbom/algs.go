@@ -145,6 +145,15 @@ func opPrimitive(op string) string {
 		return "kdf"
 	case "mac":
 		return "mac"
+	// What a JVM reports is the kind of object asked for.
+	case "signature":
+		return "signature"
+	case "kem":
+		return "kem"
+	case "cipher":
+		return "block-cipher"
+	case "digest":
+		return "hash"
 	}
 	return "unknown" // keygen: decided by the algorithm name
 }
