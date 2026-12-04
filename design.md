@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.24 (2026-12-04). M0 to M5 are built, and CI passes on
+Status: draft v0.25 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -824,7 +824,7 @@ where the runtime's table says.
 | Go 1.20 to 1.26 | `crypto/aes.NewCipher` (every AES mode, crypto/tls's included), `crypto/tls.aeadChaCha20Poly1305`, `crypto/des.NewCipher`, `NewTripleDESCipher`, `crypto/rc4.NewCipher` | SHA-2's `(*digest).Reset` (which every `New`, `Sum` and `Reset` calls), MD5's and SHA-1's `(*digest).checkSum` | the key's length (the slice's second word); SHA-256's `is224` (byte 112), SHA-512's `function` or, from 1.24, `size` (byte 208) |
 | aws-lc-rs | BoringSSL's, under AWS-LC's prefix (`aws_lc_0_47_0_EVP_AEAD_CTX_init`) | BoringSSL's, and `SHA1`, `SHA224` to `SHA512_256` (its one-shot digests) | as BoringSSL, with the digest first in `EVP_MD_CTX` |
 | ring | `ring::aead::algorithm::aes_gcm_init_128`, `aes_gcm_init_256`, `chacha20_poly1305_init` (flavor 17, untimed) | `ring::digest::digest`, `ring::digest::Context::new` (flavor 20, ring's code 10) | the `&'static Algorithm` argument (RSI on x86_64, X1 on arm64), looked up by address (bit 62) among `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`, `SHA256`, `SHA384`, `SHA512`, `SHA512_256` |
-| RustCrypto | `des::des::gen_keys` (`DES/DES-EDE3`: a 3DES key runs it three times) | the `*crypt*` methods of `<aes_gcm::AesGcm<…> as aead::…>`, `AesGcmSiv`, `ccm::Ccm` and `<chacha20poly1305::ChaChaPoly1305<…> as aead::…>`; `<aes::…::AesN as cipher::block::Block…>::*crypt_with_backend*` called back by `ctr` and `cbc`; AES's key schedule (`aes::ni::aesN::expand_key`, `aes::armv8::expand::expand_key`, `aes::soft::fixslice::aesN_key_schedule`, `<aes::…::AesN… as KeyInit>::new`); ChaCha20's and XChaCha20's `apply_keystream`, `process_with_backend` and XChaCha20's `new`; `sha2::sha256::compress256`, `sha2::sha512::compress512`, `sha1::compress::compress`, `md5::compress::…`, `keccak::p1600`/`f1600`, `blake2::Blake2{b,s}VarCore::new_with_params` (flavor 17, bit 15) | nothing: the cipher and key size are in the demangled name's generic arguments (`Aes256,`, `XChaChaCore<`) |
+| RustCrypto | `des::des::gen_keys` (`DES/DES-EDE3`: a 3DES key runs it three times) | the `*crypt*` methods of `<aes_gcm::AesGcm<…> as aead::…>`, `AesGcmSiv`, `ccm::Ccm` and `<chacha20poly1305::ChaChaPoly1305<…> as aead::…>`; `<aes::…::AesN as cipher::block::Block…>::*crypt_with_backend*` called back by `ctr`, `cbc`, `cfb-mode` and `ofb`; `xts_mode::Xts128::*crypt_*` (`encrypt_sector` and the rest); AES's key schedule (`aes::ni::aesN::expand_key`, `aes::armv8::expand::expand_key`, `aes::soft::fixslice::aesN_key_schedule`, `<aes::…::AesN… as KeyInit>::new`); ChaCha20's and XChaCha20's `apply_keystream`, `process_with_backend` and XChaCha20's `new`; `sha2::sha256::compress256`, `sha2::sha512::compress512`, `sha1::compress::compress`, `md5::compress::…`, `keccak::p1600`/`f1600`, `blake2::Blake2{b,s}VarCore::new_with_params` (flavor 17, bit 15) | nothing: the cipher and key size are in the demangled name's generic arguments (`Aes256,`, `XChaChaCore<`) |
 
 Go's AES records name the key size and not the mode: `NewCipher` is where
 the key is, and the mode is built on the block it returns. MD5 and SHA-1
@@ -851,7 +851,9 @@ and cSHAKE, and the count is of calls (each a batch of blocks), not hashes.
 RustCrypto's block modes are inlined into their callers too, but the AES
 they run on is called back through a function compiled for the CPU's AES
 instructions, whose generic arguments name the mode's closure
-(`ctr::backend::Closure`, `cbc::encrypt::Closure`) and the key size. With
+(`ctr::backend::Closure`, `cbc::encrypt::Closure`, `cfb_mode::…`,
+`ofb::…`) and the key size; XTS keeps a function of its own per sector,
+generic over the cipher, whose two keys are each its size (`AES-128-XTS`). With
 the software AES (the aes crate's default on arm64) nothing stops that
 function being inlined, and a build may leave a mode nothing to probe. AES's
 key schedule is shared code; like Nettle's bare key schedules it has no
@@ -860,7 +862,7 @@ probed encryption). ChaCha20 on its own is told from ChaCha8 and ChaCha12
 by its rounds, a typenum in its generic arguments. DES's key schedule is
 the only part of `des` left a function; 3DES runs it for each of its three
 keys, and both are weak, so it is counted continuously as `DES/DES-EDE3`.
-CFB, OFB and XTS, and the other block ciphers, are not probed. md-5 marks
+CFB8, PCBC and the other block ciphers are not probed. md-5 marks
 its compression `#[inline]`, and a build can leave nothing of it. A named
 (flavor 17) target with bit 15 is attached only in windows, as flavor 20's
 sampled ones are.
