@@ -224,9 +224,17 @@ func TestOtherVersions(t *testing.T) {
 		{"mbedtls", "mbed TLS 2.28.0", "2.28.0"},
 		{"mbedtls", "Mbed TLS 3.6.2", "3.6.2"},
 		{"wolfssl", "wolfSSL 5.2.0", "5.2.0"},
+		{"wolfssl", "5.8.2", "5.8.2"},
+		{"wolfssl", "TLS 1.2.3", ""},
 		{"libsodium", "1.0.18", "1.0.18"},
 	} {
 		m := otherVersions[c.lib].FindStringSubmatch(c.s)
+		if c.want == "" {
+			if m != nil {
+				t.Errorf("%s %q: %q", c.lib, c.s, m)
+			}
+			continue
+		}
 		if m == nil || m[1] != c.want {
 			t.Errorf("%s %q: %q", c.lib, c.s, m)
 		}

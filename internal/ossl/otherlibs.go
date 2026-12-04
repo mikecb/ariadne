@@ -147,5 +147,7 @@ func wolfsslTargets() []namedTarget {
 var otherVersions = map[string]*regexp.Regexp{
 	"libsodium": regexp.MustCompile(`^(1\.0\.\d+)$`),
 	"mbedtls":   regexp.MustCompile(`(?i)mbed TLS (\d+\.\d+\.\d+)$`),
-	"wolfssl":   regexp.MustCompile(`wolfSSL (\d+\.\d+\.\d+)$`),
+	// "wolfSSL 5.6.6" is there only with OpenSSL compatibility, as Ubuntu
+	// builds it; every build has the bare version, as a string of its own.
+	"wolfssl": regexp.MustCompile(`(?:^|wolfSSL )(\d+\.\d+\.\d+)$`),
 }
