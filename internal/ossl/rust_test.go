@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"debug/elf"
 	"fmt"
 	"os"
 	"os/exec"
@@ -402,10 +401,20 @@ func TestRustSymProbes(t *testing.T) {
 					t.Errorf("%-28s counted %d, performed 0", k, n)
 				}
 			}
+			mayInline := map[string]bool{"digest MD5": true, "cipher AES-256-CTR": true, "cipher AES-128-CBC": true}
+			probes := map[string]bool{}
+			lib := detect(filepath.Join(bins, "rustsym"))
+			for _, c := range lib.winCookies {
+				if c>>16&0xff == flavorNamed {
+					t := namedTargets[c>>24&0xffff]
+					probes[opNames[uint32(t.op)]+" "+t.algorithm] = true
+				}
+			}
 			for _, k := range c.sampled {
-				if k == "digest MD5" && !hasRustFunc(t, filepath.Join(bins, "rustsym"), "md5::compress*") {
-					// md-5's compression is #[inline], and a build may
-					// leave nothing of it to probe.
+				if mayInline[k] && !probes[k] {
+					// A build may leave nothing of it to probe: md-5's
+					// compression is #[inline], and the modes call
+					// AES's software code (as on arm64) inline too.
 					t.Logf("%s: inlined in this build", k)
 					continue
 				}
@@ -421,20 +430,3 @@ func TestRustSymProbes(t *testing.T) {
 	}
 }
 
-// hasRustFunc says whether a program has a Rust function whose path
-// matches spec.
-func hasRustFunc(t *testing.T, bin, spec string) bool {
-	f, err := elf.Open(bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	syms, _ := f.Symbols()
-	re := globRe(spec)
-	for _, s := range syms {
-		if p, _, ok := rustName(s.Name); ok && re.MatchString(p) {
-			return true
-		}
-	}
-	return false
-}

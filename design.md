@@ -851,7 +851,9 @@ and cSHAKE, and the count is of calls (each a batch of blocks), not hashes.
 RustCrypto's block modes are inlined into their callers too, but the AES
 they run on is called back through a function compiled for the CPU's AES
 instructions, whose generic arguments name the mode's closure
-(`ctr::backend::Closure`, `cbc::encrypt::Closure`) and the key size. AES's
+(`ctr::backend::Closure`, `cbc::encrypt::Closure`) and the key size. With
+the software AES (the aes crate's default on arm64) nothing stops that
+function being inlined, and a build may leave a mode nothing to probe. AES's
 key schedule is shared code; like Nettle's bare key schedules it has no
 mode, and every AES mode runs it (AES-GCM-SIV per message, inside its
 probed encryption). ChaCha20 on its own is told from ChaCha8 and ChaCha12

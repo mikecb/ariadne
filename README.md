@@ -417,7 +417,8 @@ ChaCha20-Poly1305 outside crypto/tls, and single DES where the compiler
 inlined `des.NewCipher` (Go 1.22); in Rust, RustCrypto's other modes and
 ciphers (`cfb-mode`, `ofb`, `xts-mode`, ChaCha8 and ChaCha12, Blowfish and
 the rest), MD5 where the compiler inlined its compression (it is marked
-`#[inline]`), and, in programs built with the older symbol mangling, the
+`#[inline]`), CTR and CBC where the compiler inlined them with the software
+AES they run on (the aes crate's default on arm64), and, in programs built with the older symbol mangling, the
 key size of AES-GCM, AES-GCM-SIV and AES-CCM, and the CTR and CBC modes and
 ChaCha20 on its own. RustCrypto's AES key schedule runs in every AES mode,
 so a program using AES-GCM shows `AES-256` too. RustCrypto's SHA-2 is seen
