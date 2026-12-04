@@ -39,6 +39,17 @@ rules:
     severity: high
     match: {kind: library-op, op: [sign, verify]}
     not: {algorithm: ["ML-DSA-87"]}
+  - id: library-cipher-not-aes256
+    title: Library cipher is not AES-256
+    severity: high
+    match: {kind: library-op, op: cipher, quantum: [symmetric-ok, symmetric-weak]}
+    not: {algorithm: ["AES-256-*"]}
+  - id: library-digest-not-sha384
+    title: Library digest is weaker than SHA-384
+    severity: medium
+    advice: A digest seen here may be part of another algorithm (SHA-256 in an HMAC or a TLS 1.3 cipher suite's key schedule).
+    match: {kind: library-op, op: digest, quantum: [symmetric-ok, symmetric-weak]}
+    not: {algorithm: ["SHA384", "SHA512", "SHA3-384", "SHA3-512"]}
   - id: disk-key-under-256
     title: Disk encryption key provides less than 256-bit AES
     severity: medium

@@ -36,13 +36,14 @@ jobs:
       - name: Build BoringSSL
         run: scripts/build-boringssl.sh "$RUNNER_TEMP/boringssl"
       - name: The C libraries, for their probe tests
-        # Headers for the test programs, the servers for the handshake
+        # Headers for the test programs (OpenSSL's for the symmetric probe
+        # test), the servers for the handshake
         # tests, GnuPG for the gpg-agent test, meson to build leancrypto and
         # the autotools to build wolfSSL.
         run: >-
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
           nettle-dev libnss3-dev libgcrypt20-dev pkg-config gnutls-bin libnss3-tools gnupg meson ninja-build
-          libsodium-dev libmbedtls-dev libwolfssl-dev autoconf automake libtool
+          libsodium-dev libmbedtls-dev libwolfssl-dev libssl-dev autoconf automake libtool
       - name: Build leancrypto
         run: scripts/build-leancrypto.sh "$RUNNER_TEMP/leancrypto"
       - name: Build libgcrypt 1.11
@@ -59,7 +60,9 @@ jobs:
         # libgcrypt and the 1.11 built above, and against gpg-agent, the
         # libsodium, Mbed TLS and wolfSSL ones against C programs using the
         # runner's and the wolfSSL built above and against handshakes with
-        # Mbed TLS and wolfSSL servers, and the Java recording against each JDK on the runner. A test that
+        # Mbed TLS and wolfSSL servers, the symmetric cipher and digest
+        # probes against a C program using the runner's OpenSSL and the
+        # BoringSSL program, and the Java recording against each JDK on the runner. A test that
         # cannot load its probes fails here, where elsewhere it is skipped.
         run: >-
           sudo env "PATH=$PATH" ARIADNE_REQUIRE_PROBES=1 "ARIADNE_RUST_BIN=$RUNNER_TEMP/rust/release"

@@ -98,6 +98,18 @@ type Options struct {
 	NoGcrypt bool
 	// NoSodium, NoMbedTLS and NoWolfSSL leave those libraries unprobed.
 	NoSodium, NoMbedTLS, NoWolfSSL bool
+	// NoSymmetric leaves the setup of symmetric ciphers and digests in
+	// OpenSSL and BoringSSL unprobed (symmetric.go).
+	NoSymmetric bool
+	// SampleEvery is the least time between two sampling windows in one
+	// process, in which digest setup and the cipher setup functions that a
+	// record layer calls per record are probed. Default 10 minutes; a
+	// window that cost more waits longer, so that windows take at most
+	// half the budget. Negative: no windows.
+	SampleEvery time.Duration
+	// SampleWindow is how long a window lasts, at most. Default 1 second.
+	// Poll waits for the windows it opens.
+	SampleWindow time.Duration
 }
 
 // assumedHitCost is used when calibration is impossible. It is the cost
@@ -167,9 +179,10 @@ func raiseFileLimit() int {
 // descriptorsPerProcess is how many open files probing one process costs.
 func (m *Manager) descriptorsPerProcess() int {
 	if m.multi {
-		return 2 // an entry link and a return link
+		return 6 // entry and return links, for public-key, symmetric and sampled probes
 	}
-	return 4 * len(targets) // a perf event and a link, for entry and return
+	// A perf event and a link, for entry and return.
+	return 4 * (len(targets) + len(osslSym))
 }
 
 // Multi reports whether one link per process carries all of its probes.
@@ -224,6 +237,18 @@ type proc struct {
 	library  string // the first probed file
 	links    []link.Link
 	groups   []osslGroupKey // what was put in the groups map for it
+	// symLinks are the continuous symmetric probes, removed on their own
+	// when the process goes over budget.
+	symLinks []link.Link
+	// windows are the files with probes for sampling windows, and
+	// nextWindow when the next may open.
+	windows    []window
+	nextWindow time.Time
+}
+
+type window struct {
+	path string
+	lib  library
 }
 
 // Open loads the programs and measures what a probe hit costs here.
@@ -233,6 +258,12 @@ func Open(opts Options) (*Manager, error) {
 	}
 	if opts.MaxProcesses <= 0 {
 		opts.MaxProcesses = 256
+	}
+	if opts.SampleEvery == 0 {
+		opts.SampleEvery = 10 * time.Minute
+	}
+	if opts.SampleWindow <= 0 {
+		opts.SampleWindow = time.Second
 	}
 	if opts.Proc == "" {
 		opts.Proc = "/proc"
@@ -294,6 +325,7 @@ func (m *Manager) detach(pids ...int) {
 	for _, pid := range pids {
 		if p := m.procs[pid]; p != nil {
 			links = append(links, p.links...)
+			links = append(links, p.symLinks...)
 			for _, k := range p.groups {
 				m.objs.Groups.Delete(k)
 			}
@@ -391,6 +423,7 @@ func selfFileOffset(addr uintptr) (uint64, error) {
 func (m *Manager) Poll(now time.Time) (ops []inventory.LibraryOp, notices []string) {
 	notices = append(notices, m.rescan(now)...)
 	notices = append(notices, m.enforceBudget(now)...)
+	notices = append(notices, m.sample(now)...)
 	ops, err := m.read(now)
 	if err != nil {
 		notices = append(notices, fmt.Sprintf("OpenSSL probe results could not be read: %v", err))
@@ -542,6 +575,22 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			p.library = path
 		}
 		p.links = append(p.links, links...)
+		if !m.opts.NoSymmetric && len(lib.symOffsets) > 0 {
+			ex, err := link.OpenExecutable(path)
+			if err == nil {
+				var sym []link.Link
+				sym, err = m.probeSet(ex, pid, lib.symSymbols, lib.symOffsets, lib.symCookies, true)
+				p.symLinks = append(p.symLinks, sym...)
+			}
+			if err != nil {
+				closeAll(p.links)
+				closeAll(p.symLinks)
+				return nil, fmt.Errorf("symmetric probes: %w", err)
+			}
+		}
+		if !m.opts.NoSymmetric && m.opts.SampleEvery > 0 && len(lib.winOffsets) > 0 {
+			p.windows = append(p.windows, window{path, lib})
+		}
 		if lib.flavor == flavorGo {
 			m.goVer[pid] = lib.version
 		}
@@ -573,6 +622,8 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 		}
 	}
 	if len(p.links) > 0 {
+		// The first window opens at the next poll.
+		p.nextWindow = time.Now()
 		return p, nil
 	}
 	if mapped != "" {
@@ -609,23 +660,37 @@ func (m *Manager) probe(pid int, path string, lib library) (links []link.Link, e
 }
 
 func (m *Manager) probeSet(ex *link.Executable, pid int, symbols []string, offsets, cookies []uint64, returns bool) (links []link.Link, err error) {
+	// Return probes go first, and entry probes after: a call made between
+	// the two would otherwise be entered and never left, and every call
+	// after it on that thread taken for a nested one. A return seen without
+	// its entry is ignored.
 	if m.multi {
 		opts := &link.UprobeMultiOptions{PID: uint32(pid), Addresses: offsets, Cookies: cookies}
-		entry, err := ex.UprobeMulti(nil, m.objs.OsslEntryMulti, opts)
-		if err != nil {
-			return nil, err
-		}
-		links = append(links, entry)
 		if returns {
 			// Entry and return must both attach, or nesting depth goes wrong.
 			ret, err := ex.UretprobeMulti(nil, m.objs.OsslReturnMulti, opts)
 			if err != nil {
-				entry.Close()
 				return nil, fmt.Errorf("return probes: %w", err)
 			}
-			links = append(links, ret)
+			links = append(links, returnLink{ret})
 		}
-		return links, nil
+		entry, err := ex.UprobeMulti(nil, m.objs.OsslEntryMulti, opts)
+		if err != nil {
+			closeAll(links)
+			return nil, err
+		}
+		return append(links, entry), nil
+	}
+	if returns {
+		for i, off := range offsets {
+			opts := &link.UprobeOptions{PID: pid, Cookie: cookies[i], Address: off}
+			ret, err := ex.Uretprobe(symbols[i], m.objs.OsslReturn, opts)
+			if err != nil {
+				closeAll(links)
+				return nil, fmt.Errorf("%s return: %w", symbols[i], err)
+			}
+			links = append(links, returnLink{ret})
+		}
 	}
 	for i, off := range offsets {
 		opts := &link.UprobeOptions{PID: pid, Cookie: cookies[i], Address: off}
@@ -635,19 +700,30 @@ func (m *Manager) probeSet(ex *link.Executable, pid int, symbols []string, offse
 			return nil, fmt.Errorf("%s: %w", symbols[i], err)
 		}
 		links = append(links, entry)
-		if returns {
-			ret, err := ex.Uretprobe(symbols[i], m.objs.OsslReturn, opts)
-			if err != nil {
-				closeAll(links)
-				return nil, fmt.Errorf("%s return: %w", symbols[i], err)
-			}
-			links = append(links, ret)
-		}
 	}
 	return links, nil
 }
 
+// Entry probes are closed before return probes: the other way round, a
+// call made in between would be entered and never left, and every call
+// after it on that thread taken for a nested one.
 func closeAll(ls []link.Link) {
+	var entries, returns []link.Link
+	for _, l := range ls {
+		if _, ok := l.(returnLink); ok {
+			returns = append(returns, l)
+		} else {
+			entries = append(entries, l)
+		}
+	}
+	closeTogether(entries)
+	closeTogether(returns)
+}
+
+// returnLink marks a return probe's link for closeAll.
+type returnLink struct{ link.Link }
+
+func closeTogether(ls []link.Link) {
 	const atOnce = 64
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, atOnce)
@@ -688,6 +764,11 @@ type library struct {
 	// it is told by its first mapping, which holds the address base.
 	shared bool
 	base   uint64
+	// The setup of symmetric ciphers and digests (symmetric.go): what is
+	// probed continuously, and what only in sampling windows.
+	symSymbols, winSymbols []string
+	symOffsets, symCookies []uint64
+	winOffsets, winCookies []uint64
 }
 
 func detectFlavor(path string) int {
@@ -736,6 +817,11 @@ func detect(path string) (lib library) {
 	for _, name := range lib.symbols {
 		lib.cookies = append(lib.cookies, cookie(targetIndex[name], lib.flavor))
 	}
+	offs := funcOffsets(f, osslSymNames)
+	lib.addSym(osslSym, symOpenSSL, uint64(lib.flavor), func(name string) (uint64, bool) {
+		off, ok := offs[name]
+		return off, ok
+	})
 	return lib
 }
 
@@ -814,6 +900,16 @@ func (m *Manager) enforceBudget(now time.Time) (notices []string) {
 			continue
 		}
 		share := float64(n-prev) * float64(m.HitCost) / float64(elapsed)
+		if share > m.opts.Budget && len(p.symLinks) > 0 {
+			// The symmetric probes go first: what they find is the lesser
+			// part of the inventory.
+			closeAll(p.symLinks)
+			p.symLinks = nil
+			notices = append(notices, fmt.Sprintf(
+				"symmetric cipher probes removed from pid %d (%s): the library probes were costing about %.2f%% of a CPU, above the %.2f%% budget; its public-key operations are still observed",
+				pid, p.workload.Name(), share*100, m.opts.Budget*100))
+			continue
+		}
 		if share > m.opts.Budget {
 			m.detach(pid)
 			m.over[pid] = true
@@ -827,7 +923,10 @@ func (m *Manager) enforceBudget(now time.Time) (notices []string) {
 
 // read turns the kernel aggregates into records, merged per workload.
 func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
-	type key struct{ workload, library, layout, op, alg string }
+	type key struct {
+		workload, library, layout, op, alg string
+		sampled                            bool
+	}
 	type acc struct {
 		w       inventory.Workload
 		quantum string
@@ -856,26 +955,33 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 				continue
 			}
 			op, q := classify(nop, alg)
-			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg}, q
+			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg, false}, q
+		} else if k.Flavor == flavorSym {
+			library, layout := "openssl", layouts[int(k.Name[1])].name
+			if k.Name[0] == symBoringSSL {
+				library, layout = "boringssl", m.namedVer[int(k.Tgid)]["boringssl"]
+			}
+			alg := symAlgorithm(byte(k.Name[0]), k.Nid)
+			mk, quantum, untimed = key{w.Name(), library, layout, opNames[k.Op], alg, k.Name[2] != 0}, symQuantum(alg), true
 		} else if k.Flavor == flavorGcrypt {
 			gop, alg := gcryptAlgorithm(k.Op, k.Nid, k.Name)
 			op, q := classify(gop, alg)
-			mk, quantum = key{w.Name(), "libgcrypt", m.namedVer[int(k.Tgid)]["libgcrypt"], op, alg}, q
+			mk, quantum = key{w.Name(), "libgcrypt", m.namedVer[int(k.Tgid)]["libgcrypt"], op, alg, false}, q
 		} else if k.Flavor == flavorNSS {
 			alg := nssAlgorithm(k.Op, uint32(k.Nid), k.Name)
 			op, q := classify(k.Op, alg)
-			mk, quantum = key{w.Name(), "nss", m.namedVer[int(k.Tgid)]["nss"], op, alg}, q
+			mk, quantum = key{w.Name(), "nss", m.namedVer[int(k.Tgid)]["nss"], op, alg, false}, q
 		} else if k.Flavor == flavorGo {
 			if k.Nid < 0 || int(k.Nid) >= len(goTargets) {
 				continue
 			}
 			alg := goTargets[k.Nid].algorithm
 			op, q := classify(k.Op, alg)
-			mk, quantum = key{w.Name(), "go", m.goVer[int(k.Tgid)], op, alg}, q
+			mk, quantum = key{w.Name(), "go", m.goVer[int(k.Tgid)], op, alg, false}, q
 		} else {
 			alg := algorithm(k.Flavor, k.Nid, cstr(k.Name[:]))
 			op, q := classify(k.Op, alg)
-			mk, quantum = key{w.Name(), "openssl", layouts[int(k.Flavor)].name, op, alg}, q
+			mk, quantum = key{w.Name(), "openssl", layouts[int(k.Flavor)].name, op, alg, false}, q
 		}
 		a := merged[mk]
 		if a == nil {
@@ -900,9 +1006,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			continue
 		}
 		if mk.library == "go" || a.untimed {
-			// Counted at entry only, at least in part: no durations.
+			// Counted at entry only, at least in part, or only to be
+			// counted: no durations.
 			out = append(out, inventory.LibraryOp{Time: now, Workload: a.w, Library: mk.library, Layout: mk.layout,
-				Op: mk.op, Algorithm: mk.alg, Quantum: a.quantum, Count: a.count, Untimed: true})
+				Op: mk.op, Algorithm: mk.alg, Quantum: a.quantum, Count: a.count, Untimed: true, Sampled: mk.sampled})
 			continue
 		}
 		mean := float64(a.totalNS) / float64(a.count) / 1e3
@@ -928,7 +1035,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		if x.Op != y.Op {
 			return x.Op < y.Op
 		}
-		return x.Algorithm < y.Algorithm
+		if x.Algorithm != y.Algorithm {
+			return x.Algorithm < y.Algorithm
+		}
+		return !x.Sampled && y.Sampled
 	})
 	return out, nil
 }

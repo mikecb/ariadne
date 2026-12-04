@@ -15,7 +15,9 @@
 // algorithm's name (OpenSSL 3) or numeric ID (OpenSSL 1.1), found through
 // the context pointer, and, for AWS-LC's elliptic-curve functions, the
 // address of the curve a key is on (AWS-LC, BoringSSL and Nettle), and for
-// NSS, a key's type and a public key's curve.
+// NSS, a key's type and a public key's curve. For symmetric ciphers and
+// digests, the algorithm's NID, or the address of BoringSSL's AEAD, and
+// whether a key argument is NULL: never the key.
 #include <linux/bpf.h>
 #include <linux/types.h>
 #include "ptregs.h"
@@ -88,11 +90,28 @@
  *               generator, and the call is a key generation
  *   bits 32-39  what the number is, kept in the nid's upper half
  * Data, signatures and the key's own parameters are not read.
+ *
+ * Flavor 20 is the setup of a symmetric cipher or a digest, in OpenSSL or
+ * BoringSSL, recorded like an OpenSSL call but only to be counted:
+ *   bits  8-10  the argument that is the key; NULL there means the call
+ *               sets something else up (an IV, a nonce), and it is not
+ *               counted. 0: there is no key (a digest).
+ *   bits 11-13  the argument that is the algorithm (EVP_CIPHER, EVP_MD or
+ *               EVP_AEAD); NULL there means the one already in the context
+ *               (the first argument), at the byte offset in bits 40-47
+ *   bit  14     the algorithm is known by its address, which the loader
+ *               has listed in groups; otherwise its first field is its NID
+ *   bit  15     the probe is only attached in short sampling windows: its
+ *               hits are charged to sampled_hits, not hits
+ *   bits 24-31  the library, and bits 32-39 its layout, for userspace
+ * The NID goes into the record's nid, and bits 24-39 and 15 into its
+ * name, [0], [1] and [2]. Nothing else is read: never a key or data.
  */
 #define FLAVOR_GO 16
 #define FLAVOR_NAMED 17
 #define FLAVOR_NSS 18
 #define FLAVOR_GCRYPT 19
+#define FLAVOR_SYM 20
 #define OP_KEYGEN 1
 #define SEXP_DATA 1
 #define SEXP_OPEN 3
@@ -115,6 +134,7 @@ struct call {
 	__u32 skip; /* tracked for nesting, but not an operation to record */
 	__u32 nested; /* probed calls made inside this one */
 	__u32 mark; /* the first marker reached inside this one */
+	__u32 wdepth; /* of depth, the calls made through sampling-window probes */
 	char name[NAME_LEN];
 };
 
@@ -170,14 +190,26 @@ struct {
 	__type(value, __u64);
 } hits SEC(".maps");
 
-static __always_inline void count_hit(__u32 tgid)
+/* The same, for the probes only attached in sampling windows (flavor 20,
+ * bit 15), which have their own allowance. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u64);
+} sampled_hits SEC(".maps");
+
+static __always_inline void count_hit(__u32 tgid, __u64 cookie)
 {
-	__u64 *v = bpf_map_lookup_elem(&hits, &tgid);
+	void *m = &hits;
+	if (((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1))
+		m = &sampled_hits;
+	__u64 *v = bpf_map_lookup_elem(m, &tgid);
 	if (v) {
 		__sync_fetch_and_add(v, 1);
 	} else {
 		__u64 one = 1;
-		bpf_map_update_elem(&hits, &tgid, &one, BPF_NOEXIST);
+		bpf_map_update_elem(m, &tgid, &one, BPF_NOEXIST);
 	}
 }
 
@@ -305,6 +337,34 @@ static __always_inline void gcrypt_args(struct call *n, __u64 cookie, struct pt_
 		bpf_probe_read_user(&n->name[8], len, a + 4 + (h[2] | (__u32)h[3] << 8) + 12);
 }
 
+/* What a symmetric setup's arguments say; see flavor 20. */
+static __always_inline void sym_args(struct call *n, __u64 cookie, struct pt_regs *ctx, __u32 tgid)
+{
+	struct regs r = { { PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
+			    PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx) } };
+	__u32 key_arg = (cookie >> 8) & 7, alg_arg = (cookie >> 11) & 7;
+	n->name[0] = (cookie >> 24) & 0xff;
+	n->name[1] = (cookie >> 32) & 0xff;
+	n->name[2] = (cookie >> 15) & 1;
+	if (key_arg && !nth_arg(&r, key_arg)) {
+		n->skip = 1; /* no key: an IV or a nonce is being set */
+		return;
+	}
+	__u64 alg = nth_arg(&r, alg_arg);
+	if (!alg && r.a[0])
+		bpf_probe_read_user(&alg, sizeof(alg), (void *)(r.a[0] + ((cookie >> 40) & 0xff)));
+	if (!alg)
+		return;
+	if ((cookie >> 14) & 1) {
+		struct group_key gk = { .tgid = tgid, .addr = alg };
+		__u32 *v = bpf_map_lookup_elem(&groups, &gk);
+		if (v)
+			n->nid = *v;
+	} else {
+		bpf_probe_read_user(&n->nid, sizeof(n->nid), (void *)alg);
+	}
+}
+
 static __always_inline int entry(struct pt_regs *ctx)
 {
 	__u64 cookie = bpf_get_attach_cookie(ctx);
@@ -314,7 +374,7 @@ static __always_inline int entry(struct pt_regs *ctx)
 
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
-	count_hit(id >> 32);
+	count_hit(id >> 32, cookie);
 
 	if (((cookie >> 16) & 0xff) == FLAVOR_GO) {
 		/* A Go function: the loader knows the algorithm from which
@@ -359,16 +419,26 @@ static __always_inline int entry(struct pt_regs *ctx)
 			__sync_fetch_and_add(&v->count, 1);
 		return 0;
 	}
+	/* A call through a sampling window's probe: when the window closes,
+	 * the loader takes the depth these added back out of the threads
+	 * still inside one, whose return will not be seen. */
+	__u32 windowed = ((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1);
 	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
 		c->depth += 1;
+		c->wdepth += windowed;
 		c->nested += 1;
 		return 0;
 	}
 
-	struct call n = { .start_ns = now, .depth = 1, .op = op };
+	struct call n = { .start_ns = now, .depth = 1, .op = op, .wdepth = windowed };
 	n.flavor = (cookie >> 16) & 0xff;
 	if (n.flavor == FLAVOR_GCRYPT) {
 		gcrypt_args(&n, cookie, ctx);
+		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+		return 0;
+	}
+	if (n.flavor == FLAVOR_SYM) {
+		sym_args(&n, cookie, ctx, id >> 32);
 		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
 		return 0;
 	}
@@ -477,13 +547,16 @@ static __always_inline int ret(struct pt_regs *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
-	count_hit(id >> 32);
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	count_hit(id >> 32, cookie);
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
 	if (!c || c->depth == 0)
 		return 0;
 	if (c->depth > 1) {
 		c->depth -= 1;
+		if (((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1) && c->wdepth > 0)
+			c->wdepth -= 1;
 		return 0;
 	}
 

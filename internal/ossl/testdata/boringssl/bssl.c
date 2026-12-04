@@ -1,11 +1,13 @@
 // Performs a known number of each public-key operation with BoringSSL,
-// linked in statically. Waits for a line on standard input before starting,
+// linked in statically, and sets up a known number of symmetric ciphers. Waits for a line on standard input before starting,
 // and for another before exiting.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <openssl/aead.h>
 #include <openssl/bn.h>
+#include <openssl/cipher.h>
 #include <openssl/curve25519.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
@@ -113,6 +115,36 @@ int main(void) {
       check(MLDSA65_sign(sig, &priv, (const uint8_t *)"message", 7, NULL, 0), "ML-DSA-65 sign");
       check(MLDSA65_verify(&pk, sig, sizeof(sig), (const uint8_t *)"message", 7, NULL, 0), "ML-DSA-65 verify");
     }
+  }
+
+  // AES-128-GCM 3 and CHACHA20-POLY1305 2, as BoringSSL's TLS sets up its
+  // record keys; DES-EDE3-CBC 2 and AES-256-CTR 1 through EVP_CIPHER; and
+  // 4 IV changes with no key, which are not counted.
+  {
+    uint8_t key[32] = {1}, iv[16] = {2};
+    for (int i = 0; i < 3; i++) {
+      EVP_AEAD_CTX a;
+      EVP_AEAD_CTX_zero(&a);
+      check(EVP_AEAD_CTX_init(&a, EVP_aead_aes_128_gcm(), key, 16, EVP_AEAD_DEFAULT_TAG_LENGTH, NULL), "EVP_AEAD_CTX_init");
+      EVP_AEAD_CTX_cleanup(&a);
+    }
+    for (int i = 0; i < 2; i++) {
+      EVP_AEAD_CTX a;
+      EVP_AEAD_CTX_zero(&a);
+      check(EVP_AEAD_CTX_init_with_direction(&a, EVP_aead_chacha20_poly1305(), key, 32, EVP_AEAD_DEFAULT_TAG_LENGTH,
+                                             evp_aead_seal),
+            "EVP_AEAD_CTX_init_with_direction");
+      EVP_AEAD_CTX_cleanup(&a);
+    }
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    for (int i = 0; i < 2; i++) {
+      check(EVP_DecryptInit(c, EVP_des_ede3_cbc(), key, iv), "EVP_DecryptInit");
+    }
+    check(EVP_CipherInit(c, EVP_aes_256_ctr(), key, iv, 1), "EVP_CipherInit");
+    for (int i = 0; i < 4; i++) {
+      check(EVP_CipherInit(c, NULL, NULL, iv, 1), "EVP_CipherInit IV");
+    }
+    EVP_CIPHER_CTX_free(c);
   }
 
   RSA *rsa = RSA_new();

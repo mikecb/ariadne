@@ -57,6 +57,10 @@ Inside OpenSSL 1.1 and 3, on by default where it is cheap (see below):
 - key generation, key agreement, KEM, signing and verification, by algorithm,
   with counts and latency. This is how TLS 1.3 authentication algorithms and
   crypto outside TLS (token signing, for example) become visible.
+- which symmetric ciphers and digests are set up (`cipher AES-256-GCM`,
+  `digest SHA384`), counted, here and in BoringSSL. Digests, and the setup
+  a record layer repeats per record, are only looked at in short sampling
+  windows.
 
 Inside Go programs, wherever the OpenSSL probes are on:
 
@@ -121,9 +125,10 @@ Whatever the mode, probes are removed from any process where they cost more
 than `--probe-budget` (default 0.5% of one CPU), and at most
 `--probe-max-processes` (default 256) are probed at once.
 
-On Linux 6.6 and later a probed process costs the agent two file
-descriptors, and 400 processes were probed in half a second. Before 6.6 it
-costs 52, so the open-file limit can set a lower bound than
+On Linux 6.6 and later a probed process costs the agent four file
+descriptors, two more during a sampling window, and 400 processes were
+probed in half a second. Before 6.6 it costs up to 80, 20 more during a
+window, so the open-file limit can set a lower bound than
 `--probe-max-processes`; the report says when it does. Removing probes is
 the slow direction on recent kernels: about a minute to leave 400 running
 processes at once, which is what stopping the agent on such a host takes.
@@ -359,6 +364,41 @@ through TLS 1.3 handshakes over X25519 and P-256 with an ECDSA certificate
 and TLS 1.2 ECDHE handshakes with an RSA one. Their key shares,
 agreements, signatures and RSA decryptions are all counted.
 
+### Symmetric ciphers and digests
+
+Where probes are on, the setup of symmetric ciphers and digests in OpenSSL
+and in programs with BoringSSL linked in is probed too
+(`--symmetric-probes=false` leaves it out): op `cipher` or `digest`, the
+algorithm (`AES-256-GCM`, `CHACHA20-POLY1305`, `DES-EDE3-CBC`, `SHA384`),
+and `symmetric-ok` or `symmetric-weak` (DES, 3DES, RC4, Blowfish, MD5,
+SHA-1 and the like). They are counted, not timed. Encryption and hashing
+themselves are never probed, and no key is read.
+
+Some setup functions are cheap to watch and some are not. A call that
+installs a key, through `EVP_EncryptInit_ex`, `EVP_DecryptInit_ex2` and
+the rest, or through BoringSSL's `EVP_AEAD_CTX_init`, which is how its TLS
+sets up record keys, is counted continuously. A call that only sets a new
+IV or nonce is not counted. But OpenSSL's TLS 1.3 and QUIC set every
+record's nonce through `EVP_CipherInit_ex`, and every handshake sets up
+hundreds of digests. So those functions, and all digest setup, are only
+probed in a sampling window: up to a second, in each probed process, at
+the first poll and then every `--probe-sample-every` (default 10 minutes;
+0 for never), and longer apart if a window was costly. A window stops early
+in a process where it has cost 20 ms of CPU. Its records are marked
+`sampled`, and shown with `~` in the report: the algorithm is in use, but
+the count says nothing about how often. OpenSSL's TLS record ciphers are
+among them; its servers' session-ticket encryption is counted continuously.
+In a window you will also see the AES-256-ECB and AES-256-CTR keys OpenSSL
+3's random generator sets up; ECB is not marked weak for that reason.
+
+A process that goes over `--probe-budget` loses its symmetric probes first
+and keeps the public-key ones.
+
+Checked in CI on the runner's OpenSSL 3.0 by a C program with known counts,
+through the OpenSSL server handshake test in each distribution image
+(ticket encryption, and in a window the TLS record cipher and handshake
+digest), and on BoringSSL by its C program and TLS handshakes.
+
 ### Java
 
 ```
@@ -590,8 +630,9 @@ an agent's records through an OpenTelemetry Collector to an aggregator
   overhead, which varies a lot by host: about 1 µs per probed call on the
   CI machines, about 30 µs on the development VM, where it exceeds most
   classical operations. `ariadne doctor` measures it, and the report marks
-  affected figures. Symmetric ciphers, digests and key sizes are not
-  reported.
+  affected figures. Key sizes are not reported. Symmetric ciphers and
+  digests are, only from OpenSSL and BoringSSL; digests and OpenSSL's TLS
+  record ciphers only from sampling windows.
 - On kernels before about 6.10 the process behind a connection is recorded
   when it connects or is accepted, so connections opened before the agent
   started have no process there. Before 5.15, accepted connections have no

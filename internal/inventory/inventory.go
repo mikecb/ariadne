@@ -245,13 +245,22 @@ type LibraryOp struct {
 	// Requests is true where Count is how often the algorithm was asked
 	// for (JVMs), which is at most once per operation and often less.
 	Requests bool `json:"requests,omitempty"`
+	// Sampled is true where Count is what was seen in short sampling
+	// windows (the setup of digests, and of ciphers by functions a record
+	// layer calls per record): a lower bound, telling which algorithms are
+	// in use rather than how often.
+	Sampled bool `json:"sampled,omitempty"`
 	// Log2NS[i] counts operations that took [2^i, 2^(i+1)) nanoseconds.
 	Log2NS []uint64 `json:"log2_ns,omitempty"`
 }
 
 // Key identifies what a LibraryOp counts, within one host and run.
 func (o LibraryOp) Key() string {
-	return o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
+	k := o.Workload.Name() + "\x00" + o.Library + "\x00" + o.Layout + "\x00" + o.Op + "\x00" + o.Algorithm + "\x00" + o.Provider
+	if o.Sampled {
+		k += "\x00sampled"
+	}
+	return k
 }
 
 // Meta describes the capture a file came from. It is written once at the
