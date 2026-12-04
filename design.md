@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.18 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.19 (2026-12-03). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -41,7 +41,7 @@ often, and with whom — not what is merely installed or configured.
 | Deployment | Host agent first: one static binary, run as a systemd service or one-shot CLI. Also a Kubernetes DaemonSet (§11) that names pods' workloads. Agents can send their records over OTLP to an aggregator, the same binary, which keeps the fleet's inventory (§9). |
 | Stack | BPF programs in C (CO-RE), userspace in Go with `cilium/ebpf`. |
 | v1 sources | Wire-level TLS and SSH handshakes and kernel crypto, on by default; OpenSSL (`libcrypto`) uprobes, on by default where a probe hit is measured to be cheap. |
-| Deferred sources | Libraries other than those in §5 (libsodium, wolfSSL, Mbed TLS, Botan, s2n; §6): detected and reported as a coverage gap, not probed. Go `crypto/*`, the JVM, statically linked BoringSSL, GnuTLS, NSS and libgcrypt were deferred and are now sources (§5.4, §5.5, §5.7, §5.8, §5.9), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
+| Deferred sources | Libraries other than those in §5 (Botan; §6): detected and reported as a coverage gap, not probed. s2n does its crypto with `libcrypto` and is covered by §5.1. Go `crypto/*`, the JVM, statically linked BoringSSL, GnuTLS, NSS, libgcrypt, libsodium, Mbed TLS and wolfSSL were deferred and are now sources (§5.4, §5.5, §5.7 to §5.10), as are Rust's aws-lc-rs, ring and pure-Rust crypto crates (§5.6). |
 | Licence | Apache-2.0 for Go userspace; BPF C dual-licensed GPL-2.0 / BSD-2-Clause so the kernel accepts it. |
 | Privacy defaults | SNI kept, peer addresses hashed. |
 | Retention | 7 days by default, configurable. |
@@ -576,8 +576,9 @@ and `libnss3.so` as candidates beside `libcrypto`.
   (`lc_kyber_keypair`, `lc_kyber_enc`, `lc_dilithium_sign`, ...), which
   take the parameter set as an enum argument (key generation) or as the
   first field of the key, ciphertext or signature. Cookie bit 46 or 45 says
-  which, and the kernel side turns the enum (1 to 3) into a marker,
-  `ML-KEM-768` and so on; markers are the sets in the enum's order. The
+  which (§5.10 describes the mechanism, which these targets were the first
+  to use), and userspace turns the enum (1 to 3) into `ML-KEM-768` and so
+  on. The
   per-set ML-DSA functions, which the generic ones call, are named
   targets too, for programs that call them directly; nested in a generic
   call they are not counted again. The version is the release, from the
@@ -654,6 +655,57 @@ and systemd's journal sealing use it too. `attach` takes each mapped
   GnuPG 2.5's ML-KEM composite is two calls, ML-KEM and ECDH, and is
   counted as two operations, not as one hybrid. Static links are not
   probed.
+
+### 5.10 libsodium, Mbed TLS and wolfSSL (uprobes)
+
+Built in `internal/ossl` (`otherlibs.go`) as named targets (§5.6) on the
+shared libraries' dynamic symbols, timed with return probes. `attach`
+takes each mapped `libsodium.so*`, `libmbedcrypto.so*` and `libwolfssl.so*`
+as a candidate. The version is the release string each keeps in its
+read-only data (`1.0.18`, `Mbed TLS 2.28.8`, `wolfSSL 5.6.6`).
+
+- **libsodium**'s functions each name one algorithm: X25519 for the box,
+  sealed box, key exchange and scalar multiplication functions (a box is
+  counted as an agreement), Ed25519 for signing.
+- **Curves and parameter sets** are numbers in the structures the calls
+  are given. A target can say where its number is (cookie bits 45 and 46,
+  formerly leancrypto's): the argument itself (bit 46), or a 4-byte or
+  1-byte (bit 56) value at a byte offset (bits 48 to 55) into the
+  structure an argument points at, after following the pointer in one of
+  its 8-byte fields first (bits 57 to 62) if that is not zero. The kernel
+  side puts the number, marked, into the nid's upper half, and userspace
+  looks it up in the target's table: Mbed TLS's `mbedtls_ecp_group_id`,
+  wolfSSL's `ecc_curve_id`, ML-KEM types and ML-DSA levels, leancrypto's
+  enums. A number not in the table leaves the algorithm unqualified
+  (`ECDSA`).
+- **Mbed TLS.** The probes are on `libmbedcrypto`'s ECDSA, ECDH (context
+  and group functions), RSA and DHM functions, which both its TLS and the
+  `mbedtls_pk_*` layer call. A group, ECDSA context and (with the legacy
+  ECDH context, as 2.28 builds have it) ECDH context all start with the
+  group id. Key generation by group id takes it as an argument.
+- **wolfSSL.** The probes are on wolfCrypt's ECC, X25519, X448, Ed25519,
+  Ed448, RSA and DH functions, which its TLS calls. An `ecc_key`'s third
+  field points at its curve's `ecc_set_type`, whose id is at byte 4. From
+  5.8 the ML-KEM functions (`wc_MlKemKey_*`, whose key starts with its
+  type, 0 to 2, or 0x10 to 0x12 for the original Kyber) and ML-DSA
+  functions (`wc_dilithium_*`, whose key has its level, 2, 3 or 5, at byte
+  2) are probed. Before 5.8 the same functions were `wc_KyberKey_*`, whose
+  type values meant Kyber or ML-KEM depending on the build, and they are
+  reported as `KYBER768/ML-KEM-768`.
+- **Checked** in CI with Ubuntu 22.04's and 24.04's builds (libsodium
+  1.0.18, Mbed TLS 2.28.8 and wolfSSL 5.6.6 on 24.04), on x86_64 and ARM64,
+  and with wolfSSL 5.8.2 built from its release tag
+  (`scripts/build-wolfssl.sh`) with ML-KEM and ML-DSA: a C program doing a
+  known number of each operation gives exact counts. Servers of Mbed TLS
+  (TLS 1.2: ECDHE over X25519 and P-256 with an ECDSA certificate, RSA key
+  transport) and wolfSSL (TLS 1.3 over X25519 and P-256 with an ECDSA
+  certificate, TLS 1.2 ECDHE with an RSA one), probed through handshakes
+  with Go clients, have each key share, agreement, signature and RSA
+  decryption counted.
+- **Limits.** Mbed TLS 3's context layouts are not checked, and 4.0
+  moved the crypto to TF-PSA-Crypto, which is not probed. wolfSSL's ML-DSA
+  calls with a context have no parameter set. Static links are not
+  probed. Botan, whose API is C++, is not probed; s2n uses `libcrypto`.
 
 ## 6. Discovery and coverage
 
@@ -1014,6 +1066,7 @@ with each source, plus a table in the CBOM exporter).
 | After M5 | Done. OTLP export and the aggregator, fleet reports, Kubernetes token authentication (§9) |
 | After M5 | Done. GnuTLS (through Nettle, and leancrypto for ML-KEM and ML-DSA) and NSS probes, checked through handshakes (§5.8) |
 | After M5 | Done. libgcrypt probes, ML-KEM included, checked through gpg-agent (§5.9) |
+| After M5 | Done. libsodium, Mbed TLS and wolfSSL probes, wolfSSL's ML-KEM and ML-DSA included, checked through handshakes (§5.10) |
 
 Proposed layout: `bpf/` (C programs), `cmd/ariadne/`, `internal/{discovery,
 probes,decode,attribution,aggregate,registry,policy,store,export}`,
@@ -1043,8 +1096,9 @@ probes,decode,attribution,aggregate,registry,policy,store,export}`,
    stay optional. The accept hook used for attribution on older kernels is
    one such dependency.
 2. **Coverage is partial by design** (no probes for libraries beyond
-   those in §5, nor stripped static BoringSSL, nor a GnuTLS built with
-   leancrypto checked end to end;
+   those in §5, Botan the most used of them, nor stripped static
+   BoringSSL, nor a GnuTLS built with leancrypto or Mbed TLS 3 checked end
+   to end;
    Go counted but not timed; JVMs only where selected). For compliance use this must be explicit in every report.
 3. **Segmented and unusual handshakes** (large PQ ClientHello, HRR, record
    fragmentation, middlebox-compat quirks) need a strong parser test corpus.

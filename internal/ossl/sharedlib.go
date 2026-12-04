@@ -92,7 +92,7 @@ func nettleMarkers() (m []namedMarker) {
 func leancryptoTargets() (t []namedTarget) {
 	const lc = "leancrypto"
 	set := func(alg string, op uint64, value bool, funcs ...string) namedTarget {
-		return namedTarget{library: lc, algorithm: alg, op: op, curve: true, set: alg, setValue: value, funcs: funcs}
+		return namedTarget{library: lc, algorithm: alg, op: op, set: "lc-" + alg, setValue: value, funcs: funcs}
 	}
 	t = append(t,
 		set("ML-KEM", opKeygen, true, "lc_kyber_keypair:4", "lc_kyber_keypair_from_seed:5"),
@@ -115,32 +115,44 @@ func leancryptoTargets() (t []namedTarget) {
 	return t
 }
 
-// leancryptoMarkers are its parameter sets, in the order of its enums
-// (lc_kyber_type, lc_dilithium_type), which start at 1.
-func leancryptoMarkers() (m []namedMarker) {
-	for _, n := range []string{"1024", "768", "512"} {
-		m = append(m, namedMarker{library: "leancrypto", name: n, set: "ML-KEM"})
-	}
-	for _, n := range []string{"87", "65", "44"} {
-		m = append(m, namedMarker{library: "leancrypto", name: n, set: "ML-DSA"})
-	}
-	return m
+// setNames name the variants a set target reads (see namedTarget.set), by
+// their numbers in each library's enum.
+var setNames = map[string]map[uint32]string{
+	// lc_kyber_type, lc_dilithium_type.
+	"lc-ML-KEM": {1: "1024", 2: "768", 3: "512"},
+	"lc-ML-DSA": {1: "87", 2: "65", 3: "44"},
+	// mbedtls_ecp_group_id.
+	"mbedtls-ec": {1: "P-192", 2: "P-224", 3: "P-256", 4: "P-384", 5: "P-521",
+		6: "brainpoolP256r1", 7: "brainpoolP384r1", 8: "brainpoolP512r1", 9: "X25519",
+		10: "secp192k1", 11: "secp224k1", 12: "secp256k1", 13: "X448"},
+	// ecc_curve_id.
+	"wolfssl-ec": {1: "P-192", 7: "P-256", 14: "P-224", 15: "P-384", 16: "P-521",
+		20: "secp256k1", 24: "brainpoolP256r1", 26: "brainpoolP384r1", 27: "brainpoolP512r1",
+		28: "SM2", 29: "X25519", 30: "X448"},
+	// MlKemKey.type; before 5.8 the KyberKey functions' 0 to 2 may be
+	// round 3 Kyber or ML-KEM.
+	"wolfssl-mlkem": {0: "512", 1: "768", 2: "1024", 0x10: "KYBER512", 0x11: "KYBER768", 0x12: "KYBER1024"},
+	"wolfssl-kyber": {0: "512", 1: "768", 2: "1024"},
+	// dilithium_key.level.
+	"wolfssl-mldsa": {2: "44", 3: "65", 5: "87"},
 }
 
-// setMarkers is where each parameter set's markers start, numbered from 1
-// as the kernel side has them.
-var setMarkers = func() map[string]int {
-	out := map[string]int{}
-	for i, m := range namedMarkers {
-		if m.set != "" && out[m.set] == 0 {
-			out[m.set] = i + 1
-		}
+// withVariant completes an algorithm with its variant: "ECDSA" and "P-256"
+// are "ECDSA-P-256". A variant that is an algorithm of its own, as X25519
+// is of "ECDH", replaces it; so does a full name.
+func withVariant(alg, variant string) string {
+	switch {
+	case variant == "X25519" || variant == "X448" || variant == "SM2" || strings.HasPrefix(variant, "KYBER"):
+		return variant
+	case alg == "KYBER":
+		return "KYBER" + variant + "/ML-KEM-" + variant
 	}
-	return out
-}()
+	return alg + "-" + variant
+}
 
-// detectShared describes Nettle's libhogweed, leancrypto, NSS's libnss3 or
-// libgcrypt, or returns a zero library for any other file.
+// detectShared describes Nettle's libhogweed, leancrypto, NSS's libnss3,
+// libgcrypt, libsodium, Mbed TLS's libmbedcrypto or libwolfssl, or returns
+// a zero library for any other file.
 func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bool)) library {
 	names, _ := f.DynString(elf.DT_SONAME)
 	if len(names) == 0 {
@@ -155,6 +167,12 @@ func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 		return detectNSS(f, offset)
 	case strings.HasPrefix(names[0], "libgcrypt.so"):
 		return detectGcrypt(f, offset)
+	case strings.HasPrefix(names[0], "libsodium.so"):
+		return detectExports(f, path, offset, "libsodium", "")
+	case strings.HasPrefix(names[0], "libmbedcrypto.so"):
+		return detectExports(f, path, offset, "mbedtls", "")
+	case strings.HasPrefix(names[0], "libwolfssl.so"):
+		return detectExports(f, path, offset, "wolfssl", "")
 	}
 	return library{}
 }
@@ -221,6 +239,21 @@ func detectExports(f *elf.File, path string, offset func(addr uint64) (uint64, b
 	}
 	if !regexp.MustCompile(`^\d+(\.\d+)*$`).MatchString(version) {
 		version = ""
+	}
+	// Where the file's name carries only the ABI, the release is in the
+	// library's read-only data.
+	if re := otherVersions[name]; re != nil {
+		version = ""
+		if sec := f.Section(".rodata"); sec != nil {
+			if data, err := sec.Data(); err == nil {
+				for _, str := range bytes.Split(data, []byte{0}) {
+					if m := re.FindSubmatch(str); m != nil {
+						version = string(m[1])
+						break
+					}
+				}
+			}
+		}
 	}
 	lib.flavor, lib.versions, lib.shared = flavorNamed, map[string]string{name: version}, true
 	lib.base = firstLoad(f)

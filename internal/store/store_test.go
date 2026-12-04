@@ -136,3 +136,22 @@ func TestOpenUnwritable(t *testing.T) {
 		t.Error("unwritable directory accepted")
 	}
 }
+
+// TestOpenAt checks the first file is named by the given clock, not the
+// real one, so the first write on another day does not rotate.
+func TestOpenAt(t *testing.T) {
+	dir := t.TempDir()
+	day := time.Date(2020, 1, 2, 3, 0, 0, 0, time.UTC)
+	s, err := OpenAt(dir, 0, func() time.Time { return day })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.OnRotate = func() { t.Error("rotated on the first write") }
+	if _, err := s.Write([]byte("a\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, dir); !slices.Equal(got, []string{"ariadne-2020-01-02.jsonl"}) {
+		t.Errorf("files %q", got)
+	}
+}

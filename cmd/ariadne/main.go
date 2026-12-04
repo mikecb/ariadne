@@ -380,6 +380,9 @@ func cmdRun(args []string) error {
 	gnutlsProbes := fs.Bool("gnutls-probes", true, "where probes are on, also probe public-key operations in the libraries GnuTLS does them with: Nettle, and leancrypto for ML-KEM and ML-DSA")
 	nssProbes := fs.Bool("nss-probes", true, "where probes are on, also probe public-key operations in NSS")
 	gcryptProbes := fs.Bool("gcrypt-probes", true, "where probes are on, also probe public-key operations in libgcrypt (GnuPG, libssh, cryptsetup)")
+	sodiumProbes := fs.Bool("sodium-probes", true, "where probes are on, also probe public-key operations in libsodium")
+	mbedtlsProbes := fs.Bool("mbedtls-probes", true, "where probes are on, also probe public-key operations in Mbed TLS")
+	wolfsslProbes := fs.Bool("wolfssl-probes", true, "where probes are on, also probe public-key operations in wolfSSL")
 	probeMaxCost := fs.Duration("probe-max-cost", 5*time.Microsecond, "in auto mode, leave OpenSSL probes off if one probe hit costs more than this on this host")
 	probeMaxProcs := fs.Int("probe-max-processes", 256, "probe at most this many processes at once")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
@@ -542,7 +545,8 @@ func cmdRun(args []string) error {
 		}
 		m, err := ossl.Open(ossl.Options{Selectors: sel, Exclude: excluded, Budget: *budget / 100,
 			MaxProcesses: *probeMaxProcs, Resolve: res.Lookup, NoGo: !*goProbes, NoRust: !*rustProbes, NoBoringSSL: !*boringProbes,
-			NoGnuTLS: !*gnutlsProbes, NoNSS: !*nssProbes, NoGcrypt: !*gcryptProbes})
+			NoGnuTLS: !*gnutlsProbes, NoNSS: !*nssProbes, NoGcrypt: !*gcryptProbes,
+			NoSodium: !*sodiumProbes, NoMbedTLS: !*mbedtlsProbes, NoWolfSSL: !*wolfsslProbes})
 		switch {
 		case err != nil && probeMode == "explicit":
 			return fmt.Errorf("OpenSSL probes: %w", err)
@@ -771,7 +775,7 @@ func cmdRun(args []string) error {
 			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
 		}
 		if probes != nil {
-			gaps = append([]string{fmt.Sprintf("OpenSSL, Go, Rust, BoringSSL, GnuTLS, NSS and libgcrypt operations in processes that started and exited within one %s poll interval; GnuTLS's GOST algorithms; in NSS, the curve of a signing key; in libgcrypt, the curve of a key that does not name it first; Rust programs and programs with BoringSSL linked in that are stripped; Rust programs that use other crypto crates; in pure-Rust crates, operations the compiler inlined, and curves in programs built with the older symbol mangling; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
+			gaps = append([]string{fmt.Sprintf("OpenSSL, Go, Rust, BoringSSL, GnuTLS, NSS, libgcrypt, libsodium, Mbed TLS and wolfSSL operations in processes that started and exited within one %s poll interval; GnuTLS's GOST algorithms; in NSS, the curve of a signing key; in libgcrypt, the curve of a key that does not name it first; in wolfSSL, the parameter set of an ML-DSA call with a context; Rust programs and programs with BoringSSL linked in that are stripped; Rust programs that use other crypto crates; in pure-Rust crates, operations the compiler inlined, and curves in programs built with the older symbol mangling; symmetric ciphers and digests; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
 		}
 		if java != nil {
 			gaps = append([]string{"in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8"}, gaps...)

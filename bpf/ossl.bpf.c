@@ -52,11 +52,14 @@
  * arguments say whether it computes a public key or an agreement. Bits 48-63 can hold a marker already known from the
  * function's name, such as the curve in a generic Rust function's type
  * arguments. With bit 43 set the call is counted on entry and not timed,
- * for a function that is only part of an operation. With bit 45 set, the
- * argument named by bits 8-15 is a leancrypto key, ciphertext or signature
- * whose first field is its parameter set (1, 2 or 3), and with bit 46 the
- * argument is the parameter set itself: the marker is then bits 48-63 plus
- * the set, less one.
+ * for a function that is only part of an operation. With bit 45 or 46
+ * set, the argument named by bits 8-15 says a variant of the algorithm (a
+ * curve, a parameter set) as a small number, which is kept as the marker
+ * with bit 15 set, for userspace to name. With bit 46 the argument is that
+ * number. With bit 45 it is in a structure the argument points at: at the
+ * byte offset in bits 48-55, one byte wide with bit 56 set or else four,
+ * and with bits 57-62 not zero, in the structure pointed to by that field
+ * (counted in 8-byte fields) of the argument's.
  *
  * Flavor 18 is an NSS PK11_* function, timed like an OpenSSL call. Its
  * arguments say the algorithm through NSS's public, ABI-stable structures:
@@ -383,6 +386,7 @@ static __always_inline int entry(struct pt_regs *ctx)
 		__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
 				  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
 		__u64 fields[2] = {};
+		__u32 set = 0;
 		if ((cookie >> 44) & 1) {
 			/* EC_POINT_mul(group, r, n, q, m, ctx): the generator
 			 * times a secret is a public key, another point times
@@ -401,15 +405,29 @@ static __always_inline int entry(struct pt_regs *ctx)
 			 * BoringSSL) or its second, after a reference count
 			 * (BoringSSL in C++). */
 			__u64 key = args[(cookie >> 8) & 7];
-			if ((cookie >> 46) & 1)
-				fields[0] = key;
-			else if (key)
+			if ((cookie >> 46) & 1) {
+				set = (__u32)key;
+			} else if ((cookie >> 45) & 1) {
+				__u64 p = key;
+				__u32 ptr = (cookie >> 57) & 0x3f;
+				if (ptr && key) {
+					p = 0;
+					bpf_probe_read_user(&p, sizeof(p), (void *)(key + ptr * 8));
+				}
+				void *at = (void *)(p + ((cookie >> 48) & 0xff));
+				if (p && ((cookie >> 56) & 1)) {
+					__u8 b = 0;
+					bpf_probe_read_user(&b, sizeof(b), at);
+					set = b;
+				} else if (p) {
+					bpf_probe_read_user(&set, sizeof(set), at);
+				}
+			} else if (key) {
 				bpf_probe_read_user(fields, sizeof(fields), (void *)key);
+			}
 		}
 		if ((cookie >> 45) & 3) {
-			/* A leancrypto parameter set: an enum, in the low half. */
-			__u32 set = (__u32)fields[0];
-			n.mark = set >= 1 && set <= 3 ? (__u32)(cookie >> 48) + set - 1 : 0;
+			n.mark = (set & 0x7fff) | 0x8000;
 		} else {
 #pragma unroll
 			for (int i = 0; i < 2; i++) {
