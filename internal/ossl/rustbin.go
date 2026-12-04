@@ -359,10 +359,14 @@ func pureRustTargets() (t []namedTarget) {
 
 // rustCryptoSymTargets are RustCrypto's ciphers and digests. Their setup is
 // generic code inlined into its callers, so what is probed is what is
-// left: an AEAD's encryption and decryption, per message, and a digest's
-// compression function, per batch of blocks (BLAKE2's setup survives), all
-// only in sampling windows. The newer symbol mangling names the AEAD's
-// cipher, and so its key size; with the older one AES-GCM has none.
+// left: an AEAD's encryption and decryption, per message, a block mode's
+// AES calls, AES's key schedule, a stream cipher's keystream, and a
+// digest's compression function, per batch of blocks (BLAKE2's setup
+// survives), all only in sampling windows; and DES's key schedule,
+// continuously. The newer symbol mangling names the generic arguments,
+// and so the cipher, mode and key size; with the older one AES-GCM,
+// AES-GCM-SIV and AES-CCM have no key size, and the modes and ChaCha20
+// on its own are not seen.
 func rustCryptoSymTargets() (t []namedTarget) {
 	aead := func(library, alg, spec, token string) namedTarget {
 		f := spec
@@ -378,6 +382,38 @@ func rustCryptoSymTargets() (t []namedTarget) {
 	t = append(t, aead("aes-gcm", "AES-GCM", gcm, ""),
 		aead("chacha20poly1305", "CHACHA20-POLY1305", cc, "chacha20::ChaChaCore<"),
 		aead("chacha20poly1305", "XCHACHA20-POLY1305", cc, "chacha20::xchacha::XChaChaCore<"))
+	const siv, ccm = "<aes_gcm_siv::AesGcmSiv as aead::*>::*crypt*", "<ccm::Ccm as aead::*>::*crypt*"
+	for _, k := range []string{"128", "192", "256"} {
+		t = append(t, aead("aes-gcm-siv", "AES-"+k+"-GCM-SIV", siv, "::Aes"+k+">"),
+			aead("ccm", "AES-"+k+"-CCM", ccm, "::Aes"+k+","))
+	}
+	t = append(t, aead("aes-gcm-siv", "AES-GCM-SIV", siv, ""), aead("ccm", "AES-CCM", ccm, ""))
+	// The block modes are inlined into their callers, but the AES each
+	// runs on calls back into them through a function compiled for the
+	// CPU's AES instructions, named for both.
+	for _, k := range []string{"128", "192", "256"} {
+		mode := "<*aes::*::Aes" + k + " as cipher::block::Block*>::*crypt_with_backend*"
+		t = append(t, aead("ctr", "AES-"+k+"-CTR", mode, "ctr::backend::Closure<"), aead("cbc", "AES-"+k+"-CBC", mode, "cbc::"))
+	}
+	// AES's key schedule, which every mode runs (AES-GCM-SIV per message):
+	// as with Nettle's, the algorithm has no mode.
+	for _, k := range []string{"128", "192", "256"} {
+		t = append(t, namedTarget{library: "aes", algorithm: "AES-" + k, op: opCipher, sampled: true, funcs: []string{
+			"aes::ni::aes" + k + "::expand_key", "aes::soft::fixslice::aes" + k + "_key_schedule",
+			"aes::armv8::expand::expand_key|expand_key::<" + map[string]string{"128": "16", "192": "24", "256": "32"}[k] + ",",
+			"<aes::*::Aes" + k + "* as *KeyInit>::new"}})
+	}
+	// ChaCha20 on its own (20 rounds: ten double rounds, as a type).
+	r10 := "<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B1>, typenum::bit::B0>"
+	t = append(t, namedTarget{library: "chacha20", algorithm: "XCHACHA20", op: opCipher, sampled: true, funcs: []string{
+		"<cipher::stream_wrapper::StreamCipherCoreWrapper as cipher::stream::StreamCipher>::*apply_keystream|chacha20::xchacha::XChaChaCore" + r10,
+		"<chacha20::xchacha::XChaChaCore as *KeyIvInit>::new|XChaChaCore" + r10}},
+		namedTarget{library: "chacha20", algorithm: "CHACHA20", op: opCipher, sampled: true, funcs: []string{
+			"<cipher::stream_wrapper::StreamCipherCoreWrapper as cipher::stream::StreamCipher>::*apply_keystream|chacha20::ChaChaCore" + r10,
+			"<chacha20::ChaChaCore as cipher::stream_core::StreamCipherCore>::process_with_backend|chacha20::ChaChaCore" + r10}},
+		// DES's key schedule, which 3DES runs for each of its keys: both
+		// weak, and set once per key, so counted continuously.
+		namedTarget{library: "des", algorithm: "DES/DES-EDE3", op: opCipher, funcs: []string{"des::des::gen_keys"}})
 	digest := func(library, alg string, funcs ...string) namedTarget {
 		return namedTarget{library: library, algorithm: alg, op: opDigest, sampled: true, funcs: funcs}
 	}

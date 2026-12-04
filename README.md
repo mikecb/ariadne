@@ -408,15 +408,20 @@ export, at the point each one's TLS (or its users) installs a key:
 | Go programs (1.20 to 1.26) | `aes.NewCipher`, with the key's size (it serves every AES mode, crypto/tls's included), crypto/tls's ChaCha20-Poly1305 keys, DES, 3DES and RC4 | SHA-2 setup, with the variant; MD5 and SHA-1, where a hash is finished |
 | Rust: aws-lc-rs | as BoringSSL: AEAD keys (`EVP_AEAD_CTX_init`) | as BoringSSL, and its one-shot digests |
 | Rust: ring | AEAD keys (AES-GCM, ChaCha20-Poly1305) | digests (`digest::digest` and `digest::Context::new`), named by the algorithm object they are passed |
-| Rust: RustCrypto | nothing | `aes-gcm` and `chacha20poly1305` encryption and decryption, which take the key with each message (AES-GCM's key size, and ChaCha20 or XChaCha20, are read from the function's name); `sha2`, `sha1`, `md-5`, `sha3`/Keccak and `blake2` compression or setup |
+| Rust: RustCrypto | DES's key schedule, which 3DES runs for each of its keys (`DES/DES-EDE3`) | encryption and decryption with `aes-gcm`, `aes-gcm-siv`, `ccm` and `chacha20poly1305`, which take the key with each message; AES in `ctr` and `cbc` modes; ChaCha20 and XChaCha20 on their own; AES's key schedule; `sha2`, `sha1`, `md-5`, `sha3`/Keccak and `blake2` compression or setup. The cipher, mode and key size are read from the function's name |
 
 Where only a key schedule is seen, the algorithm has no mode (`AES-256`);
 in Go programs that is every AES record. Go probes only count at function
 entry, as for public-key operations. Known gaps: in Go, x/crypto's
 ChaCha20-Poly1305 outside crypto/tls, and single DES where the compiler
-inlined `des.NewCipher` (Go 1.22); in Rust, RustCrypto's other ciphers
-(`aes` alone, `ctr`, `cbc`, `aes-gcm-siv`), and the key size of AES-GCM in
-programs built with the older symbol mangling. RustCrypto's SHA-2 is seen
+inlined `des.NewCipher` (Go 1.22); in Rust, RustCrypto's other modes and
+ciphers (`cfb-mode`, `ofb`, `xts-mode`, ChaCha8 and ChaCha12, Blowfish and
+the rest), MD5 where the compiler inlined its compression (it is marked
+`#[inline]`), CTR and CBC where the compiler inlined them with the software
+AES they run on (the aes crate's default on arm64), and, in programs built with the older symbol mangling, the
+key size of AES-GCM, AES-GCM-SIV and AES-CCM, and the CTR and CBC modes and
+ChaCha20 on its own. RustCrypto's AES key schedule runs in every AES mode,
+so a program using AES-GCM shows `AES-256` too. RustCrypto's SHA-2 is seen
 through its compression functions, which serve two sizes each
 (`SHA224/SHA256`, `SHA384/SHA512`), and its SHA-3, SHAKE and Keccak all as
 `KECCAK`. GnuTLS does

@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.23 (2026-12-04). M0 to M5 are built, and CI passes on
+Status: draft v0.24 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -758,7 +758,15 @@ left, and every later call on that thread is taken for a nested one; with
 return probes going first, a return without its entry is ignored. A thread
 inside a sampled call when its window closes will not be seen to return,
 so the kernel side keeps how much of each call's nesting depth came from
-window probes, and the loader takes it back out after closing them.
+window probes, and the loader takes it back out after closing them. A
+window's probes attach and detach one function at a time, even through one
+multi-uprobe link, and in between a function can be seen without the one
+it is called from (AES-GCM's CTR mode without AES-GCM, in RustCrypto). So
+window probes only count while the process is in `windows_open`, which the
+loader sets once all of them are attached and clears before any is
+detached; and a window probe's return is only followed where an entry
+through a window probe was seen. An untimed named call is entered too, so
+that what it calls is not counted again.
 
 **Algorithm.** `EVP_CIPHER` and `EVP_MD` start with their NID, in every
 OpenSSL version and in BoringSSL, including algorithms fetched from an
@@ -816,7 +824,7 @@ where the runtime's table says.
 | Go 1.20 to 1.26 | `crypto/aes.NewCipher` (every AES mode, crypto/tls's included), `crypto/tls.aeadChaCha20Poly1305`, `crypto/des.NewCipher`, `NewTripleDESCipher`, `crypto/rc4.NewCipher` | SHA-2's `(*digest).Reset` (which every `New`, `Sum` and `Reset` calls), MD5's and SHA-1's `(*digest).checkSum` | the key's length (the slice's second word); SHA-256's `is224` (byte 112), SHA-512's `function` or, from 1.24, `size` (byte 208) |
 | aws-lc-rs | BoringSSL's, under AWS-LC's prefix (`aws_lc_0_47_0_EVP_AEAD_CTX_init`) | BoringSSL's, and `SHA1`, `SHA224` to `SHA512_256` (its one-shot digests) | as BoringSSL, with the digest first in `EVP_MD_CTX` |
 | ring | `ring::aead::algorithm::aes_gcm_init_128`, `aes_gcm_init_256`, `chacha20_poly1305_init` (flavor 17, untimed) | `ring::digest::digest`, `ring::digest::Context::new` (flavor 20, ring's code 10) | the `&'static Algorithm` argument (RSI on x86_64, X1 on arm64), looked up by address (bit 62) among `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`, `SHA256`, `SHA384`, `SHA512`, `SHA512_256` |
-| RustCrypto | none | the `*crypt*` methods of `<aes_gcm::AesGcm<…> as aead::…>` and `<chacha20poly1305::ChaChaPoly1305<…> as aead::…>`; `sha2::sha256::compress256`, `sha2::sha512::compress512`, `sha1::compress::compress`, `md5::compress::…`, `keccak::p1600`/`f1600`, `blake2::Blake2{b,s}VarCore::new_with_params` (flavor 17, bit 15) | nothing: the cipher and key size are in the demangled name's generic arguments (`Aes256,`, `XChaChaCore<`) |
+| RustCrypto | `des::des::gen_keys` (`DES/DES-EDE3`: a 3DES key runs it three times) | the `*crypt*` methods of `<aes_gcm::AesGcm<…> as aead::…>`, `AesGcmSiv`, `ccm::Ccm` and `<chacha20poly1305::ChaChaPoly1305<…> as aead::…>`; `<aes::…::AesN as cipher::block::Block…>::*crypt_with_backend*` called back by `ctr` and `cbc`; AES's key schedule (`aes::ni::aesN::expand_key`, `aes::armv8::expand::expand_key`, `aes::soft::fixslice::aesN_key_schedule`, `<aes::…::AesN… as KeyInit>::new`); ChaCha20's and XChaCha20's `apply_keystream`, `process_with_backend` and XChaCha20's `new`; `sha2::sha256::compress256`, `sha2::sha512::compress512`, `sha1::compress::compress`, `md5::compress::…`, `keccak::p1600`/`f1600`, `blake2::Blake2{b,s}VarCore::new_with_params` (flavor 17, bit 15) | nothing: the cipher and key size are in the demangled name's generic arguments (`Aes256,`, `XChaChaCore<`) |
 
 Go's AES records name the key size and not the mode: `NewCipher` is where
 the key is, and the mode is built on the block it returns. MD5 and SHA-1
@@ -840,9 +848,22 @@ digests are generic over their block buffers, and only their compression
 or setup functions are shared code that is not inlined: SHA-2's serve two
 sizes each (`SHA224/SHA256`, `SHA384/SHA512`), Keccak serves SHA-3, SHAKE
 and cSHAKE, and the count is of calls (each a batch of blocks), not hashes.
-The other RustCrypto ciphers (`aes` on its own, `ctr`, `cbc`,
-`aes-gcm-siv`) are not probed. A named (flavor 17) target with bit 15 is
-attached only in windows, as flavor 20's sampled ones are.
+RustCrypto's block modes are inlined into their callers too, but the AES
+they run on is called back through a function compiled for the CPU's AES
+instructions, whose generic arguments name the mode's closure
+(`ctr::backend::Closure`, `cbc::encrypt::Closure`) and the key size. With
+the software AES (the aes crate's default on arm64) nothing stops that
+function being inlined, and a build may leave a mode nothing to probe. AES's
+key schedule is shared code; like Nettle's bare key schedules it has no
+mode, and every AES mode runs it (AES-GCM-SIV per message, inside its
+probed encryption). ChaCha20 on its own is told from ChaCha8 and ChaCha12
+by its rounds, a typenum in its generic arguments. DES's key schedule is
+the only part of `des` left a function; 3DES runs it for each of its three
+keys, and both are weak, so it is counted continuously as `DES/DES-EDE3`.
+CFB, OFB and XTS, and the other block ciphers, are not probed. md-5 marks
+its compression `#[inline]`, and a build can leave nothing of it. A named
+(flavor 17) target with bit 15 is attached only in windows, as flavor 20's
+sampled ones are.
 
 Only what the library itself reads is read: a probe cannot fault a page in,
 and a page the process has not touched reads as nothing. Mbed TLS's cipher

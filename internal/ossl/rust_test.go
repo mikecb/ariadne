@@ -378,13 +378,18 @@ func TestRustSymProbes(t *testing.T) {
 		{"ring", "ring", []string{"digest SHA256", "digest SHA1", "digest SHA384", "digest SHA512"}},
 		// A crate each: only seen in the window, AEADs included.
 		{"rustcrypto", "", []string{"cipher AES-128-GCM", "cipher AES-256-GCM", "cipher CHACHA20-POLY1305", "cipher XCHACHA20-POLY1305",
-			"digest SHA224/SHA256", "digest SHA384/SHA512", "digest SHA1", "digest MD5", "digest KECCAK", "digest BLAKE2B", "digest BLAKE2S"}},
+			"digest SHA224/SHA256", "digest SHA384/SHA512", "digest SHA1", "digest MD5", "digest KECCAK", "digest BLAKE2B", "digest BLAKE2S",
+			// The other ciphers; the modes the AEADs run are not counted
+			// again.
+			"cipher AES-128", "cipher AES-256", "cipher AES-256-CTR", "cipher AES-128-CBC", "cipher AES-256-GCM-SIV", "cipher AES-128-CCM",
+			"cipher CHACHA20", "cipher XCHACHA20"}},
 	} {
 		t.Run(c.arg, func(t *testing.T) {
 			counted, sampled := runSym(t, filepath.Join(bins, "rustsym"), c.library, c.arg)
 			want := map[string]uint64{"cipher AES-128-GCM": 1, "cipher AES-256-GCM": 2, "cipher CHACHA20-POLY1305": 3}
 			if c.library == "" {
-				want = nil
+				// DES's key schedule: once for DES, three times for 3DES.
+				want = map[string]uint64{"cipher DES/DES-EDE3": 4}
 			}
 			for k, n := range want {
 				if counted[k] != n {
@@ -396,7 +401,23 @@ func TestRustSymProbes(t *testing.T) {
 					t.Errorf("%-28s counted %d, performed 0", k, n)
 				}
 			}
+			mayInline := map[string]bool{"digest MD5": true, "cipher AES-256-CTR": true, "cipher AES-128-CBC": true}
+			probes := map[string]bool{}
+			lib := detect(filepath.Join(bins, "rustsym"))
+			for _, c := range lib.winCookies {
+				if c>>16&0xff == flavorNamed {
+					t := namedTargets[c>>24&0xffff]
+					probes[opNames[uint32(t.op)]+" "+t.algorithm] = true
+				}
+			}
 			for _, k := range c.sampled {
+				if mayInline[k] && !probes[k] {
+					// A build may leave nothing of it to probe: md-5's
+					// compression is #[inline], and the modes call
+					// AES's software code (as on arm64) inline too.
+					t.Logf("%s: inlined in this build", k)
+					continue
+				}
 				if !sampled[k] {
 					t.Errorf("%s: not seen in a sampling window", k)
 				}

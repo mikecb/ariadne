@@ -376,6 +376,8 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 			notices = append(notices, fmt.Sprintf("sampling window not opened in pid %d (%s): %v", pid, p.workload.Name(), err))
 			continue
 		}
+		// Only now that every probe is in: see windowsOpen.
+		m.objs.WindowsOpen.Put(uint32(pid), uint8(1))
 		due = append(due, o)
 	}
 	if len(due) == 0 {
@@ -394,6 +396,7 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 		for _, o := range due {
 			if o.links != nil {
 				if o.cost = cost(o); o.cost > windowCost {
+					m.objs.WindowsOpen.Delete(uint32(o.pid))
 					closeAll(o.links)
 					o.links, live = nil, live-1
 				}
@@ -402,6 +405,7 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 	}
 	var rest []link.Link
 	for _, o := range due {
+		m.objs.WindowsOpen.Delete(uint32(o.pid))
 		rest = append(rest, o.links...)
 	}
 	closeAll(rest)
