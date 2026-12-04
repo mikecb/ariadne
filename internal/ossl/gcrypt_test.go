@@ -144,6 +144,9 @@ func gcryptProbes(t *testing.T, bin string, kem bool) {
 	}
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
+		if o.Op == "cipher" || o.Op == "digest" {
+			continue // symmetric_test.go, symlibs_test.go
+		}
 		if o.Library != "libgcrypt" || !regexp.MustCompile(`^1\.\d+\.\d+$`).MatchString(o.Layout) || o.Untimed || o.MeanMicros <= 0 || o.Quantum == "" {
 			t.Errorf("record: %+v", o)
 		}

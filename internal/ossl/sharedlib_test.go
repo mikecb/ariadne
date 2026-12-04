@@ -209,6 +209,9 @@ func TestNettleProbes(t *testing.T) {
 	bin := buildC(t, "testdata/nettle/nettle.c", "hogweed", "nettle", "-lgmp")
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
+		if o.Op == "cipher" || o.Op == "digest" {
+			continue // symmetric_test.go, symlibs_test.go
+		}
 		if o.Library != "nettle" || !regexp.MustCompile(`^\d+\.\d+$`).MatchString(o.Layout) || o.Untimed || o.MeanMicros <= 0 || o.Quantum != "vulnerable" {
 			t.Errorf("record: %+v", o)
 		}
@@ -240,6 +243,9 @@ func TestNSSProbes(t *testing.T) {
 	}
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
+		if o.Op == "cipher" || o.Op == "digest" {
+			continue // symmetric_test.go, symlibs_test.go
+		}
 		if o.Library != "nss" || !strings.HasPrefix(o.Layout, "3.") || o.Untimed || o.MeanMicros <= 0 || o.Quantum == "" {
 			t.Errorf("record: %+v", o)
 		}
@@ -321,6 +327,9 @@ func TestLeancryptoProbes(t *testing.T) {
 	}
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
+		if o.Op == "cipher" || o.Op == "digest" {
+			continue // symmetric_test.go, symlibs_test.go
+		}
 		if o.Library != "leancrypto" || o.Layout == "" || o.Untimed || o.MeanMicros <= 0 || o.Quantum != "pq" {
 			t.Errorf("record: %+v", o)
 		}

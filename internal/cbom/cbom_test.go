@@ -234,3 +234,34 @@ func TestWriteEmpty(t *testing.T) {
 	}
 	_ = deps
 }
+
+// TestSymmetricPrimitives checks the primitive given to the ciphers and
+// digests the library probes name.
+func TestSymmetricPrimitives(t *testing.T) {
+	wl := inventory.Workload{Unit: "app.service"}
+	var ops []inventory.LibraryOp
+	want := map[string]string{
+		"AES-128-GCM": "ae", "CHACHA20-POLY1305": "ae", "XSALSA20-POLY1305": "ae", "AEGIS-256": "ae", "AES-128-OCB": "ae",
+		"AES-256-CBC": "block-cipher", "AES-256": "block-cipher", "DES-EDE3": "block-cipher",
+		"CHACHA20": "stream-cipher", "RC4": "stream-cipher", "SALSA20": "stream-cipher",
+		"SHA384": "hash", "BLAKE2B": "hash", "SHAKE128": "xof",
+	}
+	for alg := range want {
+		op := "cipher"
+		if p := want[alg]; p == "hash" || p == "xof" {
+			op = "digest"
+		}
+		ops = append(ops, inventory.LibraryOp{Workload: wl, Library: "nettle", Op: op, Algorithm: alg, Count: 1, Untimed: true, Sampled: op == "digest"})
+	}
+	_, comps, _ := build(t, Input{Meta: inventory.Meta{Host: "h"}, LibraryOps: ops, Now: time.Now(), Serial: "urn:uuid:00000000-0000-4000-8000-000000000000"})
+	for alg, prim := range want {
+		c := comps["crypto:algorithm:"+strings.ToLower(alg)]
+		if c == nil {
+			t.Errorf("%s: no component", alg)
+			continue
+		}
+		if got := c["cryptoProperties"].(map[string]any)["algorithmProperties"].(map[string]any)["primitive"]; got != prim {
+			t.Errorf("%s: %v, want %s", alg, got, prim)
+		}
+	}
+}

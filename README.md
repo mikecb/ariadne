@@ -127,8 +127,9 @@ than `--probe-budget` (default 0.5% of one CPU), and at most
 
 On Linux 6.6 and later a probed process costs the agent four file
 descriptors, two more during a sampling window, and 400 processes were
-probed in half a second. Before 6.6 it costs up to 80, 20 more during a
-window, so the open-file limit can set a lower bound than
+probed in half a second. Before 6.6 it costs up to 80 for OpenSSL, 20 more
+during a window (four per probed function: more for a process using GnuTLS,
+whose Nettle has more functions to probe), so the open-file limit can set a lower bound than
 `--probe-max-processes`; the report says when it does. Removing probes is
 the slow direction on recent kernels: about a minute to leave 400 running
 processes at once, which is what stopping the agent on such a host takes.
@@ -366,8 +367,9 @@ agreements, signatures and RSA decryptions are all counted.
 
 ### Symmetric ciphers and digests
 
-Where probes are on, the setup of symmetric ciphers and digests in OpenSSL
-and in programs with BoringSSL linked in is probed too
+Where probes are on, the setup of symmetric ciphers and digests in OpenSSL,
+in programs with BoringSSL linked in, and in Nettle (GnuTLS), libgcrypt,
+NSS, Mbed TLS, wolfSSL and libsodium is probed too
 (`--symmetric-probes=false` leaves it out): op `cipher` or `digest`, the
 algorithm (`AES-256-GCM`, `CHACHA20-POLY1305`, `DES-EDE3-CBC`, `SHA384`),
 and `symmetric-ok` or `symmetric-weak` (DES, 3DES, RC4, Blowfish, MD5,
@@ -391,13 +393,34 @@ among them; its servers' session-ticket encryption is counted continuously.
 In a window you will also see the AES-256-ECB and AES-256-CTR keys OpenSSL
 3's random generator sets up; ECB is not marked weak for that reason.
 
+The other libraries are probed the same way, through functions they
+export, at the point each one's TLS (or its users) installs a key:
+
+| Library | Counted continuously | In sampling windows |
+|---|---|---|
+| Nettle (`libnettle`) | each mode's key setup (`gcm_aes256_set_key`, `chacha_poly1305_set_key`, CCM, EAX, OCB, SIV, XTS), and DES, 3DES, RC4, RC2, Blowfish and CAST5 keys | a bare block or stream cipher's key schedule (`AES-128`, `CHACHA20`), which modes and random generators also call; digests |
+| libgcrypt | `gcry_cipher_open`, with its cipher and mode | `gcry_md_open`, `gcry_md_enable`, `gcry_md_hash_buffer(s)` |
+| NSS | `PK11_CreateContextBySymKey`, with the mechanism and, where NSS knows it (as for the keys its TLS derives), the key's size | `PK11_Encrypt`, `PK11_Decrypt`, `PK11_CreateDigestContext`, `PK11_HashBuf` |
+| Mbed TLS (2.16 to 3.6) | `mbedtls_cipher_setup` | the SHA-1, SHA-2, SHA-3, MD5 and RIPEMD-160 `*_starts` functions |
+| wolfSSL | AES (GCM, CCM, CTR, XTS, and bare keys), Camellia, DES, 3DES and RC4 key setup, with the key's length | ChaCha20 and ChaCha20-Poly1305 (rekeyed per record), digests |
+| libsodium | AES-256-GCM key expansion, secret streams | its AEADs and secret boxes, which take the key with each message; hashing |
+
+Where only a key schedule is seen, the algorithm has no mode (`AES-256`).
+Two gaps are known. GnuTLS does AES with its own code on hardware with AES
+instructions, which exports nothing to probe, so the AES of its TLS records
+on most servers is not seen (its ChaCha20-Poly1305 and its digests are).
+Mbed TLS built to use PSA for TLS (`MBEDTLS_USE_PSA_CRYPTO`) sets up its
+record ciphers through PSA, which is not probed.
+
 A process that goes over `--probe-budget` loses its symmetric probes first
 and keeps the public-key ones.
 
 Checked in CI on the runner's OpenSSL 3.0 by a C program with known counts,
 through the OpenSSL server handshake test in each distribution image
 (ticket encryption, and in a window the TLS record cipher and handshake
-digest), and on BoringSSL by its C program and TLS handshakes.
+digest), on BoringSSL by its C program and TLS handshakes, and on the
+runner's Nettle, libgcrypt, NSS, Mbed TLS, wolfSSL and libsodium by a C
+program for each, with known counts and a sampling window.
 
 ### Java
 

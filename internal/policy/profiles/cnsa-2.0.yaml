@@ -43,7 +43,7 @@ rules:
     title: Library cipher is not AES-256
     severity: high
     match: {kind: library-op, op: cipher, quantum: [symmetric-ok, symmetric-weak]}
-    not: {algorithm: ["AES-256-*"]}
+    not: {algorithm: ["AES-256", "AES-256-*"]}
   - id: library-digest-not-sha384
     title: Library digest is weaker than SHA-384
     severity: medium

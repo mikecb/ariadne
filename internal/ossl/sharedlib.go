@@ -161,6 +161,8 @@ func detectShared(f *elf.File, path string, offset func(addr uint64) (uint64, bo
 	switch {
 	case strings.HasPrefix(names[0], "libhogweed.so"):
 		return detectExports(f, path, offset, "nettle", "libhogweed.so.")
+	case strings.HasPrefix(names[0], "libnettle.so"):
+		return detectNettle(f, path, offset)
 	case strings.HasPrefix(names[0], "libleancrypto"):
 		return detectExports(f, path, offset, "leancrypto", "")
 	case names[0] == "libnss3.so":
@@ -257,7 +259,48 @@ func detectExports(f *elf.File, path string, offset func(addr uint64) (uint64, b
 	}
 	lib.flavor, lib.versions, lib.shared = flavorNamed, map[string]string{name: version}, true
 	lib.base = firstLoad(f)
+	if code, ok := map[string]byte{"libsodium": symSodium, "mbedtls": symMbedTLS, "wolfssl": symWolfSSL}[name]; ok {
+		lib.addLibSym(code, funcs, offset, version)
+	}
 	return lib
+}
+
+// detectNettle describes libnettle, where Nettle keeps its ciphers and
+// digests (and libhogweed its public-key algorithms). Its version is
+// reported as libhogweed's, whose major number is always two less: both
+// count Nettle's releases.
+func detectNettle(f *elf.File, path string, offset func(addr uint64) (uint64, bool)) (lib library) {
+	lib.addLibSym(symNettle, exportedFuncs(f), offset, "")
+	if len(lib.symOffsets)+len(lib.winOffsets) == 0 {
+		return library{}
+	}
+	base := filepath.Base(path)
+	if target, err := os.Readlink(path); err == nil {
+		base = filepath.Base(target)
+	}
+	version := ""
+	if _, v, ok := strings.Cut(base, "libnettle.so."); ok {
+		major, rest, _ := strings.Cut(v, ".")
+		if n, err := strconv.Atoi(major); err == nil && n > 2 && regexp.MustCompile(`^\d+(\.\d+)*$`).MatchString(rest) {
+			version = strconv.Itoa(n-2) + "." + rest
+		}
+	}
+	lib.flavor, lib.versions, lib.shared = flavorNamed, map[string]string{"nettle": version}, true
+	lib.base = firstLoad(f)
+	return lib
+}
+
+// exportedFuncs maps a shared library's exported functions to addresses.
+func exportedFuncs(f *elf.File) map[string]uint64 {
+	syms, _ := f.DynamicSymbols()
+	funcs := map[string]uint64{}
+	for _, s := range syms {
+		if s.Section != elf.SHN_UNDEF && s.Value != 0 && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			// Versioned names come back without their version.
+			funcs[s.Name] = s.Value
+		}
+	}
+	return funcs
 }
 
 // firstLoad is the address in the file of its first loadable segment, which
@@ -385,6 +428,7 @@ func detectNSS(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib librar
 		}
 	}
 	lib.flavor, lib.versions = flavorNSS, map[string]string{"nss": version}
+	lib.addLibSym(symNSS, funcs, offset, version)
 	return lib
 }
 

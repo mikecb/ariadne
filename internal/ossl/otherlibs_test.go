@@ -143,6 +143,9 @@ func probeCounts(t *testing.T, bin, library string, want map[string]uint64) {
 	t.Helper()
 	got := map[string]uint64{}
 	for _, o := range runProbed(t, bin) {
+		if o.Op == "cipher" || o.Op == "digest" {
+			continue // symmetric_test.go, symlibs_test.go
+		}
 		if o.Library != library || !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(o.Layout) || o.Untimed || o.MeanMicros <= 0 || o.Quantum == "" {
 			t.Errorf("record: %+v", o)
 		}

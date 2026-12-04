@@ -219,9 +219,9 @@ func Write(w io.Writer, in Input) error {
 			case strings.HasPrefix(u, "RSA"), strings.HasPrefix(u, "ECIES"), strings.HasPrefix(u, "ELGAMAL"):
 				primitive = "pke"
 			case strings.Contains(u, "GCM"), strings.Contains(u, "CCM"), strings.Contains(u, "POLY1305"), strings.Contains(u, "-OCB"),
-				strings.Contains(u, "-EAX"), strings.Contains(u, "-SIV"):
+				strings.Contains(u, "-EAX"), strings.Contains(u, "-SIV"), strings.HasPrefix(u, "AEGIS"):
 				primitive = "ae"
-			case strings.HasPrefix(u, "CHACHA"), strings.HasPrefix(u, "RC4"), strings.HasPrefix(u, "ARCFOUR"):
+			case strings.HasPrefix(u, "CHACHA"), strings.HasPrefix(u, "RC4"), strings.HasPrefix(u, "ARCFOUR"), strings.HasPrefix(u, "SALSA20"):
 				primitive = "stream-cipher"
 			}
 		}
