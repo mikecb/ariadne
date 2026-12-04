@@ -215,6 +215,11 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 		nt(r, "ED25519", opVerify, false, []string{"<" + ed + "verification::EdDSAParameters as ring::signature::VerificationAlgorithm>::verify"}),
 		nt(r, "RSA", opSign, false, []string{"ring::rsa::keypair::KeyPair::sign", "ring::rsa::keypair::KeyPair::rsa_private_in_place"}),
 		nt(r, "RSA", opVerify, false, []string{"<ring::rsa::RsaParameters as ring::signature::VerificationAlgorithm>::verify", "ring::rsa::verification::verify_rsa_"}),
+		// An AEAD's key setup, once per key (symmetric.go), through its
+		// algorithm's table.
+		namedTarget{library: r, algorithm: "AES-128-GCM", op: opCipher, untimed: true, funcs: []string{"ring::aead::algorithm::aes_gcm_init_128"}},
+		namedTarget{library: r, algorithm: "AES-256-GCM", op: opCipher, untimed: true, funcs: []string{"ring::aead::algorithm::aes_gcm_init_256"}},
+		namedTarget{library: r, algorithm: "CHACHA20-POLY1305", op: opCipher, untimed: true, funcs: []string{"ring::aead::algorithm::chacha20_poly1305_init"}},
 	)
 	t = append(t, pureRustTargets()...)
 	t = append(t, nettleTargets()...)
@@ -267,6 +272,9 @@ func ossLegacyTargets(lib string) []namedTarget {
 		nt(lib, "RSA", opDecrypt, false, []string{"RSA_decrypt", "RSA_private_decrypt"}),
 	}
 }
+
+// symmetric reports whether the target is a cipher's or a digest's setup.
+func (t namedTarget) symmetric() bool { return t.op == opCipher || t.op == opDigest }
 
 func nt(library, algorithm string, op uint64, curve bool, funcs []string) namedTarget {
 	return namedTarget{library: library, algorithm: algorithm, op: op, curve: curve, funcs: funcs}
@@ -437,8 +445,9 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	// Unprefixed, which is BoringSSL's if the program has it and nothing
 	// says AWS-LC.
 	plain, plainObjects := map[string]fn{}, map[string]uint64{}
-	// BoringSSL's symmetric setup functions and AEADs (symmetric.go).
-	bsFuncs, bsObjects := map[string]uint64{}, map[uint64]int{}
+	// BoringSSL's symmetric setup functions and AEADs (symmetric.go), and
+	// AWS-LC's AEADs, which it names with its prefix where they are global.
+	bsFuncs, bsObjects, lcObjects := map[string]uint64{}, map[uint64]int{}, map[uint64]int{}
 	var boring, awslc bool
 	for _, s := range syms {
 		switch s.Name {
@@ -453,11 +462,14 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 				plainObjects[name] = s.Value
 			}
 			if i, ok := bsAEADIndex[objectName(s.Name)]; ok {
-				bsObjects[s.Value] = i
+				bsObjects[s.Value], lcObjects[s.Value] = i, i
 			}
 			for _, p := range namedPrefixes {
 				if m := p.re.FindString(name); m != "" {
 					objects[p.library+" "+name[len(m):]] = s.Value
+					if i, ok := bsAEADIndex[objectName(name[len(m):])]; ok && p.library == "aws-lc" {
+						lcObjects[s.Value] = i
+					}
 				}
 			}
 		}
@@ -537,11 +549,10 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	for i, t := range namedTargets {
 		find(t.library, t.funcs, func(name string, off, keyArg, preset uint64) {
 			lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, namedCookie(i, keyArg, preset))
-			found[t.library] = true
+			if !t.symmetric() {
+				found[t.library] = true
+			}
 		})
-	}
-	if len(lib.offsets) == 0 {
-		return library{}
 	}
 	// The version of a pure-Rust crate, where its source paths are there
 	// to say.
@@ -576,15 +587,40 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			return 0, false
 		})
 		lib.symLibrary = "boringssl"
-		for addr, i := range bsObjects {
-			if lib.objects == nil {
-				lib.objects = map[uint64]uint32{}
+		lib.addAEADs(bsObjects)
+	} else if prefixed["aws-lc"] {
+		// AWS-LC's interface is BoringSSL's; its EVP_MD_CTX keeps the
+		// digest first.
+		lib.addSym(lcSym, symBoringSSL, symLayoutAWSLC, func(name string) (uint64, bool) {
+			if s, ok := c["aws-lc"][name]; ok {
+				return offset(s.addr)
 			}
-			lib.objects[addr] = uint32(symAEAD + i)
+			return 0, false
+		})
+		funcs := map[string]uint64{}
+		for name, s := range c["aws-lc"] {
+			funcs[name] = s.addr
 		}
+		lib.addLibSym(symAWSLC, funcs, offset, versions["aws-lc"])
+		lib.symLibrary = "aws-lc"
+		lib.addAEADs(lcObjects)
+	}
+	if len(lib.offsets)+len(lib.symOffsets)+len(lib.winOffsets) == 0 {
+		return library{}
 	}
 	lib.flavor, lib.versions, lib.entry = flavorNamed, versions, f.Entry
 	return lib
+}
+
+// addAEADs lists where BoringSSL's or AWS-LC's AEADs are, for the probe to
+// know them by.
+func (lib *library) addAEADs(objects map[uint64]int) {
+	for addr, i := range objects {
+		if lib.objects == nil {
+			lib.objects = map[uint64]uint32{}
+		}
+		lib.objects[addr] = uint32(symAEAD + i)
+	}
 }
 
 // sharedLibrary reports whether an ELF file is a shared library rather
@@ -597,14 +633,19 @@ func sharedLibrary(f *elf.File) bool {
 // without returns the library with the named targets and markers of some
 // libraries left out, or an empty one if nothing is left.
 func (l library) without(drop func(library string) bool) library {
+	return l.filter(drop, false)
+}
+
+// filter is without, and with noSym also leaves out every symmetric probe.
+func (l library) filter(drop func(library string) bool, noSym bool) library {
 	out := l
 	out.symbols, out.offsets, out.cookies = nil, nil, nil
 	for i, c := range l.cookies {
-		if !drop(namedTargets[(c>>24)&0xffff].library) {
+		if t := namedTargets[(c>>24)&0xffff]; !drop(t.library) && !(noSym && t.symmetric()) {
 			out.symbols, out.offsets, out.cookies = append(out.symbols, l.symbols[i]), append(out.offsets, l.offsets[i]), append(out.cookies, c)
 		}
 	}
-	if drop(l.symLibrary) {
+	if noSym || drop(l.symLibrary) {
 		out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
 		out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
 	}

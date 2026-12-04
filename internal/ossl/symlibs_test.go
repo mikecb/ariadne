@@ -152,9 +152,9 @@ func TestNettleVersion(t *testing.T) {
 // runSym runs a symmetric test program (testdata/sym/symtest.h) under the
 // probes and returns what was counted continuously, and what was found in a
 // sampling window, of one library's cipher and digest records.
-func runSym(t *testing.T, bin, library string) (counted map[string]uint64, sampled map[string]bool) {
+func runSym(t *testing.T, bin, library string, args ...string) (counted map[string]uint64, sampled map[string]bool) {
 	t.Helper()
-	cmd := exec.Command(bin)
+	cmd := exec.Command(bin, args...)
 	in, _ := cmd.StdinPipe()
 	outPipe, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr

@@ -23,6 +23,10 @@ path = "src/tls.rs"
 name = "rustcrypto"
 path = "src/rustcrypto.rs"
 
+[[bin]]
+name = "rustsym"
+path = "src/rustsym.rs"
+
 [dependencies]
 aws-lc-rs = "1"
 ring = "0.17"

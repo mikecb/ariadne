@@ -39,6 +39,7 @@ const (
 	symMbedTLS
 	symWolfSSL
 	symSodium
+	symAWSLC
 )
 
 // libSymTarget is another library's setup function.
@@ -465,6 +466,17 @@ var libSyms = map[byte]struct {
 	symMbedTLS: {"mbedtls", mbedtlsSym()},
 	symWolfSSL: {"wolfssl", wolfsslSym()},
 	symSodium:  {"libsodium", sodiumSym()},
+	symAWSLC:   {"aws-lc", awslcSym()},
+}
+
+// awslcSym are AWS-LC's one-shot digests, which aws-lc-rs's digest function
+// calls; the rest of its setup is BoringSSL's (lcSym, in symmetric.go).
+func awslcSym() (t []libSymTarget) {
+	for _, d := range [][2]string{{"SHA1", "SHA1"}, {"SHA224", "SHA224"}, {"SHA256", "SHA256"}, {"SHA384", "SHA384"},
+		{"SHA512", "SHA512"}, {"SHA512_256", "SHA512-256"}} {
+		t = append(t, fixed(opDigest, true, d[1], d[0])...)
+	}
+	return t
 }
 
 // addLibSym adds a library's setup functions that a file exports, for its
