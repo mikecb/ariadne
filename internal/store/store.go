@@ -41,10 +41,17 @@ type Store struct {
 
 // Open prepares dir for writing. retention <= 0 keeps everything.
 func Open(dir string, retention time.Duration) (*Store, error) {
+	return OpenAt(dir, retention, time.Now)
+}
+
+// OpenAt is Open with the clock that names the day files. The first file
+// is opened by it too: setting Now after Open would leave that file named
+// by the real clock, and the first write would rotate.
+func OpenAt(dir string, retention time.Duration, now func() time.Time) (*Store, error) {
 	if err := os.MkdirAll(dir, storePerm); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, retention: retention, Now: time.Now}
+	s := &Store{dir: dir, retention: retention, Now: now}
 	// Fail now rather than at the first observation if the directory is not writable.
 	if err := s.rotate(); err != nil {
 		return nil, err
@@ -80,6 +87,11 @@ func (s *Store) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return s.f.Write(p)
+}
+
+// File is the path of the file being written.
+func (s *Store) File() string {
+	return filepath.Join(s.dir, prefix+s.day+suffix)
 }
 
 // Close closes the current file.

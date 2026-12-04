@@ -468,18 +468,24 @@ func (s *Server) host(name string) (*host, error) {
 	dir := filepath.Join(s.cfg.Dir, name)
 	h := &host{}
 	h.newRun()
+	last := ""
 	if files, err := store.Files(dir, time.Time{}); err == nil {
-		if err := h.load(files[len(files)-1]); err != nil {
-			s.cfg.Logf("%s: %v", files[len(files)-1], err)
+		last = files[len(files)-1]
+		if err := h.load(last); err != nil {
+			s.cfg.Logf("%s: %v", last, err)
 		}
 	}
-	st, err := store.Open(dir, s.cfg.Retention)
+	st, err := store.OpenAt(dir, s.cfg.Retention, s.cfg.Now)
 	if err != nil {
 		return nil, err
 	}
-	st.Now = s.cfg.Now
 	st.OnRotate = h.rotated
 	h.st = st
+	if last != "" && st.File() != last {
+		// A later day than the file read back: start it as a rotation
+		// would, or it would have records but not their run.
+		h.rotated()
+	}
 	s.hosts[name] = h
 	s.mHosts.Set(float64(len(s.hosts)))
 	return h, nil
