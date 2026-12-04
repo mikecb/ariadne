@@ -234,9 +234,13 @@ func writeCert(t *testing.T, keyPath, crtPath string) {
 	os.WriteFile(crtPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
 }
 
+// handshake makes one full handshake. The client has an empty session
+// cache, so that it asks for session tickets (OpenSSL 4.1 sends none to a
+// TLS 1.3 client without psk_key_exchange_modes) but never resumes.
 func handshake(t *testing.T, port int, curves ...tls.CurveID) {
 	t.Helper()
-	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, CurvePreferences: curves})
+	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, CurvePreferences: curves,
+		ClientSessionCache: tls.NewLRUClientSessionCache(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
