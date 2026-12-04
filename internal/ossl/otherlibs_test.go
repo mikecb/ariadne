@@ -216,3 +216,19 @@ func TestWolfSSLProbes(t *testing.T) {
 		probeCounts(t, bin, "wolfssl", want(true))
 	})
 }
+
+// TestOtherVersions checks the release strings of releases not on this
+// host: Mbed TLS 2.28.0, on Ubuntu 22.04, still wrote "mbed TLS".
+func TestOtherVersions(t *testing.T) {
+	for _, c := range []struct{ lib, s, want string }{
+		{"mbedtls", "mbed TLS 2.28.0", "2.28.0"},
+		{"mbedtls", "Mbed TLS 3.6.2", "3.6.2"},
+		{"wolfssl", "wolfSSL 5.2.0", "5.2.0"},
+		{"libsodium", "1.0.18", "1.0.18"},
+	} {
+		m := otherVersions[c.lib].FindStringSubmatch(c.s)
+		if m == nil || m[1] != c.want {
+			t.Errorf("%s %q: %q", c.lib, c.s, m)
+		}
+	}
+}

@@ -146,6 +146,6 @@ func wolfsslTargets() []namedTarget {
 // Each library's release, from a string in its read-only data.
 var otherVersions = map[string]*regexp.Regexp{
 	"libsodium": regexp.MustCompile(`^(1\.0\.\d+)$`),
-	"mbedtls":   regexp.MustCompile(`Mbed TLS (\d+\.\d+\.\d+)$`),
+	"mbedtls":   regexp.MustCompile(`(?i)mbed TLS (\d+\.\d+\.\d+)$`),
 	"wolfssl":   regexp.MustCompile(`wolfSSL (\d+\.\d+\.\d+)$`),
 }
