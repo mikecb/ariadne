@@ -116,6 +116,8 @@ func TestPQCReadiness(t *testing.T) {
 		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "key-agreement", Algorithm: "X25519", Quantum: "vulnerable", Count: 7}),
 		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "sign", Algorithm: "ML-DSA-65", Quantum: "pq", Count: 5}),
 		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "kdf", Algorithm: "HKDF", Count: 900}),
+		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "cipher", Algorithm: "AES-128-GCM", Quantum: "symmetric-ok", Count: 9}),
+		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "digest", Algorithm: "MD5", Quantum: "symmetric-weak", Count: 9, Sampled: true}),
 	}
 	got = evaluate(t, "pqc-readiness", ops...)
 	if !slices.Equal(ids(got), []string{"library-key-establishment-classical", "library-signature-classical"}) {
@@ -137,7 +139,9 @@ func TestBaselineHygiene(t *testing.T) {
 		Kex: "curve25519-sha256", HostKey: "ssh-ed25519", CipherC2S: "aes256-gcm@openssh.com", MACC2S: "implicit"}}
 	luks2 := FromKernel(inventory.KernelUse{Subsystem: "dm-crypt", Object: "root", Note: "LUKS2", Algorithms: []inventory.KernelAlg{
 		{Use: "cipher", Name: "aes-xts-plain64", KeyBits: 512}, {Use: "kdf", Name: "argon2id"}}})
-	clean := append([]Fact{FromHandshake(good), FromHandshake(good12), FromHandshake(goodSSH)}, luks2...)
+	clean := append([]Fact{FromHandshake(good), FromHandshake(good12), FromHandshake(goodSSH),
+		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "cipher", Algorithm: "AES-256-ECB", Quantum: "symmetric-ok", Count: 1}),
+		FromLibraryOp(inventory.LibraryOp{Library: "boringssl", Op: "digest", Algorithm: "SHA256", Quantum: "symmetric-ok", Count: 1, Sampled: true})}, luks2...)
 	if got := evaluate(t, "baseline-hygiene", clean...); len(got) != 0 {
 		t.Fatalf("clean configuration produced findings: %v", ids(got))
 	}
@@ -150,9 +154,10 @@ func TestBaselineHygiene(t *testing.T) {
 	luks1 := FromKernel(inventory.KernelUse{Subsystem: "dm-crypt", Object: "old", Note: "LUKS1", Algorithms: []inventory.KernelAlg{
 		{Use: "cipher", Name: "aes-cbc-essiv:sha256", KeyBits: 256}, {Use: "kdf", Name: "pbkdf2-sha256"}}})
 	md5 := FromKernel(inventory.KernelUse{Subsystem: "crypto-api", Algorithms: []inventory.KernelAlg{{Use: "hash", Name: "hmac(md5)"}}})
-	facts := append(append([]Fact{FromHandshake(bad), FromHandshake(rc4), FromHandshake(badSSH)}, luks1...), md5...)
+	facts := append(append([]Fact{FromHandshake(bad), FromHandshake(rc4), FromHandshake(badSSH),
+		FromLibraryOp(inventory.LibraryOp{Library: "openssl", Op: "cipher", Algorithm: "DES-EDE3-CBC", Quantum: "symmetric-weak", Count: 2})}, luks1...), md5...)
 	got := evaluate(t, "baseline-hygiene", facts...)
-	want := []string{"disk-luks1", "disk-weak-cipher-mode", "kernel-broken-algorithm", "ssh-cbc-cipher", "ssh-weak-host-key", "ssh-weak-kex",
+	want := []string{"disk-luks1", "disk-weak-cipher-mode", "kernel-broken-algorithm", "library-weak-symmetric", "ssh-cbc-cipher", "ssh-weak-host-key", "ssh-weak-kex",
 		"ssh-weak-mac", "tls-broken-cipher", "tls-cbc-cipher", "tls-no-forward-secrecy", "tls-obsolete-version", "tls-sha1-certificate", "tls-small-rsa-key"}
 	if !slices.Equal(ids(got), want) {
 		t.Errorf("findings:\n got %v\nwant %v", ids(got), want)
@@ -168,14 +173,21 @@ func TestCNSA(t *testing.T) {
 		FromLibraryOp(inventory.LibraryOp{Op: "sign", Algorithm: "ML-DSA-87", Quantum: "pq", Count: 1}),
 		FromLibraryOp(inventory.LibraryOp{Op: "encapsulate", Algorithm: "ML-KEM-1024", Quantum: "pq", Count: 1}),
 		FromLibraryOp(inventory.LibraryOp{Op: "kdf", Algorithm: "HKDF", Count: 1}),
+		FromLibraryOp(inventory.LibraryOp{Op: "cipher", Algorithm: "AES-256-GCM", Quantum: "symmetric-ok", Count: 1}),
+		FromLibraryOp(inventory.LibraryOp{Op: "digest", Algorithm: "SHA384", Quantum: "symmetric-ok", Count: 1, Sampled: true}),
+		// A JVM's request for a cipher is not a symmetric cipher.
+		FromLibraryOp(inventory.LibraryOp{Library: "java", Op: "cipher", Algorithm: "RSA/ECB/OAEPPadding", Count: 1, Requests: true}),
 	}
 	if got := evaluate(t, "cnsa-2.0", append(okOps, ok)...); len(got) != 0 {
 		t.Fatalf("compliant observations produced findings: %v", ids(got))
 	}
 	notOK := FromHandshake(tlsHS("server", "a", "TLSv1.3", "X25519MLKEM768", "TLS_AES_128_GCM_SHA256", inventory.QuantumHybrid, true))
 	xts256 := FromKernel(inventory.KernelUse{Subsystem: "dm-crypt", Object: "d", Note: "LUKS2", Algorithms: []inventory.KernelAlg{{Use: "cipher", Name: "aes-xts-plain64", KeyBits: 256}}})
-	facts := append(xts256, notOK, FromLibraryOp(inventory.LibraryOp{Op: "sign", Algorithm: "ML-DSA-65", Quantum: "pq", Count: 1}))
-	if got := ids(evaluate(t, "cnsa-2.0", facts...)); !slices.Equal(got, []string{"cipher-not-aes256", "disk-key-under-256", "kex-not-mlkem1024", "library-signature-not-mldsa87", "tls-hash-not-sha384"}) {
+	facts := append(xts256, notOK, FromLibraryOp(inventory.LibraryOp{Op: "sign", Algorithm: "ML-DSA-65", Quantum: "pq", Count: 1}),
+		FromLibraryOp(inventory.LibraryOp{Op: "cipher", Algorithm: "AES-128-GCM", Quantum: "symmetric-ok", Count: 1}),
+		FromLibraryOp(inventory.LibraryOp{Op: "digest", Algorithm: "SHA256", Quantum: "symmetric-ok", Count: 1, Sampled: true}))
+	if got := ids(evaluate(t, "cnsa-2.0", facts...)); !slices.Equal(got, []string{"cipher-not-aes256", "disk-key-under-256", "kex-not-mlkem1024",
+		"library-cipher-not-aes256", "library-digest-not-sha384", "library-signature-not-mldsa87", "tls-hash-not-sha384"}) {
 		t.Errorf("findings: %v", got)
 	}
 }

@@ -283,16 +283,20 @@ func Table(w io.Writer, r Report) error {
 		} else {
 			tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(tw, "WORKLOAD\tLIBRARY\tOPERATION\tALGORITHM\tQUANTUM\tCOUNT\tMEAN\tP50\tP99\tPROBE COST")
-			unreliable, requests, timed := false, false, false
+			unreliable, requests, sampled, timed := false, false, false, false
 			for _, o := range r.LibraryOps {
 				if o.Untimed {
-					// Counted, not timed: Go programs and JVMs.
+					// Counted, not timed: Go programs, JVMs, and symmetric
+					// setup.
 					lib, count := o.Library+" "+o.Layout, fmt.Sprint(o.Count)
 					if o.Provider != "" {
 						lib += " (" + o.Provider + ")"
 					}
 					if o.Requests {
 						count, requests = count+"+", true
+					}
+					if o.Sampled {
+						count, sampled = count+"~", true
 					}
 					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t-\t-\t-\t-\n", shorten(o.Workload.Name()), lib,
 						o.Op, o.Algorithm, dash(o.Quantum), count)
@@ -314,6 +318,9 @@ func Table(w io.Writer, r Report) error {
 			}
 			if requests {
 				fmt.Fprintln(w, "+ how often the JVM asked for the algorithm. It may have used it more often than that.")
+			}
+			if sampled {
+				fmt.Fprintln(w, "~ seen in short sampling windows: the algorithm is in use, but this is not how often.")
 			}
 			if unreliable {
 				fmt.Fprintln(w, "* the operation is not much slower than the probe itself, so this figure mostly measures the probe.")

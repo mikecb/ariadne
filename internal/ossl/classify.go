@@ -37,11 +37,14 @@ const (
 	opVerify
 	opEncrypt
 	opDecrypt
+	opCipher // a symmetric cipher's key setup (symmetric.go)
+	opDigest // a digest's setup
 )
 
 var opNames = map[uint32]string{
 	opKeygen: "keygen", opDerive: "key-agreement", opEncapsulate: "encapsulate", opDecapsulate: "decapsulate",
 	opSign: "sign", opVerify: "verify", opEncrypt: "encrypt", opDecrypt: "decrypt",
+	opCipher: "cipher", opDigest: "digest",
 }
 
 // targets are the probed functions.

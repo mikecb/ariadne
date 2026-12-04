@@ -234,9 +234,13 @@ func writeCert(t *testing.T, keyPath, crtPath string) {
 	os.WriteFile(crtPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
 }
 
+// handshake makes one full handshake. The client has an empty session
+// cache, so that it asks for session tickets (OpenSSL 4.1 sends none to a
+// TLS 1.3 client without psk_key_exchange_modes) but never resumes.
 func handshake(t *testing.T, port int, curves ...tls.CurveID) {
 	t.Helper()
-	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, CurvePreferences: curves})
+	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true, CurvePreferences: curves,
+		ClientSessionCache: tls.NewLRUClientSessionCache(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,9 +309,18 @@ func TestProbes(t *testing.T) {
 				if o.Algorithm == "unidentified" || strings.HasPrefix(o.Algorithm, "nid:") {
 					t.Errorf("%s operation with algorithm %q: the layout assumption failed", o.Op, o.Algorithm)
 				}
-				if o.Layout != b.layout || o.Library != "openssl" || o.Workload.PID != 0 || o.MeanMicros <= 0 || len(o.Log2NS) == 0 {
+				if o.Layout != b.layout || o.Library != "openssl" || o.Workload.PID != 0 {
 					t.Errorf("malformed record %+v", o)
 				}
+				// Symmetric setup is counted, not timed.
+				if sym := o.Op == "cipher" || o.Op == "digest"; sym != o.Untimed || !sym && (o.MeanMicros <= 0 || len(o.Log2NS) == 0) {
+					t.Errorf("malformed record %+v", o)
+				}
+			}
+			// The server encrypts each session ticket it issues, two per
+			// TLS 1.3 handshake, with AES-256-CBC.
+			if o := findOp(ops, "cipher", "AES-256-CBC"); o == nil || o.Count < n || o.Sampled || o.Quantum != "symmetric-ok" {
+				t.Errorf("session ticket encryption: %+v, want at least %d", o, n)
 			}
 			// One ECDHE per handshake on the server: one X25519 key
 			// generation and one derivation, recorded once each despite the
@@ -348,6 +361,43 @@ func TestProbes(t *testing.T) {
 				if findOp(ops, "encapsulate", "ML-KEM-768") != nil {
 					t.Error("the inner ML-KEM encapsulation was recorded separately")
 				}
+			}
+
+			// A sampling window, with handshakes throughout: the record
+			// keys, installed through EVP_CipherInit_ex, and the digests.
+			m.procs[srv.Process.Pid].nextWindow = time.Time{}
+			done := make(chan struct{})
+			go func() {
+				for {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port), &tls.Config{InsecureSkipVerify: true}); err == nil {
+						c.Close()
+					}
+				}
+			}()
+			ops, notices = m.Poll(time.Now())
+			close(done)
+			if len(notices) != 0 {
+				t.Errorf("notices: %v", notices)
+			}
+			var aead, digest bool
+			for _, o := range ops {
+				if !o.Sampled {
+					continue
+				}
+				t.Logf("sampled %-6s %-20s x%d", o.Op, o.Algorithm, o.Count)
+				if o.Algorithm == "unidentified" || strings.HasPrefix(o.Algorithm, "nid:") || !o.Untimed || o.Quantum == "" {
+					t.Errorf("sampled %s with algorithm %q, quantum %q: the layout assumption failed", o.Op, o.Algorithm, o.Quantum)
+				}
+				aead = aead || o.Op == "cipher" && (strings.HasSuffix(o.Algorithm, "-GCM") || o.Algorithm == "CHACHA20-POLY1305")
+				digest = digest || o.Op == "digest" && (o.Algorithm == "SHA256" || o.Algorithm == "SHA384")
+			}
+			if !aead || !digest {
+				t.Errorf("sampling window: record key setup seen %v, handshake digest seen %v", aead, digest)
 			}
 		})
 	}
@@ -406,13 +456,22 @@ func TestBudget(t *testing.T) {
 	handshake(t, port, tls.X25519)
 	m.Poll(now.Add(time.Second)) // first reading of the hit counter
 	handshake(t, port, tls.X25519)
+	// The symmetric probes go first, and the public-key ones still count.
 	_, notices := m.Poll(now.Add(2 * time.Second))
-	if len(notices) != 1 || !strings.Contains(notices[0], "removed") || m.Probed() != 0 {
+	if len(notices) != 1 || !strings.Contains(notices[0], "symmetric cipher probes removed") || m.Probed() != 1 {
 		t.Fatalf("notices %v, probed %d", notices, m.Probed())
+	}
+	handshake(t, port, tls.X25519)
+	ops, notices := m.Poll(now.Add(3 * time.Second))
+	if len(notices) != 1 || !strings.Contains(notices[0], "library probes removed") || m.Probed() != 0 {
+		t.Fatalf("notices %v, probed %d", notices, m.Probed())
+	}
+	if o := findOp(ops, "keygen", "X25519"); o == nil || o.Count != 3 {
+		t.Errorf("X25519 key generations: %+v, want 3", o)
 	}
 	// It must stay off, and the server must still work.
 	handshake(t, port, tls.X25519)
-	if _, notices := m.Poll(now.Add(3 * time.Second)); len(notices) != 0 || m.Probed() != 0 {
+	if _, notices := m.Poll(now.Add(4 * time.Second)); len(notices) != 0 || m.Probed() != 0 {
 		t.Errorf("re-attached after removal: %v", notices)
 	}
 }

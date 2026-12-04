@@ -63,9 +63,10 @@ var FieldDocs = map[string][][2]string{
 		{"namespace", "Kubernetes namespace; empty outside Kubernetes"},
 		{"library", "openssl, go, java, boringssl, or from Rust programs aws-lc, ring, or a pure-Rust crate (elliptic-curve, ecdsa, rsa, ml-kem, ed25519-dalek, x25519-dalek)"},
 		{"provider", "from a JVM, the security provider that supplied the algorithm, e.g. SunEC or BC"},
-		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac; from a JVM, where what is seen is a request for an algorithm, also signature, kem, cipher, digest"},
+		{"op", "keygen, key-agreement, encapsulate, decapsulate, sign, verify, encrypt, decrypt, kdf, mac; cipher and digest (a symmetric key's or a digest's setup, from OpenSSL and BoringSSL); from a JVM, where what is seen is a request for an algorithm, also signature, kem, cipher, digest"},
 		{"algorithm", "e.g. RSA, EC, X25519, ML-DSA-65, X25519MLKEM768; from Go and Rust programs also ECDSA-P-256, ECDH-P-384, EC-P-256 (a key generated for either), ML-KEM-768"},
-		{"quantum", "vulnerable, pq-hybrid or pq"},
+		{"quantum", "vulnerable, pq-hybrid or pq; for ciphers and digests from OpenSSL and BoringSSL, symmetric-ok or symmetric-weak"},
+		{"sampled", "true where the count is from short sampling windows: the setup of digests, and of ciphers by functions called per record"},
 	},
 }
 
@@ -162,7 +163,7 @@ func FromLibraryOp(o inventory.LibraryOp) Fact {
 	w := o.Workload.Name()
 	return Fact{
 		Fields: map[string]string{"kind": "library-op", "workload": w, "namespace": o.Workload.Namespace, "library": o.Library, "op": o.Op,
-			"algorithm": o.Algorithm, "quantum": o.Quantum, "provider": o.Provider},
+			"algorithm": o.Algorithm, "quantum": o.Quantum, "provider": o.Provider, "sampled": strconv.FormatBool(o.Sampled)},
 		Weight:  o.Count,
 		Subject: w + " " + o.Library + " " + o.Op + " " + o.Algorithm,
 	}

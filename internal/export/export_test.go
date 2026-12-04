@@ -108,6 +108,8 @@ func TestTable(t *testing.T) {
 				Quantum: "vulnerable", Count: 41, Untimed: true},
 			{Workload: inventory.Workload{Unit: "tomcat.service"}, Library: "java", Layout: "21.0.13", Provider: "SunEC", Op: "signature",
 				Algorithm: "SHA256withECDSA", Quantum: "vulnerable", Count: 7, Untimed: true, Requests: true},
+			{Workload: inventory.Workload{Unit: "nginx.service"}, Library: "openssl", Layout: "3", Op: "digest",
+				Algorithm: "SHA384", Quantum: "symmetric-ok", Count: 512, Untimed: true, Sampled: true},
 		},
 		Window: "1m", Gaps: []string{"something"},
 	})
@@ -122,6 +124,7 @@ func TestTable(t *testing.T) {
 		"java", "jvm, nss", "Observation window: 1m.", "Not covered: something",
 		"LIBRARY OPERATIONS", "openssl 3", "X25519MLKEM768", "210µs", "<1.0ms", "60µs*", "~30µs", "include the probe cost shown", "mostly measures the probe",
 		"go go1.26.0", "41  ", "java 21.0.13 (SunEC)", "SHA256withECDSA", "7+", "how often the JVM asked for the algorithm",
+		"digest", "SHA384", "symmetric-ok", "512~", "seen in short sampling windows",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)

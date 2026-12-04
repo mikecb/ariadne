@@ -92,6 +92,15 @@ rules:
     title: Disk encrypted with a CBC or ECB mode
     severity: medium
     match: {kind: kernel, subsystem: dm-crypt, use: cipher, algorithm: ["*-cbc-*", "*-ecb*"]}
+  - id: library-weak-symmetric
+    title: Library sets up a deprecated cipher or digest
+    severity: medium
+    advice: >-
+      DES, 3DES, RC4, RC2, Blowfish, CAST5, IDEA, MD5, MD4 and SHA-1 are
+      deprecated. Some digest uses are harmless (an MD5 checksum, SHA-1 to
+      check an old signature or name a certificate); the workload says where
+      to look.
+    match: {kind: library-op, quantum: symmetric-weak}
   - id: kernel-broken-algorithm
     title: Kernel is using a broken algorithm
     severity: medium

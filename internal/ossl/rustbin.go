@@ -437,6 +437,8 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	// Unprefixed, which is BoringSSL's if the program has it and nothing
 	// says AWS-LC.
 	plain, plainObjects := map[string]fn{}, map[string]uint64{}
+	// BoringSSL's symmetric setup functions and AEADs (symmetric.go).
+	bsFuncs, bsObjects := map[string]uint64{}, map[uint64]int{}
 	var boring, awslc bool
 	for _, s := range syms {
 		switch s.Name {
@@ -449,6 +451,9 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			name := cppStatic.ReplaceAllString(s.Name, "")
 			if plainCNames[name] {
 				plainObjects[name] = s.Value
+			}
+			if i, ok := bsAEADIndex[objectName(s.Name)]; ok {
+				bsObjects[s.Value] = i
 			}
 			for _, p := range namedPrefixes {
 				if m := p.re.FindString(name); m != "" {
@@ -471,6 +476,9 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 		if plainCNames[s.Name] {
 			plain[s.Name] = fn{s.Value, s.Name}
 		}
+		if bsSymNames[s.Name] {
+			bsFuncs[s.Name] = s.Value
+		}
 		for _, p := range namedPrefixes {
 			if m := p.re.FindStringSubmatch(s.Name); m != nil {
 				if c[p.library] == nil {
@@ -483,7 +491,8 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	}
 	// Only in an executable: for a shared library the curves' addresses
 	// would need its own load address.
-	if boring && !awslc && len(plain) > 0 && !sharedLibrary(f) {
+	boringPlain := boring && !awslc && len(plain) > 0 && !sharedLibrary(f)
+	if boringPlain {
 		// BoringSSL keeps no version in the program.
 		c["boringssl"], versions["boringssl"] = plain, ""
 		for name, addr := range plainObjects {
@@ -559,6 +568,20 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			lib.objects[addr] = uint32(i + 1)
 		}
 	}
+	if boringPlain && found["boringssl"] {
+		lib.addSym(bsSym, symBoringSSL, 0, func(name string) (uint64, bool) {
+			if addr, ok := bsFuncs[name]; ok {
+				return offset(addr)
+			}
+			return 0, false
+		})
+		for addr, i := range bsObjects {
+			if lib.objects == nil {
+				lib.objects = map[uint64]uint32{}
+			}
+			lib.objects[addr] = uint32(symAEAD + i)
+		}
+	}
 	lib.flavor, lib.versions, lib.entry = flavorNamed, versions, f.Entry
 	return lib
 }
@@ -588,6 +611,10 @@ func (l library) without(drop func(library string) bool) library {
 		if !drop(namedMarkers[(c>>24)&0xffff-1].library) {
 			out.markSymbols, out.markOffsets, out.markCookies = append(out.markSymbols, l.markSymbols[i]), append(out.markOffsets, l.markOffsets[i]), append(out.markCookies, c)
 		}
+	}
+	if drop("boringssl") {
+		out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
+		out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
 	}
 	out.versions = map[string]string{}
 	for lib, v := range l.versions {

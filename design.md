@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.19 (2026-12-03). M0 to M5 are built, and CI passes on
+Status: draft v0.20 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -106,7 +106,9 @@ drives the "cold path only" rule in §5 and the per-host budget in §10.
 Principles:
 
 1. **Cold path only.** Probe setup and asymmetric operations, never per-record
-   or per-block functions.
+   or per-block functions. A setup function that some callers also use per
+   record or per request is probed only in short, cost-capped sampling
+   windows (§5.11).
 2. **Aggregate in the kernel** for anything that can be frequent (counts,
    latency histograms); use ring-buffer events only for low-rate facts.
 3. **Parse in userspace.** BPF copies bounded handshake bytes; Go does the
@@ -152,9 +154,10 @@ interval is missed.
 
 **What is probed.** Thirteen public-key entry points in libcrypto, entry and
 return: key generation, key agreement, encapsulation and decapsulation,
-signing, verification, and public-key encryption and decryption. Symmetric
-ciphers, digests and their init functions are not probed at all: M0 counted
-108–336 init calls and 264–577 update calls per handshake.
+signing, verification, and public-key encryption and decryption. The setup
+of symmetric ciphers and digests is covered separately (§5.11); their update
+functions are never probed: M0 counted 108–336 init calls and 264–577 update
+calls per handshake.
 
 **What is recorded.** Per workload, operation and algorithm: a count and a
 log2 latency histogram, aggregated in the kernel and polled.
@@ -212,9 +215,8 @@ fields; it would be for key sizes, which are not reported.
   whose real cost is far smaller. Records where the operation is under five
   times the estimate are flagged as unreliable.
 
-**Not built.** Symmetric cipher and digest inventory, key sizes, a handshake
-bracket (ruled out in M0), detection of deprecated low-level API use, and
-ARM64 offsets.
+**Not built.** Key sizes, a handshake bracket (ruled out in M0), detection
+of deprecated low-level API use, and ARM64 offsets.
 
 ### 5.2 Wire-level TLS and SSH
 
@@ -707,6 +709,95 @@ read-only data (`1.0.18`, `Mbed TLS 2.28.8`, `wolfSSL 5.6.6`).
   calls with a context have no parameter set. Static links are not
   probed. Botan, whose API is C++, is not probed; s2n uses `libcrypto`.
 
+### 5.11 Symmetric ciphers and digests (OpenSSL and BoringSSL)
+
+Built in `internal/ossl` (`symmetric.go`) as a probe kind of its own
+(flavor 20), in the same programs and the same nesting check as the
+public-key probes. Only setup is probed, the call that gives a context its
+algorithm and key, as op `cipher` or `digest`. Nothing is timed: a setup's
+cost says nothing about the algorithm.
+
+**Which functions, and how often.** M0 ruled out probing every init call.
+The record layers are the reason: OpenSSL's TLS 1.3 and QUIC set each
+record's nonce with `EVP_CipherInit_ex(ctx, NULL, NULL, NULL, nonce, enc)`,
+its 3.x CTR-DRBG rekeys AES-256-ECB and AES-256-CTR on every generate
+through the same function, OpenSSL 4's DTLS 1.3 masks record numbers through
+`EVP_CipherInit_ex2`, and BoringSSL's TLS CBC suites set each record's IV
+through `EVP_EncryptInit_ex`. Hashing is everywhere: one TLS 1.3 handshake
+sets up hundreds of digests through HMAC and HKDF. So:
+
+| | OpenSSL 1.1, 3, 4 | BoringSSL (linked in, §5.7) |
+|---|---|---|
+| **Continuous** | `EVP_{Cipher,Encrypt,Decrypt}Init`, `EVP_{Encrypt,Decrypt}Init_ex`, `EVP_{Encrypt,Decrypt}Init_ex2` | `EVP_AEAD_CTX_init`, `EVP_AEAD_CTX_init_with_direction`, `EVP_{Cipher,Encrypt,Decrypt}Init` |
+| **Sampled** | `EVP_CipherInit_ex`, `EVP_CipherInit_ex2`, `EVP_DigestInit`, `EVP_DigestInit_ex`, `EVP_DigestInit_ex2` | `EVP_{Cipher,Encrypt,Decrypt}Init_ex`, `EVP_DigestInit`, `EVP_DigestInit_ex` |
+
+A cipher setup with a NULL key sets an IV or a nonce and is not counted.
+Wrappers and the functions they call (`EVP_EncryptInit_ex` calls
+`EVP_CipherInit_ex`) count once, through the nesting check. BoringSSL's TLS
+installs each record key once, through `EVP_AEAD_CTX_init_with_direction`,
+so its record ciphers are counted continuously; OpenSSL's TLS installs them
+through `EVP_CipherInit_ex`, so they are only seen in windows. The OpenSSL
+TLS server's session tickets (AES-256-CBC, two per TLS 1.3 handshake) are
+counted continuously.
+
+**Sampling windows.** Each probed process gets a window at the first poll
+after it is probed, and then at most every `--probe-sample-every` (default
+10 minutes). The sampled functions are attached in every due process at
+once (at most 32 per poll), for up to one second, while `Poll` waits; their
+hits are charged to their own counter, not to the probe budget. A window
+closes early in a process where it has cost more than 20 ms of CPU. The
+next waits until the window's cost is at most half the budget over the
+interval. Records from windows have `sampled: true`: the algorithm is in
+use, the count is what one window saw.
+
+Attaching and removing probes while a process runs needs care with
+nesting. Return probes are attached before entry probes and closed after
+them (for every probe kind), or a call made in between is entered and never
+left, and every later call on that thread is taken for a nested one; with
+return probes going first, a return without its entry is ignored. A thread
+inside a sampled call when its window closes will not be seen to return,
+so the kernel side keeps how much of each call's nesting depth came from
+window probes, and the loader takes it back out after closing them.
+
+**Algorithm.** `EVP_CIPHER` and `EVP_MD` start with their NID, in every
+OpenSSL version and in BoringSSL, including algorithms fetched from an
+OpenSSL 3 provider, which set the legacy NID. With a NULL algorithm
+argument the context's own is used: the first field of `EVP_CIPHER_CTX`
+and of OpenSSL's `EVP_MD_CTX`, and field 240 of BoringSSL's `EVP_MD_CTX`,
+after its state. NIDs are named by OpenSSL's long names in capitals
+(`AES-256-GCM`, `CHACHA20-POLY1305`, `DES-EDE3-CBC`, `SHA384`); BoringSSL's
+NIDs agree below 948 and are mapped separately above. BoringSSL's
+`EVP_AEAD` has no NID; it is known by its address, from the variables the
+`EVP_aead_*` functions return (`EVP_aead_aes_128_gcm_tls13_storage`,
+`aead_chacha20_poly1305`, and FIPS builds' `bcm_` names), listed per
+process in the same map as the curves.
+
+**Classification.** `symmetric-ok` for AES, ChaCha20, Camellia, ARIA, SM4,
+SEED, SHA-2, SHA-3, SHAKE, BLAKE2, SM3 and Whirlpool; `symmetric-weak` for
+DES and 3DES, RC2, RC4, RC5, Blowfish, CAST5, IDEA, MD2, MD4, MD5, MDC2,
+SHA-1 and RIPEMD-160. A quantum computer at most halves a symmetric key's
+strength, and NIST keeps AES-128 and SHA-256; `cnsa-2.0` asks for more (§8).
+ECB is not marked: it is how the random generator and key wrapping build
+their modes.
+
+**Budget.** Over budget, a process first loses its continuous symmetric
+probes and keeps the public-key ones, with a notice; only if it is still
+over is everything removed.
+
+**Checked** on the runner's OpenSSL 3.0 by a C program that sets up a
+known number of ciphers through each continuous function, including IV
+changes that must not count and an OpenSSL 3 fetched cipher, and then runs
+the sampled functions through a window; through the OpenSSL server
+handshake test (§5.1), which in every distribution image (§11) checks
+the ticket encryption count and, in a window, the TLS record cipher and the
+handshake digest; and on BoringSSL by its C program (exact counts of AEAD
+and `EVP_CIPHER` setups) and its TLS handshakes (record keys).
+
+**Limits.** Key sizes beyond what the name says, and how often a sampled
+function runs, are not reported. Other libraries' symmetric crypto, Go's
+and Rust's included, is not probed. A cipher set up through a lower-level
+API (`AES_set_encrypt_key` and the like) is not seen.
+
 ## 6. Discovery and coverage
 
 As built in M2 (`internal/libscan`):
@@ -748,6 +839,7 @@ key:   host, workload identity, source (openssl | tls | ssh | kernel-*),
        role (client | server | local), operation, peer (optional, see §10)
 value: first_seen, last_seen, count, error count,
        latency histogram (asymmetric ops, handshakes),
+       sampled (counted only in sampling windows, §5.11),
        byte histogram (handshake size), fidelity, policy findings
 ```
 
@@ -782,8 +874,8 @@ Shipped profiles:
 | Profile | Covers |
 |---|---|
 | `pqc-readiness` | Quantum-vulnerable key exchange in TLS and SSH, TLS versions that cannot do PQ, clients that did not offer PQ, classical library operations, WireGuard, classical certificates |
-| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, IKEv1 aggressive mode with a pre-shared key, LUKS1 and weak disk cipher modes |
-| `cnsa-2.0` | Anything other than ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 where Ariadne can see it |
+| `baseline-hygiene` | Obsolete TLS versions, broken and CBC suites, no forward secrecy, small RSA keys, SHA-1 signatures, weak SSH algorithms, IKEv1 aggressive mode with a pre-shared key, LUKS1 and weak disk cipher modes, deprecated ciphers and digests set up in OpenSSL and BoringSSL |
+| `cnsa-2.0` | Anything other than ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384 where Ariadne can see it, library cipher and digest setup included |
 
 Each profile states its basis and limits. Severities are Ariadne's own
 prioritisation. The 2035 deadline in `pqc-readiness` follows NIST IR 8547;
@@ -933,6 +1025,8 @@ with each source, plus a table in the CBOM exporter).
   the probe budget (§5.1). Ring-buffer drops in the wire source are counted,
   exported as a metric and stated on the report; nothing sheds load
   automatically there, and the agent does not limit its own CPU use.
+- **Sampling windows** (§5.11) run inside the poll, up to a second each,
+  with their own cost cap and schedule.
 - Maps are bounded (LRU); all BPF programs are detached on exit.
 
 ## 11. Platform, build and packaging
