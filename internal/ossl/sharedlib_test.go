@@ -154,6 +154,9 @@ func buildC(t *testing.T, src string, pkgs ...string) string {
 		}
 	}
 	var flags []byte
+	if _, err := exec.LookPath("cc"); err != nil {
+		skipOrFail(t, "no C compiler")
+	}
 	if len(pkgs) > 0 {
 		var err error
 		if flags, err = exec.Command("pkg-config", append([]string{"--cflags", "--libs"}, pkgs...)...).Output(); err != nil {
@@ -163,7 +166,9 @@ func buildC(t *testing.T, src string, pkgs ...string) string {
 	bin := filepath.Join(t.TempDir(), filepath.Base(strings.TrimSuffix(src, ".c")))
 	args := append(append([]string{"-O2", src, "-o", bin}, strings.Fields(string(flags))...), libs...)
 	if out, err := exec.Command("cc", args...).CombinedOutput(); err != nil {
-		if len(pkgs) == 0 && strings.Contains(string(out), "No such file") {
+		// Without pkg-config, a missing development package shows as a
+		// missing header or library.
+		if len(pkgs) == 0 && (strings.Contains(string(out), "No such file") || strings.Contains(string(out), "cannot find -l")) {
 			skipOrFail(t, "cc "+strings.Join(libs, " ")+": install the development package\n"+string(out))
 		}
 		t.Fatalf("cc: %v\n%s", err, out)
