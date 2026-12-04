@@ -71,6 +71,9 @@ type namedTarget struct {
 	// untimed: the function is only part of the operation, so its calls are
 	// counted and not timed.
 	untimed bool
+	// sampled: a cipher's or digest's setup only probed in sampling
+	// windows (symmetric.go).
+	sampled bool
 	// pointMul: the function is EC_POINT_mul, a key generation or, by its
 	// arguments, the agreement that is the next target.
 	pointMul bool
@@ -222,6 +225,7 @@ func buildNamedTargets() (t []namedTarget, m []namedMarker) {
 		namedTarget{library: r, algorithm: "CHACHA20-POLY1305", op: opCipher, untimed: true, funcs: []string{"ring::aead::algorithm::chacha20_poly1305_init"}},
 	)
 	t = append(t, pureRustTargets()...)
+	t = append(t, rustCryptoSymTargets()...)
 	t = append(t, nettleTargets()...)
 	m = append(m, nettleMarkers()...)
 	t = append(t, leancryptoTargets()...)
@@ -353,6 +357,41 @@ func pureRustTargets() (t []namedTarget) {
 	return t
 }
 
+// rustCryptoSymTargets are RustCrypto's ciphers and digests. Their setup is
+// generic code inlined into its callers, so what is probed is what is
+// left: an AEAD's encryption and decryption, per message, and a digest's
+// compression function, per batch of blocks (BLAKE2's setup survives), all
+// only in sampling windows. The newer symbol mangling names the AEAD's
+// cipher, and so its key size; with the older one AES-GCM has none.
+func rustCryptoSymTargets() (t []namedTarget) {
+	aead := func(library, alg, spec, token string) namedTarget {
+		f := spec
+		if token != "" {
+			f += "|" + token
+		}
+		return namedTarget{library: library, algorithm: alg, op: opCipher, sampled: true, funcs: []string{f}}
+	}
+	const gcm, cc = "<aes_gcm::AesGcm as aead::*>::*crypt*", "<chacha20poly1305::ChaChaPoly1305 as aead::*>::*crypt*"
+	for _, k := range []string{"128", "192", "256"} {
+		t = append(t, aead("aes-gcm", "AES-"+k+"-GCM", gcm, "::Aes"+k+","))
+	}
+	t = append(t, aead("aes-gcm", "AES-GCM", gcm, ""),
+		aead("chacha20poly1305", "CHACHA20-POLY1305", cc, "chacha20::ChaChaCore<"),
+		aead("chacha20poly1305", "XCHACHA20-POLY1305", cc, "chacha20::xchacha::XChaChaCore<"))
+	digest := func(library, alg string, funcs ...string) namedTarget {
+		return namedTarget{library: library, algorithm: alg, op: opDigest, sampled: true, funcs: funcs}
+	}
+	return append(t,
+		// One compression function serves each pair of SHA-2 sizes.
+		digest("sha2", "SHA224/SHA256", "sha2::sha256::compress256"),
+		digest("sha2", "SHA384/SHA512", "sha2::sha512::compress512"),
+		digest("sha1", "SHA1", "sha1::compress::compress"),
+		digest("md-5", "MD5", "md5::compress::soft::compress", "md5::compress::compress"),
+		digest("keccak", "KECCAK", "keccak::p1600", "keccak::f1600"),
+		digest("blake2", "BLAKE2B", "blake2::Blake2bVarCore::new_with_params"),
+		digest("blake2", "BLAKE2S", "blake2::Blake2sVarCore::new_with_params"))
+}
+
 // rustVariants are type arguments that complete an algorithm's name.
 var rustVariants = []struct{ token, marker string }{
 	{"p224::NistP224", "P-224"}, {"p256::NistP256", "P-256"}, {"p384::NistP384", "P-384"}, {"p521::NistP521", "P-521"},
@@ -380,6 +419,9 @@ func namedCookie(target int, keyArg, preset uint64) uint64 {
 	c := namedTargets[target].op | keyArg<<8 | flavorNamed<<16 | uint64(target)<<24 | preset<<presetBit
 	if namedTargets[target].untimed {
 		c |= untimedBit
+	}
+	if namedTargets[target].sampled {
+		c |= 1 << 15
 	}
 	if namedTargets[target].pointMul {
 		c |= pointMulBit
@@ -448,6 +490,9 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	// BoringSSL's symmetric setup functions and AEADs (symmetric.go), and
 	// AWS-LC's AEADs, which it names with its prefix where they are global.
 	bsFuncs, bsObjects, lcObjects := map[string]uint64{}, map[uint64]int{}, map[uint64]int{}
+	// ring's digest algorithms, by address, as one more than their index in
+	// ringDigests.
+	ringObjects := map[uint64]int{}
 	var boring, awslc bool
 	for _, s := range syms {
 		switch s.Name {
@@ -463,6 +508,15 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			}
 			if i, ok := bsAEADIndex[objectName(s.Name)]; ok {
 				bsObjects[s.Value], lcObjects[s.Value] = i, i
+			}
+			if strings.Contains(s.Name, "4ring6digest") {
+				if path, _, ok := rustName(s.Name); ok {
+					for i, d := range ringDigests {
+						if path == d.object {
+							ringObjects[s.Value] = i + 1
+						}
+					}
+				}
 			}
 			for _, p := range namedPrefixes {
 				if m := p.re.FindString(name); m != "" {
@@ -545,10 +599,17 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			}
 		}
 	}
-	found := map[string]bool{}
+	// found: libraries with public-key targets; used: with any.
+	found, used := map[string]bool{}, map[string]bool{}
 	for i, t := range namedTargets {
 		find(t.library, t.funcs, func(name string, off, keyArg, preset uint64) {
-			lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, namedCookie(i, keyArg, preset))
+			c := namedCookie(i, keyArg, preset)
+			if t.sampled {
+				lib.winSymbols, lib.winOffsets, lib.winCookies = append(lib.winSymbols, name), append(lib.winOffsets, off), append(lib.winCookies, c)
+			} else {
+				lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, c)
+			}
+			used[t.library] = true
 			if !t.symmetric() {
 				found[t.library] = true
 			}
@@ -557,7 +618,7 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 	// The version of a pure-Rust crate, where its source paths are there
 	// to say.
 	var crates map[string]string
-	for l := range found {
+	for l := range used {
 		if !prefixed[l] {
 			if crates == nil {
 				crates = crateVersions(f)
@@ -586,7 +647,6 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			}
 			return 0, false
 		})
-		lib.symLibrary = "boringssl"
 		lib.addAEADs(bsObjects)
 	} else if prefixed["aws-lc"] {
 		// AWS-LC's interface is BoringSSL's; its EVP_MD_CTX keeps the
@@ -602,8 +662,24 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			funcs[name] = s.addr
 		}
 		lib.addLibSym(symAWSLC, funcs, offset, versions["aws-lc"])
-		lib.symLibrary = "aws-lc"
 		lib.addAEADs(lcObjects)
+	}
+	if prefixed["ring"] {
+		funcs := map[string]uint64{}
+		for _, s := range rust {
+			for _, t := range libSyms[symRing].targets {
+				if s.path == t.symbol {
+					funcs[s.path] = s.addr
+				}
+			}
+		}
+		lib.addLibSymFor(symRing, funcs, offset, versions["ring"], f.Machine)
+		for addr, i := range ringObjects {
+			if lib.objects == nil {
+				lib.objects = map[uint64]uint32{}
+			}
+			lib.objects[addr] = uint32(i)
+		}
 	}
 	if len(lib.offsets)+len(lib.symOffsets)+len(lib.winOffsets) == 0 {
 		return library{}
@@ -645,9 +721,19 @@ func (l library) filter(drop func(library string) bool, noSym bool) library {
 			out.symbols, out.offsets, out.cookies = append(out.symbols, l.symbols[i]), append(out.offsets, l.offsets[i]), append(out.cookies, c)
 		}
 	}
-	if noSym || drop(l.symLibrary) {
-		out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
-		out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
+	out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
+	out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
+	if !noSym {
+		for i, c := range l.symCookies {
+			if !drop(cookieLibrary(c)) {
+				out.symSymbols, out.symOffsets, out.symCookies = append(out.symSymbols, l.symSymbols[i]), append(out.symOffsets, l.symOffsets[i]), append(out.symCookies, c)
+			}
+		}
+		for i, c := range l.winCookies {
+			if !drop(cookieLibrary(c)) {
+				out.winSymbols, out.winOffsets, out.winCookies = append(out.winSymbols, l.winSymbols[i]), append(out.winOffsets, l.winOffsets[i]), append(out.winCookies, c)
+			}
+		}
 	}
 	if len(out.offsets)+len(out.symOffsets)+len(out.winOffsets) == 0 {
 		return library{}

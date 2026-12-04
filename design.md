@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.22 (2026-12-04). M0 to M5 are built, and CI passes on
+Status: draft v0.23 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -777,7 +777,9 @@ process in the same map as the curves.
 and libsodium are probed through their exports (`symlibs.go`), with the
 same flavor and windows. A cookie with bit 63 set says the library and the
 function's place in its list, and up to two numbers to read: an argument,
-or four bytes (or one) behind it. The record's nid holds them, and
+or four bytes (or one) behind it, or (bit 62) an address looked up in the
+process's map of known algorithm objects, whose value replaces it (0 if it
+is not there). The record's nid holds them, and
 userspace names the algorithm from the function and the numbers. Most of
 these functions are named for their algorithm and nothing is read:
 
@@ -813,7 +815,8 @@ where the runtime's table says.
 |---|---|---|---|
 | Go 1.20 to 1.26 | `crypto/aes.NewCipher` (every AES mode, crypto/tls's included), `crypto/tls.aeadChaCha20Poly1305`, `crypto/des.NewCipher`, `NewTripleDESCipher`, `crypto/rc4.NewCipher` | SHA-2's `(*digest).Reset` (which every `New`, `Sum` and `Reset` calls), MD5's and SHA-1's `(*digest).checkSum` | the key's length (the slice's second word); SHA-256's `is224` (byte 112), SHA-512's `function` or, from 1.24, `size` (byte 208) |
 | aws-lc-rs | BoringSSL's, under AWS-LC's prefix (`aws_lc_0_47_0_EVP_AEAD_CTX_init`) | BoringSSL's, and `SHA1`, `SHA224` to `SHA512_256` (its one-shot digests) | as BoringSSL, with the digest first in `EVP_MD_CTX` |
-| ring | `ring::aead::algorithm::aes_gcm_init_128`, `aes_gcm_init_256`, `chacha20_poly1305_init` (flavor 17, untimed) | none | nothing |
+| ring | `ring::aead::algorithm::aes_gcm_init_128`, `aes_gcm_init_256`, `chacha20_poly1305_init` (flavor 17, untimed) | `ring::digest::digest`, `ring::digest::Context::new` (flavor 20, ring's code 10) | the `&'static Algorithm` argument (RSI on x86_64, X1 on arm64), looked up by address (bit 62) among `ring::digest::SHA1_FOR_LEGACY_USE_ONLY`, `SHA256`, `SHA384`, `SHA512`, `SHA512_256` |
+| RustCrypto | none | the `*crypt*` methods of `<aes_gcm::AesGcm<…> as aead::…>` and `<chacha20poly1305::ChaChaPoly1305<…> as aead::…>`; `sha2::sha256::compress256`, `sha2::sha512::compress512`, `sha1::compress::compress`, `md5::compress::…`, `keccak::p1600`/`f1600`, `blake2::Blake2{b,s}VarCore::new_with_params` (flavor 17, bit 15) | nothing: the cipher and key size are in the demangled name's generic arguments (`Aes256,`, `XChaChaCore<`) |
 
 Go's AES records name the key size and not the mode: `NewCipher` is where
 the key is, and the mode is built on the block it returns. MD5 and SHA-1
@@ -825,9 +828,21 @@ symmetric probes need only its prefix, so a program that uses aws-lc-rs
 for nothing else is covered; its AEADs are known by address as BoringSSL's
 are, from the prefixed `EVP_aead_*_storage` and the unprefixed
 `aead_chacha20_poly1305`. ring's AEADs are tables of function pointers, so
-their key setup is never inlined; ring's digests are not probed, nor are
-RustCrypto's ciphers and digests, which are generic code inlined into their
-callers.
+their key setup is never inlined. ring's digests are found by the
+algorithm object passed to them: the `STT_OBJECT` symbols of the five
+digests go into the groups map, as BoringSSL's AEADs do. RustCrypto's
+AEADs take the key with every message, so they are probed in windows like
+libsodium's; each instance is its own monomorphised function, and a
+target's `|token` (a substring of the full demangled name, generics
+included) names its cipher. A program built with the older mangling has
+no generics in its symbols, and its AES-GCM has no key size. RustCrypto's
+digests are generic over their block buffers, and only their compression
+or setup functions are shared code that is not inlined: SHA-2's serve two
+sizes each (`SHA224/SHA256`, `SHA384/SHA512`), Keccak serves SHA-3, SHAKE
+and cSHAKE, and the count is of calls (each a batch of blocks), not hashes.
+The other RustCrypto ciphers (`aes` on its own, `ctr`, `cbc`,
+`aes-gcm-siv`) are not probed. A named (flavor 17) target with bit 15 is
+attached only in windows, as flavor 20's sampled ones are.
 
 Only what the library itself reads is read: a probe cannot fault a page in,
 and a page the process has not touched reads as nothing. Mbed TLS's cipher

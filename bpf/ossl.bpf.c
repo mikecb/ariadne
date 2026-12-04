@@ -56,7 +56,8 @@
  * OpenSSL call, and nothing is read from the process. With bit 42 set it is a marker instead:
  * a function that is only reached for one variant of an algorithm, such as
  * one curve's scalar multiplication. A marker is not an operation; it labels
- * the operation it is called from. Without bit 42, bits 8-15 can name an
+ * the operation it is called from. With bit 15 it is only attached in
+ * sampling windows, as for flavor 20. Without bit 42, bits 8-10 can name an
  * argument (1-6) that is an AWS-LC or BoringSSL EC_KEY: its first or
  * second field points at the key's curve, and the loader has listed where
  * each process's built-in curves are. Bit 44 marks EC_POINT_mul, whose
@@ -121,7 +122,9 @@
  * the library's list, go into name[1]) and up to two numbers:
  *   bits 11-13  argument A, a number; with bit 14, a pointer, and the
  *               number is the 4 bytes (with bit 61, the byte) at the byte
- *               offset in bits 40-47 of what it points at
+ *               offset in bits 40-47 of what it points at; with bit 62,
+ *               an address, and the number is the one the loader listed it
+ *               with in groups (0 if none)
  *   bits 48-50  argument B, a number; with bit 51 a pointer, and the
  *               number is the 4 bytes at the byte offset in bits 52-59
  * The record's nid is A's low 16 bits, and B's above them. Bits 8-10 and
@@ -219,11 +222,18 @@ struct {
 	__type(value, __u64);
 } sampled_hits SEC(".maps");
 
+/* Whether a probe is one only attached in sampling windows: bit 15 of a
+ * symmetric setup's cookie, a Go function's, or a named function's. */
+static __always_inline __u32 is_windowed(__u64 cookie)
+{
+	__u32 flavor = (cookie >> 16) & 0xff;
+	return (flavor == FLAVOR_SYM || flavor == FLAVOR_GO || flavor == FLAVOR_NAMED) && ((cookie >> 15) & 1);
+}
+
 static __always_inline void count_hit(__u32 tgid, __u64 cookie)
 {
 	void *m = &hits;
-	__u32 flavor = (cookie >> 16) & 0xff;
-	if ((flavor == FLAVOR_SYM || flavor == FLAVOR_GO) && ((cookie >> 15) & 1))
+	if (is_windowed(cookie))
 		m = &sampled_hits;
 	__u64 *v = bpf_map_lookup_elem(m, &tgid);
 	if (v) {
@@ -396,6 +406,11 @@ static __always_inline void sym_args(struct call *n, __u64 cookie, struct pt_reg
 			} else {
 				bpf_probe_read_user(&a, sizeof(a), at);
 			}
+		} else if ((cookie >> 62) & 1) {
+			/* An address: the number the loader listed it with. */
+			struct group_key gk = { .tgid = tgid, .addr = alg };
+			__u32 *v = alg ? bpf_map_lookup_elem(&groups, &gk) : 0;
+			a = v ? *v : 0;
 		}
 		__u64 bv = nth_arg(&r, (cookie >> 48) & 7);
 		b = bv;
@@ -489,7 +504,7 @@ static __always_inline int entry(struct pt_regs *ctx)
 	/* A call through a sampling window's probe: when the window closes,
 	 * the loader takes the depth these added back out of the threads
 	 * still inside one, whose return will not be seen. */
-	__u32 windowed = ((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1);
+	__u32 windowed = is_windowed(cookie);
 	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
 		c->depth += 1;
 		c->wdepth += windowed;
@@ -622,7 +637,7 @@ static __always_inline int ret(struct pt_regs *ctx)
 		return 0;
 	if (c->depth > 1) {
 		c->depth -= 1;
-		if (((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1) && c->wdepth > 0)
+		if (is_windowed(cookie) && c->wdepth > 0)
 			c->wdepth -= 1;
 		return 0;
 	}

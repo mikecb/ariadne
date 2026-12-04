@@ -772,9 +772,6 @@ type library struct {
 	symSymbols, winSymbols []string
 	symOffsets, symCookies []uint64
 	winOffsets, winCookies []uint64
-	// symLibrary is the library those belong to, where the file is not
-	// OpenSSL.
-	symLibrary string
 }
 
 func detectFlavor(path string) int {
@@ -961,7 +958,10 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 				continue
 			}
 			if nop == opCipher || nop == opDigest {
-				mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], opNames[nop], alg, false}, symQuantum(alg)
+				// Timed for the nesting check, but a setup's time says
+				// nothing.
+				sampled := namedTargets[k.Nid&0xffff].sampled
+				mk, quantum, untimed = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], opNames[nop], alg, sampled}, symQuantum(alg), true
 			} else {
 				op, q := classify(nop, alg)
 				mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg, false}, q

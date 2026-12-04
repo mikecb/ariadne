@@ -370,7 +370,7 @@ agreements, signatures and RSA decryptions are all counted.
 Where probes are on, the setup of symmetric ciphers and digests in OpenSSL,
 in programs with BoringSSL linked in, in Nettle (GnuTLS), libgcrypt, NSS,
 Mbed TLS, wolfSSL and libsodium, and in Go programs and Rust programs
-(aws-lc-rs and ring) is probed too
+(aws-lc-rs, ring and RustCrypto) is probed too
 (`--symmetric-probes=false` leaves it out): op `cipher` or `digest`, the
 algorithm (`AES-256-GCM`, `CHACHA20-POLY1305`, `DES-EDE3-CBC`, `SHA384`),
 and `symmetric-ok` or `symmetric-weak` (DES, 3DES, RC4, Blowfish, MD5,
@@ -407,14 +407,19 @@ export, at the point each one's TLS (or its users) installs a key:
 | libsodium | AES-256-GCM key expansion, secret streams | its AEADs and secret boxes, which take the key with each message; hashing |
 | Go programs (1.20 to 1.26) | `aes.NewCipher`, with the key's size (it serves every AES mode, crypto/tls's included), crypto/tls's ChaCha20-Poly1305 keys, DES, 3DES and RC4 | SHA-2 setup, with the variant; MD5 and SHA-1, where a hash is finished |
 | Rust: aws-lc-rs | as BoringSSL: AEAD keys (`EVP_AEAD_CTX_init`) | as BoringSSL, and its one-shot digests |
-| Rust: ring | AEAD keys (AES-GCM, ChaCha20-Poly1305) | nothing: ring's digests are not probed |
+| Rust: ring | AEAD keys (AES-GCM, ChaCha20-Poly1305) | digests (`digest::digest` and `digest::Context::new`), named by the algorithm object they are passed |
+| Rust: RustCrypto | nothing | `aes-gcm` and `chacha20poly1305` encryption and decryption, which take the key with each message (AES-GCM's key size, and ChaCha20 or XChaCha20, are read from the function's name); `sha2`, `sha1`, `md-5`, `sha3`/Keccak and `blake2` compression or setup |
 
 Where only a key schedule is seen, the algorithm has no mode (`AES-256`);
 in Go programs that is every AES record. Go probes only count at function
 entry, as for public-key operations. Known gaps: in Go, x/crypto's
 ChaCha20-Poly1305 outside crypto/tls, and single DES where the compiler
-inlined `des.NewCipher` (Go 1.22); in Rust, ring's digests and RustCrypto's
-ciphers and digests, which are inlined into their callers. GnuTLS does
+inlined `des.NewCipher` (Go 1.22); in Rust, RustCrypto's other ciphers
+(`aes` alone, `ctr`, `cbc`, `aes-gcm-siv`), and the key size of AES-GCM in
+programs built with the older symbol mangling. RustCrypto's SHA-2 is seen
+through its compression functions, which serve two sizes each
+(`SHA224/SHA256`, `SHA384/SHA512`), and its SHA-3, SHAKE and Keccak all as
+`KECCAK`. GnuTLS does
 AES with its own code on hardware with AES instructions, which exports
 nothing to probe, so the AES of its TLS records on most servers is not
 seen (its ChaCha20-Poly1305 and its digests are).
@@ -431,7 +436,8 @@ digest), on BoringSSL by its C program and TLS handshakes, and on the
 runner's Nettle, libgcrypt, NSS, Mbed TLS, wolfSSL and libsodium by a C
 program for each, with known counts and a sampling window; Go by a program
 built with each tested toolchain, stripped and externally linked too; and
-Rust by a program for aws-lc-rs and for ring, and in rustls's handshakes.
+Rust by a program for aws-lc-rs, for ring and for the RustCrypto crates,
+and in rustls's handshakes.
 
 ### Java
 
