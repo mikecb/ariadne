@@ -85,6 +85,12 @@ fn other_ciphers(key: &[u8; 32]) {
     std::hint::black_box(s.encrypt((&[0u8; 12]).into(), b"message".as_ref()).unwrap());
     let m = ccm::Ccm::<aes::Aes128, ccm::consts::U16, ccm::consts::U13>::new_from_slice(&key[..16]).unwrap();
     std::hint::black_box(m.encrypt((&[0u8; 13]).into(), b"message".as_ref()).unwrap());
+    let f = cfb_mode::Encryptor::<aes::Aes128>::new((&key[..16]).into(), (&[0u8; 16]).into());
+    cipher::AsyncStreamCipher::encrypt(f, &mut buf);
+    let mut o = ofb::Ofb::<aes::Aes256>::new(key.into(), (&[0u8; 16]).into());
+    o.apply_keystream(&mut buf);
+    let x = xts_mode::Xts128::<aes::Aes128>::new(aes::Aes128::new_from_slice(&key[..16]).unwrap(), aes::Aes128::new_from_slice(&key[16..]).unwrap());
+    x.encrypt_area(&mut buf, 32, 0, xts_mode::get_tweak_default);
     let mut ch = chacha20::ChaCha20::new(key.into(), (&[0u8; 12]).into());
     ch.apply_keystream(&mut buf);
     let mut xch = chacha20::XChaCha20::new(key.into(), (&[0u8; 24]).into());

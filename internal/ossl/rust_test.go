@@ -382,7 +382,7 @@ func TestRustSymProbes(t *testing.T) {
 			// The other ciphers; the modes the AEADs run are not counted
 			// again.
 			"cipher AES-128", "cipher AES-256", "cipher AES-256-CTR", "cipher AES-128-CBC", "cipher AES-256-GCM-SIV", "cipher AES-128-CCM",
-			"cipher CHACHA20", "cipher XCHACHA20"}},
+			"cipher CHACHA20", "cipher XCHACHA20", "cipher AES-128-CFB", "cipher AES-256-OFB", "cipher AES-128-XTS"}},
 	} {
 		t.Run(c.arg, func(t *testing.T) {
 			counted, sampled := runSym(t, filepath.Join(bins, "rustsym"), c.library, c.arg)
@@ -401,7 +401,8 @@ func TestRustSymProbes(t *testing.T) {
 					t.Errorf("%-28s counted %d, performed 0", k, n)
 				}
 			}
-			mayInline := map[string]bool{"digest MD5": true, "cipher AES-256-CTR": true, "cipher AES-128-CBC": true}
+			mayInline := map[string]bool{"digest MD5": true, "cipher AES-256-CTR": true, "cipher AES-128-CBC": true,
+				"cipher AES-128-CFB": true, "cipher AES-256-OFB": true, "cipher AES-128-XTS": true}
 			probes := map[string]bool{}
 			lib := detect(filepath.Join(bins, "rustsym"))
 			for _, c := range lib.winCookies {

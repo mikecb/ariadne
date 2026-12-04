@@ -393,7 +393,11 @@ func rustCryptoSymTargets() (t []namedTarget) {
 	// CPU's AES instructions, named for both.
 	for _, k := range []string{"128", "192", "256"} {
 		mode := "<*aes::*::Aes" + k + " as cipher::block::Block*>::*crypt_with_backend*"
-		t = append(t, aead("ctr", "AES-"+k+"-CTR", mode, "ctr::backend::Closure<"), aead("cbc", "AES-"+k+"-CBC", mode, "cbc::"))
+		t = append(t, aead("ctr", "AES-"+k+"-CTR", mode, "ctr::backend::Closure<"), aead("cbc", "AES-"+k+"-CBC", mode, "cbc::"),
+			aead("cfb-mode", "AES-"+k+"-CFB", mode, "cfb_mode::"), aead("ofb", "AES-"+k+"-OFB", mode, "ofb::"),
+			// XTS keeps its own function, per sector; its two keys are
+			// each the cipher's size.
+			aead("xts-mode", "AES-"+k+"-XTS", "xts_mode::Xts128::*crypt_*", "::Aes"+k+">"))
 	}
 	// AES's key schedule, which every mode runs (AES-GCM-SIV per message):
 	// as with Nettle's, the algorithm has no mode.
