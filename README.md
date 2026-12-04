@@ -368,8 +368,9 @@ agreements, signatures and RSA decryptions are all counted.
 ### Symmetric ciphers and digests
 
 Where probes are on, the setup of symmetric ciphers and digests in OpenSSL,
-in programs with BoringSSL linked in, and in Nettle (GnuTLS), libgcrypt,
-NSS, Mbed TLS, wolfSSL and libsodium is probed too
+in programs with BoringSSL linked in, in Nettle (GnuTLS), libgcrypt, NSS,
+Mbed TLS, wolfSSL and libsodium, and in Go programs and Rust programs
+(aws-lc-rs and ring) is probed too
 (`--symmetric-probes=false` leaves it out): op `cipher` or `digest`, the
 algorithm (`AES-256-GCM`, `CHACHA20-POLY1305`, `DES-EDE3-CBC`, `SHA384`),
 and `symmetric-ok` or `symmetric-weak` (DES, 3DES, RC4, Blowfish, MD5,
@@ -404,11 +405,19 @@ export, at the point each one's TLS (or its users) installs a key:
 | Mbed TLS (2.16 to 3.6) | `mbedtls_cipher_setup` | the SHA-1, SHA-2, SHA-3, MD5 and RIPEMD-160 `*_starts` functions |
 | wolfSSL | AES (GCM, CCM, CTR, XTS, and bare keys), Camellia, DES, 3DES and RC4 key setup, with the key's length | ChaCha20 and ChaCha20-Poly1305 (rekeyed per record), digests |
 | libsodium | AES-256-GCM key expansion, secret streams | its AEADs and secret boxes, which take the key with each message; hashing |
+| Go programs (1.20 to 1.26) | `aes.NewCipher`, with the key's size (it serves every AES mode, crypto/tls's included), crypto/tls's ChaCha20-Poly1305 keys, DES, 3DES and RC4 | SHA-2 setup, with the variant; MD5 and SHA-1, where a hash is finished |
+| Rust: aws-lc-rs | as BoringSSL: AEAD keys (`EVP_AEAD_CTX_init`) | as BoringSSL, and its one-shot digests |
+| Rust: ring | AEAD keys (AES-GCM, ChaCha20-Poly1305) | nothing: ring's digests are not probed |
 
-Where only a key schedule is seen, the algorithm has no mode (`AES-256`).
-Two gaps are known. GnuTLS does AES with its own code on hardware with AES
-instructions, which exports nothing to probe, so the AES of its TLS records
-on most servers is not seen (its ChaCha20-Poly1305 and its digests are).
+Where only a key schedule is seen, the algorithm has no mode (`AES-256`);
+in Go programs that is every AES record. Go probes only count at function
+entry, as for public-key operations. Known gaps: in Go, x/crypto's
+ChaCha20-Poly1305 outside crypto/tls, and single DES where the compiler
+inlined `des.NewCipher` (Go 1.22); in Rust, ring's digests and RustCrypto's
+ciphers and digests, which are inlined into their callers. GnuTLS does
+AES with its own code on hardware with AES instructions, which exports
+nothing to probe, so the AES of its TLS records on most servers is not
+seen (its ChaCha20-Poly1305 and its digests are).
 Mbed TLS built to use PSA for TLS (`MBEDTLS_USE_PSA_CRYPTO`) sets up its
 record ciphers through PSA, which is not probed.
 
@@ -420,7 +429,9 @@ through the OpenSSL server handshake test in each distribution image
 (ticket encryption, and in a window the TLS record cipher and handshake
 digest), on BoringSSL by its C program and TLS handshakes, and on the
 runner's Nettle, libgcrypt, NSS, Mbed TLS, wolfSSL and libsodium by a C
-program for each, with known counts and a sampling window.
+program for each, with known counts and a sampling window; Go by a program
+built with each tested toolchain, stripped and externally linked too; and
+Rust by a program for aws-lc-rs and for ring, and in rustls's handshakes.
 
 ### Java
 

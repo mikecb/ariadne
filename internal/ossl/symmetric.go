@@ -90,6 +90,22 @@ var bsSym = []symTarget{
 	{symbol: "EVP_DigestInit_ex", op: opDigest, alg: 2, ctxOff: 240, sampled: true},
 }
 
+// lcSym are AWS-LC's, as aws-lc-rs calls them: BoringSSL's, with the
+// digest first in EVP_MD_CTX.
+var lcSym = func() []symTarget {
+	out := append([]symTarget(nil), bsSym...)
+	for i := range out {
+		if out[i].op == opDigest {
+			out[i].ctxOff = 0
+		}
+	}
+	return out
+}()
+
+// symLayoutAWSLC tells AWS-LC's records from BoringSSL's, which share its
+// library code.
+const symLayoutAWSLC = 1
+
 // symCookie packs a setup function for the kernel side.
 func symCookie(t symTarget, library, layout uint64) uint64 {
 	c := t.op | t.key<<8 | t.alg<<11 | flavorSym<<16 | library<<24 | layout<<32 | t.ctxOff<<40
@@ -323,7 +339,7 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 				break
 			}
 			var ls []link.Link
-			ls, err = m.probeSet(ex, pid, w.lib.winSymbols, w.lib.winOffsets, w.lib.winCookies, true)
+			ls, err = m.probeSet(ex, pid, w.lib.winSymbols, w.lib.winOffsets, w.lib.winCookies, w.lib.flavor != flavorGo)
 			o.links = append(o.links, ls...)
 			if err != nil {
 				break

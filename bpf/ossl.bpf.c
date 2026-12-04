@@ -40,7 +40,16 @@
  *               (EVP_PKEY_generate also serves parameter generation)
  *
  * Flavor 16 is a Go function instead: bits 24-39 then identify the algorithm,
- * the call is counted on entry, and nothing is read from the process.
+ * and the call is counted on entry. Public-key operations read nothing from
+ * the process. A symmetric cipher's or a digest's setup may read one number,
+ * which goes into the record's nid above the target's 16 bits:
+ *   bits 40-43  the integer argument, by Go's register ABI (1-4), that is
+ *               the number (a key's length: a slice's second word)
+ *   bit  44     the argument is a pointer instead, and the number is the
+ *               byte at the offset in bits 48-59 of what it points at,
+ *               with 0x100 added when it was read
+ *   bit  15     the probe is only attached in sampling windows, as for
+ *               flavor 20
  *
  * Flavor 17 is a function whose name says what it does (the crypto in Rust
  * programs, and BoringSSL): bits 24-39 identify it, it is timed like an
@@ -213,7 +222,8 @@ struct {
 static __always_inline void count_hit(__u32 tgid, __u64 cookie)
 {
 	void *m = &hits;
-	if (((cookie >> 16) & 0xff) == FLAVOR_SYM && ((cookie >> 15) & 1))
+	__u32 flavor = (cookie >> 16) & 0xff;
+	if ((flavor == FLAVOR_SYM || flavor == FLAVOR_GO) && ((cookie >> 15) & 1))
 		m = &sampled_hits;
 	__u64 *v = bpf_map_lookup_elem(m, &tgid);
 	if (v) {
@@ -245,6 +255,18 @@ static __always_inline __u64 nth_arg(const struct regs *r, __u32 i)
 	if (i == 5) v = r->a[4];
 	if (i == 6) v = r->a[5];
 	return v;
+}
+
+/* An integer argument of a Go function (1 to 4), by Go's register ABI. */
+static __always_inline __u64 go_arg(struct pt_regs *ctx, __u32 i)
+{
+#if defined(__TARGET_ARCH_x86)
+	struct regs r = { { ctx->rax, ctx->rbx, ctx->rcx, ctx->rdi, 0, 0 } };
+#else
+	const struct user_pt_regs *u = (const void *)ctx;
+	struct regs r = { { u->regs[0], u->regs[1], u->regs[2], u->regs[3], 0, 0 } };
+#endif
+	return i <= 4 ? nth_arg(&r, i) : 0;
 }
 
 static __always_inline void nss_args(struct call *n, __u64 cookie, struct pt_regs *ctx)
@@ -413,6 +435,18 @@ static __always_inline int entry(struct pt_regs *ctx)
 		/* A Go function: the loader knows the algorithm from which
 		 * function this is. Count the call; there is no return probe. */
 		struct agg_key k = { .tgid = id >> 32, .op = op, .nid = (cookie >> 24) & 0xffff, .flavor = FLAVOR_GO };
+		__u32 arg = (cookie >> 40) & 0xf;
+		if (arg) {
+			__u64 v = go_arg(ctx, arg);
+			if ((cookie >> 44) & 1) {
+				__u8 b = 0;
+				if (v && bpf_probe_read_user(&b, sizeof(b), (void *)(v + ((cookie >> 48) & 0xfff))) == 0)
+					v = b | 0x100;
+				else
+					v = 0;
+			}
+			k.nid |= (__s32)((v & 0x7fff) << 16);
+		}
 		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
 		if (!v) {
 			static const struct agg_val zero;

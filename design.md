@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.21 (2026-12-04). M0 to M5 are built, and CI passes on
+Status: draft v0.22 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -377,7 +377,8 @@ budget and BPF programs. It is on wherever those probes are.
 - **Entry only.** A return probe rewrites the return address on the stack,
   and Go's runtime, which walks and moves stacks, crashes on that. So a call
   is counted when it starts, and is not timed. The algorithm is a number in
-  the probe's cookie, and nothing is read from the process.
+  the probe's cookie, and for public-key operations nothing is read from the
+  process (for symmetric setup, see §5.11).
 - **After the stack check.** A Go function that needs more stack calls the
   runtime and then starts again from its first instruction, which would
   count that call twice. The probe is placed on the instruction after the
@@ -797,6 +798,36 @@ message. libgcrypt's exported functions are only called from outside it,
 since its own code calls internal ones. Weak ciphers are counted
 continuously where they can be. A bare key schedule's algorithm has no
 mode (`AES-256`).
+
+**Go and Rust programs.** Go's probes (§5.4) stay entry-only. A Go
+cookie may name one integer argument by Go's register ABI (RAX, RBX, RCX,
+RDI on amd64; X0 to X3 on arm64), whose value, or with bit 44 the byte at
+an offset in what it points at (plus 0x100, so a failed read shows), goes
+into the nid above the target's index; bit 15 marks a probe attached only
+in windows, charged to the windows' counter as flavor 20's are. A Go
+function that calls nothing has no stack check, and is probed at its
+first instruction only in a binary where another target's check was found
+where the runtime's table says.
+
+| | Continuous | Sampled | Read |
+|---|---|---|---|
+| Go 1.20 to 1.26 | `crypto/aes.NewCipher` (every AES mode, crypto/tls's included), `crypto/tls.aeadChaCha20Poly1305`, `crypto/des.NewCipher`, `NewTripleDESCipher`, `crypto/rc4.NewCipher` | SHA-2's `(*digest).Reset` (which every `New`, `Sum` and `Reset` calls), MD5's and SHA-1's `(*digest).checkSum` | the key's length (the slice's second word); SHA-256's `is224` (byte 112), SHA-512's `function` or, from 1.24, `size` (byte 208) |
+| aws-lc-rs | BoringSSL's, under AWS-LC's prefix (`aws_lc_0_47_0_EVP_AEAD_CTX_init`) | BoringSSL's, and `SHA1`, `SHA224` to `SHA512_256` (its one-shot digests) | as BoringSSL, with the digest first in `EVP_MD_CTX` |
+| ring | `ring::aead::algorithm::aes_gcm_init_128`, `aes_gcm_init_256`, `chacha20_poly1305_init` (flavor 17, untimed) | none | nothing |
+
+Go's AES records name the key size and not the mode: `NewCipher` is where
+the key is, and the mode is built on the block it returns. MD5 and SHA-1
+are counted where a hash is finished, because their setup is inlined into
+`New` and `New` into its callers; single DES is missed in a release that
+inlines `des.NewCipher` everywhere (1.22). x/crypto's ChaCha20-Poly1305
+outside crypto/tls is inlined into its callers and not seen. AWS-LC's
+symmetric probes need only its prefix, so a program that uses aws-lc-rs
+for nothing else is covered; its AEADs are known by address as BoringSSL's
+are, from the prefixed `EVP_aead_*_storage` and the unprefixed
+`aead_chacha20_poly1305`. ring's AEADs are tables of function pointers, so
+their key setup is never inlined; ring's digests are not probed, nor are
+RustCrypto's ciphers and digests, which are generic code inlined into their
+callers.
 
 Only what the library itself reads is read: a probe cannot fault a page in,
 and a page the process has not touched reads as nothing. Mbed TLS's cipher

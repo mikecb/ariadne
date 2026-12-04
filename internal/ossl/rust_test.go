@@ -104,20 +104,7 @@ func TestRustProbes(t *testing.T) {
 	// built, for where cargo cannot be run as root. Otherwise they are
 	// built here, into a directory kept between runs: AWS-LC is a large C
 	// library to compile.
-	bins := os.Getenv("ARIADNE_RUST_BIN")
-	if bins == "" {
-		if _, err := exec.LookPath("cargo"); err != nil {
-			t.Skip("needs cargo to build the test programs")
-		}
-		target := filepath.Join(os.TempDir(), "ariadne-rust-target")
-		build := exec.Command("cargo", "build", "--release", "--quiet", "--locked")
-		build.Dir = "testdata/rustcrypto"
-		build.Env = append(os.Environ(), "CARGO_TARGET_DIR="+target)
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("cargo build: %v\n%s", err, out)
-		}
-		bins = filepath.Join(target, "release")
-	}
+	bins := rustBins(t)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -175,9 +162,13 @@ func TestRustProbes(t *testing.T) {
 		{bin: "tls", arg: "aws-lc-rs", library: "aws-lc", atLeast: true, want: map[string]uint64{
 			"key-agreement X25519": 6, "keygen ML-KEM-768": 3, "encapsulate ML-KEM-768": 3, "decapsulate ML-KEM-768": 3,
 			"sign ECDSA-P-256": 3, "verify ECDSA-P-256": 6,
+			// Each side's handshake and application keys, one for each
+			// direction.
+			"cipher AES-256-GCM": 24,
 		}},
 		{bin: "tls", arg: "ring", library: "ring", atLeast: true, want: map[string]uint64{
 			"keygen X25519": 6, "key-agreement X25519": 6, "sign ECDSA-P-256": 3, "verify ECDSA-P-256": 6,
+			"cipher AES-256-GCM": 24,
 		}},
 	} {
 		for _, stripped := range []bool{false, true} {
@@ -259,8 +250,9 @@ func TestRustProbes(t *testing.T) {
 					if c.pure {
 						library = o.Library
 					}
-					// Counted where part of the operation was inlined.
-					untimed := c.pure && o.Op == "encrypt" && o.Algorithm == "RSA"
+					// Counted where part of the operation was inlined,
+					// and symmetric setups always.
+					untimed := c.pure && o.Op == "encrypt" && o.Algorithm == "RSA" || o.Op == "cipher" || o.Op == "digest"
 					if _, ok := lib.versions[o.Library]; !ok || o.Library != library || o.Layout != lib.versions[o.Library] ||
 						o.Untimed != untimed || !untimed && o.MeanMicros <= 0 || o.Quantum == "" {
 						t.Errorf("record: %+v", o)
@@ -342,4 +334,67 @@ func runProbed(t *testing.T, bin string, args ...string) []inventory.LibraryOp {
 	m.objs.Hits.Lookup(uint32(cmd.Process.Pid), &hits)
 	t.Logf("%d probe hits", hits)
 	return ops
+}
+
+// rustBins returns the directory of the Rust test programs: ARIADNE_RUST_BIN,
+// for where cargo cannot be run as root, or else one they are built into
+// here, kept between runs: AWS-LC is a large C library to compile.
+func rustBins(t *testing.T) string {
+	t.Helper()
+	if bins := os.Getenv("ARIADNE_RUST_BIN"); bins != "" {
+		return bins
+	}
+	if _, err := exec.LookPath("cargo"); err != nil {
+		t.Skip("needs cargo to build the test programs")
+	}
+	target := filepath.Join(os.TempDir(), "ariadne-rust-target")
+	build := exec.Command("cargo", "build", "--release", "--quiet", "--locked")
+	build.Dir = "testdata/rustcrypto"
+	build.Env = append(os.Environ(), "CARGO_TARGET_DIR="+target)
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("cargo build: %v\n%s", err, out)
+	}
+	return filepath.Join(target, "release")
+}
+
+// TestRustSymProbes runs a Rust program that sets up a known number of AEAD
+// keys and then hashes for a while, with aws-lc-rs and with ring, and
+// compares the counts, and what a sampling window found.
+func TestRustSymProbes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	bins := rustBins(t)
+	for _, c := range []struct {
+		arg, library string
+		sampled      []string
+	}{
+		{"aws-lc-rs", "aws-lc", []string{"digest SHA256", "digest SHA1", "digest SHA384", "digest SHA512"}},
+		// ring's digests are not probed.
+		{"ring", "ring", nil},
+	} {
+		t.Run(c.arg, func(t *testing.T) {
+			counted, sampled := runSym(t, filepath.Join(bins, "rustsym"), c.library, c.arg)
+			want := map[string]uint64{"cipher AES-128-GCM": 1, "cipher AES-256-GCM": 2, "cipher CHACHA20-POLY1305": 3}
+			for k, n := range want {
+				if counted[k] != n {
+					t.Errorf("%-28s counted %d, performed %d", k, counted[k], n)
+				}
+			}
+			for k, n := range counted {
+				if _, ok := want[k]; !ok {
+					t.Errorf("%-28s counted %d, performed 0", k, n)
+				}
+			}
+			for _, k := range c.sampled {
+				if !sampled[k] {
+					t.Errorf("%s: not seen in a sampling window", k)
+				}
+				delete(sampled, k)
+			}
+			for k := range sampled {
+				t.Errorf("%s: seen in a sampling window, and not performed", k)
+			}
+		})
+	}
 }

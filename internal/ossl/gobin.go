@@ -6,6 +6,7 @@ import (
 	"debug/elf"
 	"debug/gosym"
 	"encoding/binary"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -40,6 +41,33 @@ type goTarget struct {
 	// fallback names a family ("ecdh") this target stands in for: it is
 	// used only in a binary where no target of that family was found.
 	family, fallback string
+
+	// For a symmetric cipher's or a digest's setup (op opCipher or
+	// opDigest): the integer argument (1-4) whose value, or with ptr the
+	// byte at off in what it points at, name turns into the algorithm.
+	// Such a probe is attached continuously, or with sampled only in
+	// sampling windows.
+	arg     int
+	ptr     bool
+	off     int
+	name    func(v uint32) string
+	sampled bool
+	// leaf: the function calls nothing and so has no stack check, and is
+	// probed at its first instruction. It is only probed in a binary where
+	// another target's stack check was found where the table says.
+	leaf bool
+}
+
+// symmetric reports whether the target is a cipher's or a digest's setup.
+func (t goTarget) symmetric() bool { return t.op == opCipher || t.op == opDigest }
+
+// algorithmOf names the algorithm of one call, from the number the probe
+// read; "" when that number is not one known.
+func (t goTarget) algorithmOf(v uint32) string {
+	if t.name == nil {
+		return t.algorithm
+	}
+	return t.name(v)
 }
 
 var goTargets = buildGoTargets()
@@ -113,13 +141,64 @@ func buildGoTargets() []goTarget {
 	for _, n := range []string{"44", "65", "87"} {
 		t = append(t, goTarget{algorithm: "ML-DSA-" + n, op: opKeygen, funcs: []string{fips + "mldsa.GenerateKey" + n}})
 	}
-	return t
+	return append(t, goSymTargets()...)
+}
+
+// goSymTargets are the setups of symmetric ciphers and digests. A cipher is
+// counted where its key is set: crypto/aes.NewCipher serves every AES mode,
+// crypto/tls's AES-GCM and AES-CBC suites included, and its key's length (the
+// slice's second word, so the second integer argument) gives the key size.
+// The mode is not known. ChaCha20-Poly1305 is counted where crypto/tls keys
+// it; golang.org/x/crypto's own New is small enough to be inlined into its
+// callers. A digest is counted once for each hash, and only in sampling
+// windows: programs hash per request. SHA-2 is counted where its state is
+// set up, which every New, Sum and Reset does, and the variant is read from
+// the state: SHA-224's flag, or SHA-512's size (crypto.Hash before Go 1.24).
+func goSymTargets() []goTarget {
+	const fips = "crypto/internal/fips140/"
+	byValue := func(names map[uint32]string) func(uint32) string {
+		return func(v uint32) string { return names[v] }
+	}
+	return []goTarget{
+		{algorithm: "AES", op: opCipher, funcs: []string{"crypto/aes.NewCipher"}, arg: 2, name: func(v uint32) string {
+			if v == 16 || v == 24 || v == 32 {
+				return fmt.Sprintf("AES-%d", v*8)
+			}
+			return "AES"
+		}},
+		{algorithm: "CHACHA20-POLY1305", op: opCipher, funcs: []string{"crypto/tls.aeadChaCha20Poly1305"}},
+		{algorithm: "DES-EDE3", op: opCipher, funcs: []string{"crypto/des.NewTripleDESCipher"}},
+		{algorithm: "DES", op: opCipher, funcs: []string{"crypto/des.NewCipher"}},
+		{algorithm: "RC4", op: opCipher, funcs: []string{"crypto/rc4.NewCipher"}},
+		{algorithm: "SHA256", op: opDigest, sampled: true, leaf: true, arg: 1, ptr: true, off: 112,
+			funcs: []string{fips + "sha256.(*Digest).Reset", "crypto/sha256.(*digest).Reset"},
+			name:  byValue(map[uint32]string{0x100: "SHA256", 0x101: "SHA224"})},
+		{algorithm: "SHA512", op: opDigest, sampled: true, leaf: true, arg: 1, ptr: true, off: 208,
+			funcs: []string{fips + "sha512.(*Digest).Reset"},
+			name:  byValue(map[uint32]string{0x100 + 28: "SHA512-224", 0x100 + 32: "SHA512-256", 0x100 + 48: "SHA384", 0x100 + 64: "SHA512"})},
+		{algorithm: "SHA512", op: opDigest, sampled: true, leaf: true, arg: 1, ptr: true, off: 208,
+			funcs: []string{"crypto/sha512.(*digest).Reset"},
+			name:  byValue(map[uint32]string{0x100 + 6: "SHA384", 0x100 + 7: "SHA512", 0x100 + 14: "SHA512-224", 0x100 + 15: "SHA512-256"})},
+		// MD5's and SHA-1's setup is small enough to be inlined into New,
+		// and New into its callers. They are counted where a hash is
+		// finished instead, by Sum and by the one-shot functions alike.
+		{algorithm: "SHA1", op: opDigest, sampled: true, leaf: true, funcs: []string{"crypto/sha1.(*digest).checkSum"}},
+		{algorithm: "MD5", op: opDigest, sampled: true, leaf: true, funcs: []string{"crypto/md5.(*digest).checkSum"}},
+	}
 }
 
 // goCookie packs a Go target for the kernel side: the operation, the Go
 // marker, and the target's index where the OpenSSL probes put an algorithm ID.
 func goCookie(target int) uint64 {
-	return goTargets[target].op | flavorGo<<16 | uint64(target)<<24
+	t := goTargets[target]
+	c := t.op | flavorGo<<16 | uint64(target)<<24 | uint64(t.arg)<<40 | uint64(t.off&0xfff)<<48
+	if t.ptr {
+		c |= 1 << 44
+	}
+	if t.sampled {
+		c |= 1 << 15
+	}
+	return c
 }
 
 // goFunctions lists a Go executable's functions with their addresses, from
@@ -229,7 +308,13 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 	}
 	sort.Strings(names)
 	families, taken := map[string]bool{}, map[uint64]bool{}
-	candidates := 0
+	candidates, checked := 0, 0
+	type leaf struct {
+		name   string
+		off    uint64
+		target int
+	}
+	var leaves []leaf
 	for _, fallbacks := range []bool{false, true} {
 		for i, t := range goTargets {
 			if (t.fallback != "") != fallbacks || (fallbacks && families[t.fallback]) {
@@ -244,16 +329,21 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 					// One function can go by two spellings of its name.
 					if off, ok := offset(funcs[name]); ok && !taken[off] {
 						taken[off] = true
-						candidates++
 						// A probe goes only where a Go function's
 						// prologue is: one placed inside an instruction
 						// would crash the program.
 						past := pastStackCheck(f, off)
+						if past == 0 && t.leaf {
+							leaves = append(leaves, leaf{name, off, i})
+							found = true
+							continue
+						}
+						candidates++
 						if past == 0 {
 							continue
 						}
-						off += past
-						lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, goCookie(i))
+						checked++
+						lib.addGo(t, name, off+past, goCookie(i))
 						found = true
 					}
 				}
@@ -269,11 +359,28 @@ func detectGo(path string, f *elf.File, offset func(addr uint64) (uint64, bool))
 	// Bytes inside a function can look like a prologue by chance. Where most
 	// addresses show none, they are wrong, and so may be the rest: the
 	// program is not probed.
-	if len(lib.offsets) == 0 || len(lib.offsets)*2 < candidates {
+	if checked == 0 || checked*2 < candidates {
 		return library{}
+	}
+	for _, l := range leaves {
+		lib.addGo(goTargets[l.target], l.name, l.off, goCookie(l.target))
 	}
 	lib.flavor, lib.version = flavorGo, info.GoVersion
 	return lib
+}
+
+// addGo adds a probe on a Go function: a public-key operation's, or a
+// cipher's or digest's setup, which go with the other libraries' symmetric
+// probes, continuously or in sampling windows.
+func (lib *library) addGo(t goTarget, name string, off, cookie uint64) {
+	switch {
+	case !t.symmetric():
+		lib.symbols, lib.offsets, lib.cookies = append(lib.symbols, name), append(lib.offsets, off), append(lib.cookies, cookie)
+	case t.sampled:
+		lib.winSymbols, lib.winOffsets, lib.winCookies = append(lib.winSymbols, name), append(lib.winOffsets, off), append(lib.winCookies, cookie)
+	default:
+		lib.symSymbols, lib.symOffsets, lib.symCookies = append(lib.symSymbols, name), append(lib.symOffsets, off), append(lib.symCookies, cookie)
+	}
 }
 
 // goMatch reports whether a function is the one a target names: the same

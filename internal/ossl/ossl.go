@@ -208,8 +208,8 @@ func (m *Manager) library(path string) library {
 	if l.flavor == flavorNSS && m.opts.NoNSS || l.flavor == flavorGcrypt && m.opts.NoGcrypt {
 		l = library{}
 	}
-	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS || m.opts.NoSodium || m.opts.NoMbedTLS || m.opts.NoWolfSSL) {
-		l = l.without(func(library string) bool {
+	if l.flavor == flavorNamed && (m.opts.NoRust || m.opts.NoBoringSSL || m.opts.NoGnuTLS || m.opts.NoSodium || m.opts.NoMbedTLS || m.opts.NoWolfSSL || m.opts.NoSymmetric) {
+		l = l.filter(func(library string) bool {
 			switch library {
 			case "boringssl":
 				return m.opts.NoBoringSSL
@@ -223,7 +223,7 @@ func (m *Manager) library(path string) library {
 				return m.opts.NoWolfSSL
 			}
 			return m.opts.NoRust
-		})
+		}, m.opts.NoSymmetric)
 	}
 	if m.libs == nil {
 		m.libs = map[fileID]library{}
@@ -579,7 +579,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			ex, err := link.OpenExecutable(path)
 			if err == nil {
 				var sym []link.Link
-				sym, err = m.probeSet(ex, pid, lib.symSymbols, lib.symOffsets, lib.symCookies, true)
+				sym, err = m.probeSet(ex, pid, lib.symSymbols, lib.symOffsets, lib.symCookies, lib.flavor != flavorGo)
 				p.symLinks = append(p.symLinks, sym...)
 			}
 			if err != nil {
@@ -960,8 +960,12 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			if !ok {
 				continue
 			}
-			op, q := classify(nop, alg)
-			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg, false}, q
+			if nop == opCipher || nop == opDigest {
+				mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], opNames[nop], alg, false}, symQuantum(alg)
+			} else {
+				op, q := classify(nop, alg)
+				mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg, false}, q
+			}
 		} else if k.Flavor == flavorSym && byte(k.Name[0]) > symBoringSSL {
 			library, alg := libSymAlgorithm(byte(k.Name[0]), byte(k.Name[1]), k.Nid)
 			if alg == "" {
@@ -971,7 +975,11 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 		} else if k.Flavor == flavorSym {
 			library, layout := "openssl", layouts[int(k.Name[1])].name
 			if k.Name[0] == symBoringSSL {
-				library, layout = "boringssl", m.namedVer[int(k.Tgid)]["boringssl"]
+				library = "boringssl"
+				if k.Name[1] == symLayoutAWSLC {
+					library = "aws-lc"
+				}
+				layout = m.namedVer[int(k.Tgid)][library]
 			}
 			alg := symAlgorithm(byte(k.Name[0]), k.Nid)
 			mk, quantum, untimed = key{w.Name(), library, layout, opNames[k.Op], alg, k.Name[2] != 0}, symQuantum(alg), true
@@ -984,12 +992,21 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			op, q := classify(k.Op, alg)
 			mk, quantum = key{w.Name(), "nss", m.namedVer[int(k.Tgid)]["nss"], op, alg, false}, q
 		} else if k.Flavor == flavorGo {
-			if k.Nid < 0 || int(k.Nid) >= len(goTargets) {
+			target := int(k.Nid & 0xffff)
+			if target >= len(goTargets) {
 				continue
 			}
-			alg := goTargets[k.Nid].algorithm
-			op, q := classify(k.Op, alg)
-			mk, quantum = key{w.Name(), "go", m.goVer[int(k.Tgid)], op, alg, false}, q
+			t := goTargets[target]
+			if t.symmetric() {
+				alg := t.algorithmOf(uint32(k.Nid) >> 16)
+				if alg == "" {
+					continue
+				}
+				mk, quantum = key{w.Name(), "go", m.goVer[int(k.Tgid)], opNames[k.Op], alg, t.sampled}, symQuantum(alg)
+			} else {
+				op, q := classify(k.Op, t.algorithm)
+				mk, quantum = key{w.Name(), "go", m.goVer[int(k.Tgid)], op, t.algorithm, false}, q
+			}
 		} else {
 			alg := algorithm(k.Flavor, k.Nid, cstr(k.Name[:]))
 			op, q := classify(k.Op, alg)
