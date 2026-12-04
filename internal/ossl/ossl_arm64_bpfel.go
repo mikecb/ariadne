@@ -60,6 +60,7 @@ const (
 	osslMapGroups           = "groups"
 	osslMapHits             = "hits"
 	osslMapSampledHits      = "sampled_hits"
+	osslMapWindowsOpen      = "windows_open"
 	osslProgOsslEntry       = "ossl_entry"
 	osslProgOsslEntryMulti  = "ossl_entry_multi"
 	osslProgOsslReturn      = "ossl_return"
@@ -123,6 +124,7 @@ type osslMapSpecs struct {
 	Groups      *ebpf.MapSpec `ebpf:"groups"`
 	Hits        *ebpf.MapSpec `ebpf:"hits"`
 	SampledHits *ebpf.MapSpec `ebpf:"sampled_hits"`
+	WindowsOpen *ebpf.MapSpec `ebpf:"windows_open"`
 }
 
 // osslVariableSpecs contains global variables before they are loaded into the kernel.
@@ -156,6 +158,7 @@ type osslMaps struct {
 	Groups      *ebpf.Map `ebpf:"groups"`
 	Hits        *ebpf.Map `ebpf:"hits"`
 	SampledHits *ebpf.Map `ebpf:"sampled_hits"`
+	WindowsOpen *ebpf.Map `ebpf:"windows_open"`
 }
 
 func (m *osslMaps) Close() error {
@@ -165,6 +168,7 @@ func (m *osslMaps) Close() error {
 		m.Groups,
 		m.Hits,
 		m.SampledHits,
+		m.WindowsOpen,
 	)
 }
 

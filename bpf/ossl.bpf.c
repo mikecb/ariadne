@@ -222,12 +222,30 @@ struct {
 	__type(value, __u64);
 } sampled_hits SEC(".maps");
 
+/* The processes whose sampling window is open: set once all its probes
+ * are attached, and cleared before any is detached. A window's probes
+ * attach and detach one function at a time, and in between, a function
+ * could be seen without the one it is called from (AES-GCM's CTR mode
+ * without AES-GCM). */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, __u8);
+} windows_open SEC(".maps");
+
 /* Whether a probe is one only attached in sampling windows: bit 15 of a
  * symmetric setup's cookie, a Go function's, or a named function's. */
 static __always_inline __u32 is_windowed(__u64 cookie)
 {
 	__u32 flavor = (cookie >> 16) & 0xff;
 	return (flavor == FLAVOR_SYM || flavor == FLAVOR_GO || flavor == FLAVOR_NAMED) && ((cookie >> 15) & 1);
+}
+
+/* Whether a window probe's hit is to be ignored: its window is not open. */
+static __always_inline int window_shut(__u32 tgid, __u64 cookie)
+{
+	return is_windowed(cookie) && !bpf_map_lookup_elem(&windows_open, &tgid);
 }
 
 static __always_inline void count_hit(__u32 tgid, __u64 cookie)
@@ -445,6 +463,8 @@ static __always_inline int entry(struct pt_regs *ctx)
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
 	count_hit(id >> 32, cookie);
+	if (window_shut(id >> 32, cookie))
+		return 0;
 
 	if (((cookie >> 16) & 0xff) == FLAVOR_GO) {
 		/* A Go function: the loader knows the algorithm from which
@@ -499,6 +519,10 @@ static __always_inline int entry(struct pt_regs *ctx)
 		}
 		if (v)
 			__sync_fetch_and_add(&v->count, 1);
+		/* Entered, so that what it calls is not counted again (an
+		 * AEAD's mode and key schedule); its return only leaves. */
+		struct call u = { .start_ns = now, .depth = 1, .skip = 1, .wdepth = is_windowed(cookie) };
+		bpf_map_update_elem(&calls, &id, &u, BPF_ANY);
 		return 0;
 	}
 	/* A call through a sampling window's probe: when the window closes,
@@ -634,6 +658,10 @@ static __always_inline int ret(struct pt_regs *ctx)
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
 	if (!c || c->depth == 0)
+		return 0;
+	/* A window probe's return is only one to follow if its entry was
+	 * seen: that is, one of the calls is through a window probe. */
+	if (is_windowed(cookie) && c->wdepth == 0)
 		return 0;
 	if (c->depth > 1) {
 		c->depth -= 1;

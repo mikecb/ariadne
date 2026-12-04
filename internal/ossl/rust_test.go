@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"debug/elf"
 	"fmt"
 	"os"
 	"os/exec"
@@ -378,13 +379,18 @@ func TestRustSymProbes(t *testing.T) {
 		{"ring", "ring", []string{"digest SHA256", "digest SHA1", "digest SHA384", "digest SHA512"}},
 		// A crate each: only seen in the window, AEADs included.
 		{"rustcrypto", "", []string{"cipher AES-128-GCM", "cipher AES-256-GCM", "cipher CHACHA20-POLY1305", "cipher XCHACHA20-POLY1305",
-			"digest SHA224/SHA256", "digest SHA384/SHA512", "digest SHA1", "digest MD5", "digest KECCAK", "digest BLAKE2B", "digest BLAKE2S"}},
+			"digest SHA224/SHA256", "digest SHA384/SHA512", "digest SHA1", "digest MD5", "digest KECCAK", "digest BLAKE2B", "digest BLAKE2S",
+			// The other ciphers; the modes the AEADs run are not counted
+			// again.
+			"cipher AES-128", "cipher AES-256", "cipher AES-256-CTR", "cipher AES-128-CBC", "cipher AES-256-GCM-SIV", "cipher AES-128-CCM",
+			"cipher CHACHA20", "cipher XCHACHA20"}},
 	} {
 		t.Run(c.arg, func(t *testing.T) {
 			counted, sampled := runSym(t, filepath.Join(bins, "rustsym"), c.library, c.arg)
 			want := map[string]uint64{"cipher AES-128-GCM": 1, "cipher AES-256-GCM": 2, "cipher CHACHA20-POLY1305": 3}
 			if c.library == "" {
-				want = nil
+				// DES's key schedule: once for DES, three times for 3DES.
+				want = map[string]uint64{"cipher DES/DES-EDE3": 4}
 			}
 			for k, n := range want {
 				if counted[k] != n {
@@ -397,6 +403,12 @@ func TestRustSymProbes(t *testing.T) {
 				}
 			}
 			for _, k := range c.sampled {
+				if k == "digest MD5" && !hasRustFunc(t, filepath.Join(bins, "rustsym"), "md5::compress*") {
+					// md-5's compression is #[inline], and a build may
+					// leave nothing of it to probe.
+					t.Logf("%s: inlined in this build", k)
+					continue
+				}
 				if !sampled[k] {
 					t.Errorf("%s: not seen in a sampling window", k)
 				}
@@ -407,4 +419,22 @@ func TestRustSymProbes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// hasRustFunc says whether a program has a Rust function whose path
+// matches spec.
+func hasRustFunc(t *testing.T, bin, spec string) bool {
+	f, err := elf.Open(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	syms, _ := f.Symbols()
+	re := globRe(spec)
+	for _, s := range syms {
+		if p, _, ok := rustName(s.Name); ok && re.MatchString(p) {
+			return true
+		}
+	}
+	return false
 }

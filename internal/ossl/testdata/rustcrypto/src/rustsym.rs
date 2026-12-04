@@ -49,6 +49,7 @@ fn rustcrypto() {
     let (a128, a256) = (aes_gcm::Aes128Gcm::new_from_slice(&key[..16]).unwrap(), aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap());
     let (cc, xc) = (chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).unwrap(), chacha20poly1305::XChaCha20Poly1305::new_from_slice(&key).unwrap());
     let (n12, n24) = ([0u8; 12], [0u8; 24]);
+    des_keys(&key);
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
         let ct = a128.encrypt((&n12).into(), b"message".as_ref()).unwrap();
@@ -63,9 +64,41 @@ fn rustcrypto() {
         std::hint::black_box(sha3::Sha3_256::digest(b"message"));
         std::hint::black_box(blake2::Blake2b512::digest(b"message"));
         std::hint::black_box(blake2::Blake2s256::digest(b"message"));
+        other_ciphers(&key);
         std::thread::sleep(Duration::from_millis(5));
     }
     println!("done");
+}
+
+// The other RustCrypto ciphers, each keyed once per pass.
+fn other_ciphers(key: &[u8; 32]) {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use cipher::{BlockEncrypt, BlockEncryptMut, KeyIvInit, StreamCipher};
+    let mut buf = [0u8; 32];
+    let b = aes::Aes128::new_from_slice(&key[..16]).unwrap();
+    b.encrypt_block((&mut buf[..16]).into());
+    let mut c = ctr::Ctr128BE::<aes::Aes256>::new(key.into(), (&[0u8; 16]).into());
+    c.apply_keystream(&mut buf);
+    let e = cbc::Encryptor::<aes::Aes128>::new((&key[..16]).into(), (&[0u8; 16]).into());
+    std::hint::black_box(e.encrypt_padded_vec_mut::<cipher::block_padding::Pkcs7>(b"message"));
+    let s = aes_gcm_siv::Aes256GcmSiv::new_from_slice(key).unwrap();
+    std::hint::black_box(s.encrypt((&[0u8; 12]).into(), b"message".as_ref()).unwrap());
+    let m = ccm::Ccm::<aes::Aes128, ccm::consts::U16, ccm::consts::U13>::new_from_slice(&key[..16]).unwrap();
+    std::hint::black_box(m.encrypt((&[0u8; 13]).into(), b"message".as_ref()).unwrap());
+    let mut ch = chacha20::ChaCha20::new(key.into(), (&[0u8; 12]).into());
+    ch.apply_keystream(&mut buf);
+    let mut xch = chacha20::XChaCha20::new(key.into(), (&[0u8; 24]).into());
+    xch.apply_keystream(&mut buf);
+    std::hint::black_box(buf);
+}
+
+// A 3DES key and a DES key: four DES key schedules.
+fn des_keys(key: &[u8; 32]) {
+    use cipher::{BlockEncrypt, KeyInit};
+    let mut blk = [0u8; 8];
+    des::TdesEde3::new_from_slice(&key[..24]).unwrap().encrypt_block((&mut blk).into());
+    des::Des::new_from_slice(&key[..8]).unwrap().encrypt_block((&mut blk).into());
+    std::hint::black_box(blk);
 }
 
 fn main() {
