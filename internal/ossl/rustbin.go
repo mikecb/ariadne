@@ -575,6 +575,7 @@ func detectNamed(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib libr
 			}
 			return 0, false
 		})
+		lib.symLibrary = "boringssl"
 		for addr, i := range bsObjects {
 			if lib.objects == nil {
 				lib.objects = map[uint64]uint32{}
@@ -603,7 +604,11 @@ func (l library) without(drop func(library string) bool) library {
 			out.symbols, out.offsets, out.cookies = append(out.symbols, l.symbols[i]), append(out.offsets, l.offsets[i]), append(out.cookies, c)
 		}
 	}
-	if len(out.offsets) == 0 {
+	if drop(l.symLibrary) {
+		out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
+		out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
+	}
+	if len(out.offsets)+len(out.symOffsets)+len(out.winOffsets) == 0 {
 		return library{}
 	}
 	out.markSymbols, out.markOffsets, out.markCookies = nil, nil, nil
@@ -611,10 +616,6 @@ func (l library) without(drop func(library string) bool) library {
 		if !drop(namedMarkers[(c>>24)&0xffff-1].library) {
 			out.markSymbols, out.markOffsets, out.markCookies = append(out.markSymbols, l.markSymbols[i]), append(out.markOffsets, l.markOffsets[i]), append(out.markCookies, c)
 		}
-	}
-	if drop("boringssl") {
-		out.symSymbols, out.symOffsets, out.symCookies = nil, nil, nil
-		out.winSymbols, out.winOffsets, out.winCookies = nil, nil, nil
 	}
 	out.versions = map[string]string{}
 	for lib, v := range l.versions {

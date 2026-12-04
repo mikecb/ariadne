@@ -98,8 +98,8 @@ type Options struct {
 	NoGcrypt bool
 	// NoSodium, NoMbedTLS and NoWolfSSL leave those libraries unprobed.
 	NoSodium, NoMbedTLS, NoWolfSSL bool
-	// NoSymmetric leaves the setup of symmetric ciphers and digests in
-	// OpenSSL and BoringSSL unprobed (symmetric.go).
+	// NoSymmetric leaves the setup of symmetric ciphers and digests
+	// unprobed (symmetric.go, symlibs.go).
 	NoSymmetric bool
 	// SampleEvery is the least time between two sampling windows in one
 	// process, in which digest setup and the cipher setup functions that a
@@ -525,7 +525,7 @@ func (e unsupportedError) Error() string {
 func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	root := filepath.Join(m.opts.Proc, strconv.Itoa(pid))
 	// Candidates: mapped libcrypto, the other shared libraries probed by
-	// their exports (Nettle's libhogweed, leancrypto, NSS's libnss3,
+	// their exports (Nettle's libhogweed and libnettle, leancrypto, NSS's libnss3,
 	// libgcrypt, libsodium, libmbedcrypto, libwolfssl), then the executable
 	// itself (static link).
 	type candidate struct{ path, mapped string }
@@ -544,7 +544,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			if crypto && mapped != "" {
 				continue // one libcrypto
 			}
-			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") || strings.HasPrefix(base, "libgcrypt.so") ||
+			if crypto || strings.HasPrefix(base, "libhogweed.so") || strings.HasPrefix(base, "libnettle.so") || strings.HasPrefix(base, "libleancrypto") || strings.HasPrefix(base, "libnss3.so") || strings.HasPrefix(base, "libgcrypt.so") ||
 				strings.HasPrefix(base, "libsodium.so") || strings.HasPrefix(base, "libmbedcrypto.so") || strings.HasPrefix(base, "libwolfssl.so") {
 				seen[fields[5]] = true
 				// Through the process's own root, so container copies resolve.
@@ -563,7 +563,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 	for _, c := range candidates {
 		path := c.path
 		lib := m.library(path)
-		if lib.flavor == 0 || len(lib.offsets) == 0 {
+		if lib.flavor == 0 || len(lib.offsets) == 0 && (m.opts.NoSymmetric || len(lib.symOffsets)+len(lib.winOffsets) == 0) {
 			continue
 		}
 		links, err := m.probe(pid, path, lib)
@@ -621,7 +621,7 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 			}
 		}
 	}
-	if len(p.links) > 0 {
+	if len(p.links)+len(p.symLinks)+len(p.windows) > 0 {
 		// The first window opens at the next poll.
 		p.nextWindow = time.Now()
 		return p, nil
@@ -643,6 +643,9 @@ func (m *Manager) attach(pid int, w inventory.Workload) (*proc, error) {
 func (m *Manager) probe(pid int, path string, lib library) (links []link.Link, err error) {
 	// Offsets are passed in, so the file's symbols are read once per
 	// library and not once per process.
+	if len(lib.offsets) == 0 {
+		return nil, nil // only symmetric probes (libnettle)
+	}
 	ex, err := link.OpenExecutable(path)
 	if err != nil {
 		return nil, err
@@ -769,6 +772,9 @@ type library struct {
 	symSymbols, winSymbols []string
 	symOffsets, symCookies []uint64
 	winOffsets, winCookies []uint64
+	// symLibrary is the library those belong to, where the file is not
+	// OpenSSL.
+	symLibrary string
 }
 
 func detectFlavor(path string) int {
@@ -956,6 +962,12 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 			}
 			op, q := classify(nop, alg)
 			mk, quantum = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], op, alg, false}, q
+		} else if k.Flavor == flavorSym && byte(k.Name[0]) > symBoringSSL {
+			library, alg := libSymAlgorithm(byte(k.Name[0]), byte(k.Name[1]), k.Nid)
+			if alg == "" {
+				continue
+			}
+			mk, quantum, untimed = key{w.Name(), library, m.namedVer[int(k.Tgid)][library], opNames[k.Op], alg, k.Name[2] != 0}, symQuantum(alg), true
 		} else if k.Flavor == flavorSym {
 			library, layout := "openssl", layouts[int(k.Name[1])].name
 			if k.Name[0] == symBoringSSL {

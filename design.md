@@ -1,6 +1,6 @@
 # Ariadne — Design
 
-Status: draft v0.20 (2026-12-04). M0 to M5 are built, and CI passes on
+Status: draft v0.21 (2026-12-04). M0 to M5 are built, and CI passes on
 Ubuntu 22.04 and 24.04 (x86_64) and Ubuntu 24.04 (ARM64), and there also
 checks other distributions' OpenSSL builds on both architectures, kernels
 5.8 to 6.5, both packages (§11), IKE against strongSwan and QUIC against
@@ -709,7 +709,7 @@ read-only data (`1.0.18`, `Mbed TLS 2.28.8`, `wolfSSL 5.6.6`).
   calls with a context have no parameter set. Static links are not
   probed. Botan, whose API is C++, is not probed; s2n uses `libcrypto`.
 
-### 5.11 Symmetric ciphers and digests (OpenSSL and BoringSSL)
+### 5.11 Symmetric ciphers and digests
 
 Built in `internal/ossl` (`symmetric.go`) as a probe kind of its own
 (flavor 20), in the same programs and the same nesting check as the
@@ -772,8 +772,57 @@ NIDs agree below 948 and are mapped separately above. BoringSSL's
 `aead_chacha20_poly1305`, and FIPS builds' `bcm_` names), listed per
 process in the same map as the curves.
 
-**Classification.** `symmetric-ok` for AES, ChaCha20, Camellia, ARIA, SM4,
-SEED, SHA-2, SHA-3, SHAKE, BLAKE2, SM3 and Whirlpool; `symmetric-weak` for
+**Other libraries.** Nettle (GnuTLS), libgcrypt, NSS, Mbed TLS, wolfSSL
+and libsodium are probed through their exports (`symlibs.go`), with the
+same flavor and windows. A cookie with bit 63 set says the library and the
+function's place in its list, and up to two numbers to read: an argument,
+or four bytes (or one) behind it. The record's nid holds them, and
+userspace names the algorithm from the function and the numbers. Most of
+these functions are named for their algorithm and nothing is read:
+
+| Library | Continuous | Sampled | Read |
+|---|---|---|---|
+| Nettle (`libnettle`) | each mode's key setup (`gcm_aes256_set_key`, `chacha_poly1305_set_key`, CCM, EAX, OCB, SIV, XTS); DES, 3DES, RC4, RC2, Blowfish, CAST5 keys | bare AES, Camellia, Serpent, Twofish, SM4, ChaCha20 and Salsa20 key schedules; `*_init` of each digest | key length, for the generic functions |
+| libgcrypt | `gcry_cipher_open` | `gcry_md_open`, `gcry_md_enable`, `gcry_md_hash_buffer(s)` | cipher and mode numbers; digest number |
+| NSS | `PK11_CreateContextBySymKey` | `PK11_Encrypt`, `PK11_Decrypt`, `PK11_CreateDigestContext`, `PK11_HashBuf` | the mechanism; `PK11SymKey.size` (byte 88); a SECOidTag |
+| Mbed TLS | `mbedtls_cipher_setup` | `mbedtls_{sha1,sha256,sha512,md5,ripemd160}_starts(_ret)`, `mbedtls_sha3_starts` | the cipher description's type; `is224`, `is384`, the SHA-3 id |
+| wolfSSL | `wc_Aes{Gcm,Ccm,Ctr,Xts}SetKey`, `wc_AesSetKey`, `wc_CamelliaSetKey`, DES, 3DES and RC4 keys | `wc_Chacha_SetKey`, `wc_(X)ChaCha20Poly1305_*`, `wc_Init*` digests | key length |
+| libsodium | `crypto_aead_aes256gcm_beforenm`, secret streams' `init_push` and `init_pull` | its AEADs and secret boxes, `crypto_generichash`, `crypto_hash_sha256/512` | nothing |
+
+The split follows how each is called. GnuTLS sets each record key once
+through Nettle's mode functions, but its random generator rekeys ChaCha20
+per request, and every mode calls the bare key schedules; wolfSSL's TLS
+rekeys ChaCha20 per record for Poly1305; libsodium takes the key with every
+message. libgcrypt's exported functions are only called from outside it,
+since its own code calls internal ones. Weak ciphers are counted
+continuously where they can be. A bare key schedule's algorithm has no
+mode (`AES-256`).
+
+Only what the library itself reads is read: a probe cannot fault a page in,
+and a page the process has not touched reads as nothing. Mbed TLS's cipher
+descriptions hold their names, but those strings are never read by Mbed TLS
+and the first attempt to read them lost the first calls of each cipher;
+their type number is read instead. Its position and its enum changed: an
+int at byte 0 until 3.4, the byte at 10 (a bit field) from 3.5; the enum of
+2.x had Blowfish and ARC4, which 3.0 removed, and 3.1 added the CCM\*
+ciphers. One target per layout is listed, and the library's version (from
+its read-only data) picks one; 2.16 to 3.6 are covered, and without a
+version the cipher setup is not probed. NSS keeps a key's size in
+`PK11SymKey.size`, set when a key is derived with a size, as its TLS
+derives record keys, or generated; where it is 0 the name has no size
+(`AES-GCM`). libnettle's version is reported as libhogweed's: both count
+Nettle's releases, the first two higher.
+
+Two gaps are known. GnuTLS does AES with its own code on CPUs with AES
+instructions (x86 AES-NI, Armv8 crypto extensions), which exports nothing,
+so the AES of its TLS records on most servers is not seen; its
+ChaCha20-Poly1305 and its digests go through Nettle and are. Mbed TLS built
+with `MBEDTLS_USE_PSA_CRYPTO` sets record ciphers up through PSA, which is
+not probed.
+
+**Classification.** `symmetric-ok` for AES, ChaCha20, XChaCha20, Salsa20,
+XSalsa20, AEGIS, Camellia, ARIA, SM4, SEED, Serpent, Twofish, SHA-2, SHA-3,
+SHAKE, BLAKE2, SM3, Streebog and Whirlpool; `symmetric-weak` for
 DES and 3DES, RC2, RC4, RC5, Blowfish, CAST5, IDEA, MD2, MD4, MD5, MDC2,
 SHA-1 and RIPEMD-160. A quantum computer at most halves a symmetric key's
 strength, and NIST keeps AES-128 and SHA-256; `cnsa-2.0` asks for more (§8).
@@ -790,13 +839,16 @@ changes that must not count and an OpenSSL 3 fetched cipher, and then runs
 the sampled functions through a window; through the OpenSSL server
 handshake test (§5.1), which in every distribution image (§11) checks
 the ticket encryption count and, in a window, the TLS record cipher and the
-handshake digest; and on BoringSSL by its C program (exact counts of AEAD
-and `EVP_CIPHER` setups) and its TLS handshakes (record keys).
+handshake digest; on BoringSSL by its C program (exact counts of AEAD
+and `EVP_CIPHER` setups) and its TLS handshakes (record keys); and on the
+runner's Nettle, libgcrypt, NSS, Mbed TLS 2.28, wolfSSL and libsodium by a
+C program for each (`testdata/*/sym.c`), with exact counts of continuous
+setups and the algorithms a window found.
 
 **Limits.** Key sizes beyond what the name says, and how often a sampled
-function runs, are not reported. Other libraries' symmetric crypto, Go's
-and Rust's included, is not probed. A cipher set up through a lower-level
-API (`AES_set_encrypt_key` and the like) is not seen.
+function runs, are not reported. Go's and Rust's symmetric crypto is not
+probed, nor are the two gaps above. A cipher set up through a lower-level
+API (OpenSSL's `AES_set_encrypt_key` and the like) is not seen.
 
 ## 6. Discovery and coverage
 

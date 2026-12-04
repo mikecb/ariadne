@@ -87,6 +87,7 @@ func detectGcrypt(f *elf.File, offset func(addr uint64) (uint64, bool)) (lib lib
 		}
 	}
 	lib.flavor, lib.versions = flavorGcrypt, map[string]string{"libgcrypt": version}
+	lib.addLibSym(symGcrypt, funcs, offset, version)
 	return lib
 }
 

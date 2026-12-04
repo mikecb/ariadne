@@ -61,8 +61,9 @@ jobs:
         # libsodium, Mbed TLS and wolfSSL ones against C programs using the
         # runner's and the wolfSSL built above and against handshakes with
         # Mbed TLS and wolfSSL servers, the symmetric cipher and digest
-        # probes against a C program using the runner's OpenSSL and the
-        # BoringSSL program, and the Java recording against each JDK on the runner. A test that
+        # probes against a C program using the runner's OpenSSL, the
+        # BoringSSL program, and a C program for each of the runner's
+        # Nettle, libgcrypt, NSS, Mbed TLS, wolfSSL and libsodium, and the Java recording against each JDK on the runner. A test that
         # cannot load its probes fails here, where elsewhere it is skipped.
         run: >-
           sudo env "PATH=$PATH" ARIADNE_REQUIRE_PROBES=1 "ARIADNE_RUST_BIN=$RUNNER_TEMP/rust/release"

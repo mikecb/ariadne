@@ -268,12 +268,16 @@ func symAlgorithm(library byte, nid int32) string {
 // to build CTR mode, as do key-wrap and many protocols.
 func symQuantum(alg string) string {
 	u := strings.ToUpper(alg)
+	if u == "BF" {
+		return "symmetric-weak"
+	}
 	for _, p := range []string{"DES", "RC4", "RC2", "RC5", "BF-", "CAST5", "IDEA", "MD2", "MD4", "MD5", "MDC2", "SHA1", "RIPEMD160", "NULL"} {
 		if strings.HasPrefix(u, p) {
 			return "symmetric-weak"
 		}
 	}
-	for _, p := range []string{"AES", "CHACHA20", "XCHACHA20", "CAMELLIA", "ARIA", "SM4", "SHA224", "SHA256", "SHA384", "SHA512", "SHA3-", "SHAKE", "BLAKE2", "SM3", "SEED", "WHIRLPOOL"} {
+	for _, p := range []string{"AES", "CHACHA20", "XCHACHA20", "CAMELLIA", "ARIA", "SM4", "SHA224", "SHA256", "SHA384", "SHA512", "SHA3-", "SHAKE", "BLAKE2", "SM3", "SEED", "WHIRLPOOL",
+		"SALSA20", "XSALSA20", "SERPENT", "TWOFISH", "AEGIS", "STREEBOG"} {
 		if strings.HasPrefix(u, p) {
 			return "symmetric-ok"
 		}

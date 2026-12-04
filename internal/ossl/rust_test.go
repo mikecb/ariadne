@@ -325,7 +325,8 @@ func runProbed(t *testing.T, bin string, args ...string) []inventory.LibraryOp {
 	expect("ready")
 
 	sel, _ := ParseSelector(fmt.Sprintf("pid:%d", cmd.Process.Pid))
-	m, err := Open(Options{Selectors: []Selector{sel}, Budget: 1})
+	// No sampling windows: the program is done by the second poll.
+	m, err := Open(Options{Selectors: []Selector{sel}, Budget: 1, SampleEvery: -1})
 	if err != nil {
 		skipOrFail(t, err.Error())
 	}

@@ -174,6 +174,8 @@ func TestCNSA(t *testing.T) {
 		FromLibraryOp(inventory.LibraryOp{Op: "encapsulate", Algorithm: "ML-KEM-1024", Quantum: "pq", Count: 1}),
 		FromLibraryOp(inventory.LibraryOp{Op: "kdf", Algorithm: "HKDF", Count: 1}),
 		FromLibraryOp(inventory.LibraryOp{Op: "cipher", Algorithm: "AES-256-GCM", Quantum: "symmetric-ok", Count: 1}),
+		// A key schedule whose mode is not known (Nettle, wolfSSL).
+		FromLibraryOp(inventory.LibraryOp{Library: "nettle", Op: "cipher", Algorithm: "AES-256", Quantum: "symmetric-ok", Count: 1, Sampled: true}),
 		FromLibraryOp(inventory.LibraryOp{Op: "digest", Algorithm: "SHA384", Quantum: "symmetric-ok", Count: 1, Sampled: true}),
 		// A JVM's request for a cipher is not a symmetric cipher.
 		FromLibraryOp(inventory.LibraryOp{Library: "java", Op: "cipher", Algorithm: "RSA/ECB/OAEPPadding", Count: 1, Requests: true}),

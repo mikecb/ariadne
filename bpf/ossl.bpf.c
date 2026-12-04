@@ -106,6 +106,17 @@
  *   bits 24-31  the library, and bits 32-39 its layout, for userspace
  * The NID goes into the record's nid, and bits 24-39 and 15 into its
  * name, [0], [1] and [2]. Nothing else is read: never a key or data.
+ *
+ * With bit 63 set, flavor 20 is another library's setup function, whose
+ * algorithm userspace names from the function (bits 32-39, its place in
+ * the library's list, go into name[1]) and up to two numbers:
+ *   bits 11-13  argument A, a number; with bit 14, a pointer, and the
+ *               number is the 4 bytes (with bit 61, the byte) at the byte
+ *               offset in bits 40-47 of what it points at
+ *   bits 48-50  argument B, a number; with bit 51 a pointer, and the
+ *               number is the 4 bytes at the byte offset in bits 52-59
+ * The record's nid is A's low 16 bits, and B's above them. Bits 8-10 and
+ * 15 are as above.
  */
 #define FLAVOR_GO 16
 #define FLAVOR_NAMED 17
@@ -351,6 +362,28 @@ static __always_inline void sym_args(struct call *n, __u64 cookie, struct pt_reg
 		return;
 	}
 	__u64 alg = nth_arg(&r, alg_arg);
+	if (cookie >> 63) {
+		__u32 a = alg, b = 0;
+		if (((cookie >> 14) & 1) && alg) {
+			void *at = (void *)(alg + ((cookie >> 40) & 0xff));
+			a = 0;
+			if ((cookie >> 61) & 1) {
+				__u8 byte = 0;
+				bpf_probe_read_user(&byte, sizeof(byte), at);
+				a = byte;
+			} else {
+				bpf_probe_read_user(&a, sizeof(a), at);
+			}
+		}
+		__u64 bv = nth_arg(&r, (cookie >> 48) & 7);
+		b = bv;
+		if (((cookie >> 51) & 1) && bv) {
+			b = 0;
+			bpf_probe_read_user(&b, sizeof(b), (void *)(bv + ((cookie >> 52) & 0xff)));
+		}
+		n->nid = (a & 0xffff) | (b << 16);
+		return;
+	}
 	if (!alg && r.a[0])
 		bpf_probe_read_user(&alg, sizeof(alg), (void *)(r.a[0] + ((cookie >> 40) & 0xff)));
 	if (!alg)
