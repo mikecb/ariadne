@@ -202,9 +202,13 @@ func TestRustProbes(t *testing.T) {
 				want := c.want
 				if c.pure {
 					crates := []string{"ecdsa", "ed25519-dalek", "elliptic-curve", "ml-kem", "rsa", "x25519-dalek"}
+					// Of the public-key crates: the digests' (sha2,
+					// keccak) have symmetric probes, in windows.
 					var found []string
-					for l := range lib.versions {
-						found = append(found, l)
+					for _, c := range lib.cookies {
+						if l := cookieLibrary(c); !slices.Contains(found, l) {
+							found = append(found, l)
+						}
 					}
 					sort.Strings(found)
 					if lib.flavor != flavorNamed || !slices.Equal(found, crates) {
@@ -359,7 +363,8 @@ func rustBins(t *testing.T) string {
 
 // TestRustSymProbes runs a Rust program that sets up a known number of AEAD
 // keys and then hashes for a while, with aws-lc-rs and with ring, and
-// compares the counts, and what a sampling window found.
+// compares the counts, and what a sampling window found; and with
+// RustCrypto's crates, encrypts and hashes in the window.
 func TestRustSymProbes(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -370,12 +375,17 @@ func TestRustSymProbes(t *testing.T) {
 		sampled      []string
 	}{
 		{"aws-lc-rs", "aws-lc", []string{"digest SHA256", "digest SHA1", "digest SHA384", "digest SHA512"}},
-		// ring's digests are not probed.
-		{"ring", "ring", nil},
+		{"ring", "ring", []string{"digest SHA256", "digest SHA1", "digest SHA384", "digest SHA512"}},
+		// A crate each: only seen in the window, AEADs included.
+		{"rustcrypto", "", []string{"cipher AES-128-GCM", "cipher AES-256-GCM", "cipher CHACHA20-POLY1305", "cipher XCHACHA20-POLY1305",
+			"digest SHA224/SHA256", "digest SHA384/SHA512", "digest SHA1", "digest MD5", "digest KECCAK", "digest BLAKE2B", "digest BLAKE2S"}},
 	} {
 		t.Run(c.arg, func(t *testing.T) {
 			counted, sampled := runSym(t, filepath.Join(bins, "rustsym"), c.library, c.arg)
 			want := map[string]uint64{"cipher AES-128-GCM": 1, "cipher AES-256-GCM": 2, "cipher CHACHA20-POLY1305": 3}
+			if c.library == "" {
+				want = nil
+			}
 			for k, n := range want {
 				if counted[k] != n {
 					t.Errorf("%-28s counted %d, performed %d", k, counted[k], n)

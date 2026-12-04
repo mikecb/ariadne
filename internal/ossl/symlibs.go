@@ -1,6 +1,7 @@
 package ossl
 
 import (
+	"debug/elf"
 	"fmt"
 	"strings"
 )
@@ -40,6 +41,7 @@ const (
 	symWolfSSL
 	symSodium
 	symAWSLC
+	symRing
 )
 
 // libSymTarget is another library's setup function.
@@ -57,8 +59,14 @@ type libSymTarget struct {
 	aOff, bOff uint64
 	aPtr, bPtr bool
 	// aByte: the number behind A is one byte.
-	aByte   bool
+	aByte bool
+	// aAddr: A is an address, of a variable the loader lists (as for
+	// BoringSSL's AEADs), and the number is the one it is listed with.
+	aAddr   bool
 	sampled bool
+	// machine, if set, is the architecture this target is for: where an
+	// argument is can depend on it.
+	machine elf.Machine
 	// versions, if set, says which releases of the library this target is
 	// for: a function's arguments can change between them.
 	versions func(version string) bool
@@ -74,7 +82,7 @@ func libSymCookie(t libSymTarget, library, index uint64) uint64 {
 	for _, f := range []struct {
 		on  bool
 		bit uint
-	}{{t.aPtr, 14}, {t.sampled, 15}, {t.bPtr, 51}, {t.aByte, 61}} {
+	}{{t.aPtr, 14}, {t.sampled, 15}, {t.bPtr, 51}, {t.aByte, 61}, {t.aAddr, 62}} {
 		if f.on {
 			c |= 1 << f.bit
 		}
@@ -467,6 +475,35 @@ var libSyms = map[byte]struct {
 	symWolfSSL: {"wolfssl", wolfsslSym()},
 	symSodium:  {"libsodium", sodiumSym()},
 	symAWSLC:   {"aws-lc", awslcSym()},
+	symRing:    {"ring", ringSym()},
+}
+
+// ringDigests are ring's digest algorithms, by the variable that is each;
+// the loader lists where each process has them, as one more than the index
+// here.
+var ringDigests = []struct{ object, name string }{
+	{"ring::digest::SHA1_FOR_LEGACY_USE_ONLY", "SHA1"}, {"ring::digest::SHA256", "SHA256"},
+	{"ring::digest::SHA384", "SHA384"}, {"ring::digest::SHA512", "SHA512"}, {"ring::digest::SHA512_256", "SHA512-256"},
+}
+
+// ringSym are ring's digests' setup: a Context, or a one-shot digest. Each
+// takes the algorithm, a &'static Algorithm, which is known by its address.
+// Both return a large value, through a pointer that is the first argument
+// on x86-64 and that goes in a register of its own on ARM64, so the
+// algorithm is the second argument on one and the first on the other.
+func ringSym() (t []libSymTarget) {
+	name := func(a, _ uint32) string {
+		if a >= 1 && int(a) <= len(ringDigests) {
+			return ringDigests[a-1].name
+		}
+		return ""
+	}
+	for _, f := range []string{"ring::digest::Context::new", "ring::digest::digest"} {
+		t = append(t,
+			libSymTarget{symbol: f, op: opDigest, a: 2, aAddr: true, sampled: true, machine: elf.EM_X86_64, name: name},
+			libSymTarget{symbol: f, op: opDigest, a: 1, aAddr: true, sampled: true, machine: elf.EM_AARCH64, name: name})
+	}
+	return t
 }
 
 // awslcSym are AWS-LC's one-shot digests, which aws-lc-rs's digest function
@@ -482,7 +519,16 @@ func awslcSym() (t []libSymTarget) {
 // addLibSym adds a library's setup functions that a file exports, for its
 // version. funcs maps exported functions to addresses.
 func (lib *library) addLibSym(code byte, funcs map[string]uint64, offset func(addr uint64) (uint64, bool), version string) {
+	lib.addLibSymFor(code, funcs, offset, version, 0)
+}
+
+// addLibSymFor is addLibSym for a file of one architecture, where targets
+// differ by it.
+func (lib *library) addLibSymFor(code byte, funcs map[string]uint64, offset func(addr uint64) (uint64, bool), version string, machine elf.Machine) {
 	for i, t := range libSyms[code].targets {
+		if t.machine != 0 && t.machine != machine {
+			continue
+		}
 		addr, ok := funcs[t.symbol]
 		if !ok {
 			continue
@@ -500,9 +546,6 @@ func (lib *library) addLibSym(code byte, funcs map[string]uint64, offset func(ad
 		} else {
 			lib.symSymbols, lib.symOffsets, lib.symCookies = append(lib.symSymbols, t.symbol), append(lib.symOffsets, off), append(lib.symCookies, c)
 		}
-	}
-	if len(lib.symOffsets)+len(lib.winOffsets) > 0 {
-		lib.symLibrary = libSyms[code].name
 	}
 }
 

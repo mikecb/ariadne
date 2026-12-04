@@ -106,6 +106,31 @@ var lcSym = func() []symTarget {
 // library code.
 const symLayoutAWSLC = 1
 
+// cookieLibrary is the library a probe's cookie belongs to, for leaving
+// some libraries out.
+func cookieLibrary(c uint64) string {
+	switch (c >> 16) & 0xff {
+	case flavorNamed:
+		if t := int(c>>24) & 0xffff; t < len(namedTargets) {
+			return namedTargets[t].library
+		}
+	case flavorGo:
+		return "go"
+	case flavorSym:
+		code := byte(c >> 24)
+		switch {
+		case c>>63 != 0:
+			return libSyms[code].name
+		case code == symOpenSSL:
+			return "openssl"
+		case byte(c>>32) == symLayoutAWSLC:
+			return "aws-lc"
+		}
+		return "boringssl"
+	}
+	return ""
+}
+
 // symCookie packs a setup function for the kernel side.
 func symCookie(t symTarget, library, layout uint64) uint64 {
 	c := t.op | t.key<<8 | t.alg<<11 | flavorSym<<16 | library<<24 | layout<<32 | t.ctxOff<<40
@@ -293,7 +318,7 @@ func symQuantum(alg string) string {
 		}
 	}
 	for _, p := range []string{"AES", "CHACHA20", "XCHACHA20", "CAMELLIA", "ARIA", "SM4", "SHA224", "SHA256", "SHA384", "SHA512", "SHA3-", "SHAKE", "BLAKE2", "SM3", "SEED", "WHIRLPOOL",
-		"SALSA20", "XSALSA20", "SERPENT", "TWOFISH", "AEGIS", "STREEBOG"} {
+		"SALSA20", "XSALSA20", "SERPENT", "TWOFISH", "AEGIS", "STREEBOG", "KECCAK"} {
 		if strings.HasPrefix(u, p) {
 			return "symmetric-ok"
 		}

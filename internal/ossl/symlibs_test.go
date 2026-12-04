@@ -18,10 +18,11 @@ func TestLibSymNames(t *testing.T) {
 		}
 		seen := map[string]bool{}
 		for _, tg := range l.targets {
-			if seen[tg.symbol] && tg.versions == nil {
+			k := fmt.Sprint(tg.symbol, tg.machine)
+			if seen[k] && tg.versions == nil {
 				t.Errorf("%s: %s listed twice", l.name, tg.symbol)
 			}
-			seen[tg.symbol] = true
+			seen[k] = true
 			if tg.name == nil && symQuantum(tg.alg) == "" && !strings.HasPrefix(tg.alg, "GOST") {
 				t.Errorf("%s: %s names %q, which is not classified", l.name, tg.symbol, tg.alg)
 			}
@@ -141,8 +142,8 @@ func TestNettleVersion(t *testing.T) {
 		}
 	}
 	lib := detect(path)
-	if v := lib.versions["nettle"]; !regexp.MustCompile(`^6\.\d+$`).MatchString(v) || lib.symLibrary != "nettle" || len(lib.symOffsets) == 0 || len(lib.offsets) != 0 {
-		t.Errorf("version %q, library %q, %d continuous, %d other", v, lib.symLibrary, len(lib.symOffsets), len(lib.offsets))
+	if v := lib.versions["nettle"]; !regexp.MustCompile(`^6\.\d+$`).MatchString(v) || cookieLibrary(lib.symCookies[0]) != "nettle" || len(lib.symOffsets) == 0 || len(lib.offsets) != 0 {
+		t.Errorf("version %q, library %q, %d continuous, %d other", v, cookieLibrary(lib.symCookies[0]), len(lib.symOffsets), len(lib.offsets))
 	}
 	if l := lib.without(func(l string) bool { return l == "nettle" }); l.flavor != 0 {
 		t.Errorf("without nettle: %+v", l)
@@ -151,7 +152,8 @@ func TestNettleVersion(t *testing.T) {
 
 // runSym runs a symmetric test program (testdata/sym/symtest.h) under the
 // probes and returns what was counted continuously, and what was found in a
-// sampling window, of one library's cipher and digest records.
+// sampling window, of one library's cipher and digest records (any
+// library's, with library "").
 func runSym(t *testing.T, bin, library string, args ...string) (counted map[string]uint64, sampled map[string]bool) {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
@@ -199,7 +201,9 @@ func runSym(t *testing.T, bin, library string, args ...string) (counted map[stri
 			continue
 		}
 		t.Logf("%-7s %-20s %-15s x%-4d sampled=%v %s %s", o.Op, o.Algorithm, o.Quantum, o.Count, o.Sampled, o.Library, o.Layout)
-		if o.Library != library || o.Layout == "" || !o.Untimed || o.MeanMicros != 0 || o.Quantum == "" {
+		// library "": pure-Rust crates, each its own library, whose
+		// version is only known where its source paths are in the program.
+		if o.Library != library && library != "" || o.Library == "" || o.Layout == "" && library != "" || !o.Untimed || o.MeanMicros != 0 || o.Quantum == "" {
 			t.Errorf("record: %+v", o)
 		}
 		if o.Sampled {
