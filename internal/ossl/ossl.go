@@ -148,7 +148,13 @@ type Manager struct {
 	// fdLimited is true when the open-file limit, not MaxProcesses, set
 	// how many processes can be probed.
 	fdLimited bool
-	capped    bool // the process limit has been reported
+	// AggEntries is how many aggregates (an operation with an algorithm, in
+	// a process) are kept at once, and AggEntriesCapped whether that was
+	// lowered to bound the memory of a machine with many CPUs. Past it,
+	// the least recently used are dropped.
+	AggEntries       int
+	AggEntriesCapped bool
+	capped           bool // the process limit has been reported
 	// refused holds the libcrypto paths already reported as unsupported.
 	refused map[string]bool
 }
@@ -281,7 +287,12 @@ func Open(opts Options) (*Manager, error) {
 	m := &Manager{opts: opts, LayoutsChecked: runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64", procs: map[int]*proc{}, refused: map[string]bool{}, known: map[int]inventory.Workload{},
 		skipped: map[int]time.Time{}, over: map[int]bool{}, lastHits: map[int]uint64{}, goVer: map[int]string{}, namedVer: map[int]map[string]string{}}
 	m.multi = true
-	if err := loadOsslObjects(&m.objs, nil); err != nil {
+	spec, err := loadOssl()
+	if err != nil {
+		return nil, fmt.Errorf("load BPF programs: %w", err)
+	}
+	m.AggEntries, m.AggEntriesCapped = capAggs(spec)
+	if err := spec.LoadAndAssign(&m.objs, nil); err != nil {
 		// Perhaps only the multi-uprobe programs are refused.
 		m.multi = false
 		var base struct {
@@ -296,6 +307,7 @@ func Open(opts Options) (*Manager, error) {
 		}
 		spec, serr := loadOssl()
 		if serr == nil {
+			capAggs(spec)
 			for name := range spec.Programs {
 				if strings.HasSuffix(name, "_multi") {
 					delete(spec.Programs, name)
@@ -321,6 +333,31 @@ func Open(opts Options) (*Manager, error) {
 		m.opts.MaxProcesses, m.fdLimited = max(most, 1), true
 	}
 	return m, nil
+}
+
+// aggsMemory is the most memory the aggregates map may take. Its values are
+// per CPU and allocated when the map is made.
+const aggsMemory = 64 << 20
+
+// capAggs lowers the number of aggregates the map holds, on a machine with
+// so many CPUs that the full number would take more than aggsMemory. It
+// returns the number, and whether that is fewer than the programs ask for.
+func capAggs(spec *ebpf.CollectionSpec) (entries int, capped bool) {
+	aggs := spec.Maps["aggs"]
+	cpus, err := ebpf.PossibleCPU()
+	if aggs == nil || err != nil {
+		return 0, false
+	}
+	return aggEntries(aggs, cpus)
+}
+
+func aggEntries(aggs *ebpf.MapSpec, cpus int) (entries int, capped bool) {
+	// Each CPU's value is rounded up to 8 bytes.
+	perEntry := uint64(cpus) * uint64((aggs.ValueSize+7)&^7)
+	if most := uint32(max(aggsMemory/perEntry, 256)); most < aggs.MaxEntries {
+		aggs.MaxEntries, capped = most, true
+	}
+	return int(aggs.MaxEntries), capped
 }
 
 // Close removes every probe.
@@ -1009,9 +1046,19 @@ func (m *Manager) read(now time.Time) ([]inventory.LibraryOp, error) {
 	}
 	merged := map[key]*acc{}
 	var k osslAggKey
-	var v osslAggVal
+	var perCPU []osslAggVal
 	it := m.objs.Aggs.Iterate()
-	for it.Next(&k, &v) {
+	for it.Next(&k, &perCPU) {
+		// Each CPU counted the operations that ended on it.
+		var v osslAggVal
+		for _, c := range perCPU {
+			v.Count += c.Count
+			v.TotalNs += c.TotalNs
+			v.Nested += c.Nested
+			for i, n := range c.Hist {
+				v.Hist[i] += n
+			}
+		}
 		w, ok := m.known[int(k.Tgid)]
 		if !ok {
 			continue
