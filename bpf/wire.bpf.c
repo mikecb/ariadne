@@ -68,6 +68,7 @@ struct flow_state {
 	__u8 hdr[8];
 	__u32 watch_left; /* ST_WATCH: packets still to check */
 	__u32 upgraded;   /* TLS began after other data */
+	__u32 busy;       /* programs working on this flow now; see flow_enter() */
 };
 
 struct event_hdr {
@@ -396,6 +397,186 @@ static __always_inline int handle_udp(struct __sk_buff *skb, struct pkt *p, __u3
 	return 1;
 }
 
+/*
+ * A flow's state is one map entry, and the kernel does not keep two CPUs out
+ * of it: a socket's incoming segments pass the ingress hook before the
+ * socket is locked, so two of them, delivered to different CPUs, can be here
+ * at once. Each would walk the records from where the other was half-way
+ * through moving it, and a record boundary put in the wrong place is how
+ * bytes that are not a handshake could come to be copied.
+ *
+ * So a program claims the entry before reading it. Atomic addition is all
+ * that every supported kernel has (compare-and-exchange came in 5.12), which
+ * is enough: each program adds one and looks at the sum. The first sees 1
+ * and goes on. Any other sees more, takes its one back and leaves its packet
+ * alone, as if it had not been seen; if the packet carried handshake bytes,
+ * the next one finds a hole and the flow ends as F_GAP, incomplete and not
+ * wrong. (Two that add at the same moment both step back.) A helper cannot
+ * be called under bpf_spin_lock, which also does not go in an LRU map.
+ */
+static __always_inline int flow_enter(struct flow_state *st)
+{
+	__sync_fetch_and_add(&st->busy, 1);
+	__s32 n = *(volatile __s32 *)&st->busy;
+	if (n == 1)
+		return 1;
+	if (n < 1) {
+		/* Not a count this program's own addition allows. The entry was
+		 * evicted and given to this flow while a program still held it
+		 * for the last one, and that program has since taken its one
+		 * out. Start the count again. */
+		st->busy = 1;
+		return 1;
+	}
+	__sync_fetch_and_add(&st->busy, -1);
+	return 0;
+}
+
+static __always_inline void flow_leave(struct flow_state *st)
+{
+	__sync_fetch_and_add(&st->busy, -1);
+}
+
+/* handle_flow follows one segment of a TCP flow. The caller has claimed st. */
+static __always_inline void handle_flow(struct __sk_buff *skb, struct pkt *p, struct flow_state *st)
+{
+	if (st->state == ST_WATCH) {
+		if (is_hello(skb, p->off, p->len)) {
+			st->state = ST_TLS;
+			st->next_seq = p->seq;
+			st->rec_remaining = 0;
+			st->hdr_have = 0;
+			st->upgraded = 1;
+			bump(S_TRACKED);
+		} else {
+			if (st->watch_left == 0xffffffff)
+				;
+			else if (st->watch_left <= 1)
+				st->state = ST_IGNORE;
+			else
+				st->watch_left -= 1;
+			return;
+		}
+	}
+	if (st->state != ST_TLS && st->state != ST_SSH)
+		return;
+
+	__u32 proto = st->state;
+	__u32 base_flags = st->upgraded ? F_UPGRADED : 0;
+	p->proto = proto;
+	__s32 delta = (__s32)(p->seq - st->next_seq);
+	if (delta < 0) {
+		/* A retransmission. One that only repeats what was seen is
+		 * passed over; one that goes on past it (segments resent as
+		 * one, or cut at another place) has new bytes after the
+		 * repeated ones, and without them the next segment would look
+		 * like a hole. Follow it from the first new byte. */
+		__u32 seen = (__u32)-delta;
+		if (seen >= p->len)
+			return;
+		p->seq += seen;
+		p->off += seen;
+		p->len -= seen;
+	}
+	if (delta > 0) {
+		st->state = ST_DONE;
+		emit(skb, p, 0, F_LAST | F_GAP | base_flags);
+		return;
+	}
+	st->next_seq = p->seq + p->len;
+
+	__u32 copy_len = p->len, flags = 0;
+	__u32 cap = proto == ST_TLS ? TLS_CAP : SSH_CAP;
+
+	if (proto == ST_TLS) {
+		/* Walk record headers; stop at the first non-handshake record. */
+		__u32 pos = st->rec_remaining;
+		__u8 tmp[4] = {};
+
+		if (st->hdr_have) {
+			/* Finish a header that started in the previous packet. Its
+			 * type byte was already checked. */
+			__u32 have = st->hdr_have, need = 5 - have;
+			__u32 n = need;
+			n -= 1;
+			barrier_var(n);
+			n &= 3;
+			n += 1;
+			if (have > 4 || p->len < need ||
+			    bpf_skb_load_bytes(skb, p->off, tmp, n) < 0) {
+				copy_len = 0;
+				flags = F_LAST | F_SPLIT;
+			} else {
+				/* Branch-free: bytes past the header land in the
+				 * unused tail of hdr[]. */
+				st->hdr[(have + 0) & 7] = tmp[0];
+				st->hdr[(have + 1) & 7] = tmp[1];
+				st->hdr[(have + 2) & 7] = tmp[2];
+				st->hdr[(have + 3) & 7] = tmp[3];
+				if (st->hdr[1] != 3) {
+					copy_len = 0;
+					flags = F_LAST;
+				}
+				pos = need + ((__u32)st->hdr[3] << 8 | st->hdr[4]);
+			}
+			st->hdr_have = 0;
+		}
+		for (int i = 0; i < MAX_RECORDS && !flags; i++) {
+			__u8 r[5];
+			if (pos >= p->len)
+				break;
+			if (pos + 5 > p->len) {
+				/* Header straddles packets: check what we can see
+				 * and carry the rest over. */
+				__u32 k = p->len - pos, n = k;
+				n -= 1;
+				barrier_var(n);
+				n &= 3;
+				n += 1;
+				if (bpf_skb_load_bytes(skb, p->off + pos, tmp, n) < 0 ||
+				    tmp[0] != 22) {
+					copy_len = pos;
+					flags = F_LAST;
+					break;
+				}
+				__builtin_memcpy(st->hdr, tmp, 4);
+				st->hdr_have = k;
+				pos = p->len;
+				break;
+			}
+			if (bpf_skb_load_bytes(skb, p->off + pos, r, sizeof(r)) < 0 ||
+			    r[0] != 22 || r[1] != 3) {
+				copy_len = pos;
+				flags = F_LAST;
+				break;
+			}
+			pos += 5 + ((__u32)r[3] << 8 | r[4]);
+		}
+		if (!flags) {
+			if (pos >= p->len) {
+				st->rec_remaining = pos - p->len;
+			} else {
+				/* More records than we are willing to walk. */
+				copy_len = pos;
+				flags = F_LAST | F_CAPPED;
+			}
+		}
+	}
+	if (st->captured + copy_len >= cap) {
+		copy_len = cap - st->captured;
+		flags = F_LAST | F_CAPPED;
+	}
+	if (copy_len > MAX_CHUNKS * MAX_DATA) {
+		copy_len = MAX_CHUNKS * MAX_DATA;
+		flags = F_LAST | F_CAPPED;
+	}
+	st->captured += copy_len;
+	if (flags & F_LAST)
+		st->state = ST_DONE;
+	if (copy_len || flags)
+		emit(skb, p, copy_len, flags | base_flags);
+}
+
 static __always_inline int handle(struct __sk_buff *skb, __u32 dir)
 {
 	struct pkt p = {};
@@ -442,138 +623,23 @@ static __always_inline int handle(struct __sk_buff *skb, __u32 dir)
 			else if (b[0] == 'S' && b[1] == 'S' && b[2] == 'H' && b[3] == '-')
 				ns.state = ST_SSH;
 		}
-		bpf_map_update_elem(&flows, &key, &ns, BPF_ANY);
-		if (ns.state == ST_WATCH)
-			return 1;
-		bump(S_TRACKED);
+		/* Only if it is still new: another CPU may have seen the flow's
+		 * first packet at the same moment, and its state stands. */
+		if (bpf_map_update_elem(&flows, &key, &ns, BPF_NOEXIST) == 0) {
+			if (ns.state == ST_WATCH)
+				return 1;
+			bump(S_TRACKED);
+		}
 		st = bpf_map_lookup_elem(&flows, &key);
 		if (!st)
 			return 1;
 	}
-	if (st->state == ST_WATCH) {
-		if (is_hello(skb, p.off, p.len)) {
-			st->state = ST_TLS;
-			st->next_seq = p.seq;
-			st->rec_remaining = 0;
-			st->hdr_have = 0;
-			st->upgraded = 1;
-			bump(S_TRACKED);
-		} else {
-			if (st->watch_left == 0xffffffff)
-				;
-			else if (st->watch_left <= 1)
-				st->state = ST_IGNORE;
-			else
-				st->watch_left -= 1;
-			return 1;
-		}
-	}
-	if (st->state != ST_TLS && st->state != ST_SSH)
+	if (st->state == ST_IGNORE || st->state == ST_DONE)
 		return 1;
-
-	__u32 proto = st->state;
-	__u32 base_flags = st->upgraded ? F_UPGRADED : 0;
-	p.proto = proto;
-	__s32 delta = (__s32)(p.seq - st->next_seq);
-	if (delta < 0)
-		return 1; /* retransmission */
-	if (delta > 0) {
-		st->state = ST_DONE;
-		emit(skb, &p, 0, F_LAST | F_GAP | base_flags);
+	if (!flow_enter(st))
 		return 1;
-	}
-	st->next_seq = p.seq + p.len;
-
-	__u32 copy_len = p.len, flags = 0;
-	__u32 cap = proto == ST_TLS ? TLS_CAP : SSH_CAP;
-
-	if (proto == ST_TLS) {
-		/* Walk record headers; stop at the first non-handshake record. */
-		__u32 pos = st->rec_remaining;
-		__u8 tmp[4] = {};
-
-		if (st->hdr_have) {
-			/* Finish a header that started in the previous packet. Its
-			 * type byte was already checked. */
-			__u32 have = st->hdr_have, need = 5 - have;
-			__u32 n = need;
-			n -= 1;
-			barrier_var(n);
-			n &= 3;
-			n += 1;
-			if (have > 4 || p.len < need ||
-			    bpf_skb_load_bytes(skb, p.off, tmp, n) < 0) {
-				copy_len = 0;
-				flags = F_LAST | F_SPLIT;
-			} else {
-				/* Branch-free: bytes past the header land in the
-				 * unused tail of hdr[]. */
-				st->hdr[(have + 0) & 7] = tmp[0];
-				st->hdr[(have + 1) & 7] = tmp[1];
-				st->hdr[(have + 2) & 7] = tmp[2];
-				st->hdr[(have + 3) & 7] = tmp[3];
-				if (st->hdr[1] != 3) {
-					copy_len = 0;
-					flags = F_LAST;
-				}
-				pos = need + ((__u32)st->hdr[3] << 8 | st->hdr[4]);
-			}
-			st->hdr_have = 0;
-		}
-		for (int i = 0; i < MAX_RECORDS && !flags; i++) {
-			__u8 r[5];
-			if (pos >= p.len)
-				break;
-			if (pos + 5 > p.len) {
-				/* Header straddles packets: check what we can see
-				 * and carry the rest over. */
-				__u32 k = p.len - pos, n = k;
-				n -= 1;
-				barrier_var(n);
-				n &= 3;
-				n += 1;
-				if (bpf_skb_load_bytes(skb, p.off + pos, tmp, n) < 0 ||
-				    tmp[0] != 22) {
-					copy_len = pos;
-					flags = F_LAST;
-					break;
-				}
-				__builtin_memcpy(st->hdr, tmp, 4);
-				st->hdr_have = k;
-				pos = p.len;
-				break;
-			}
-			if (bpf_skb_load_bytes(skb, p.off + pos, r, sizeof(r)) < 0 ||
-			    r[0] != 22 || r[1] != 3) {
-				copy_len = pos;
-				flags = F_LAST;
-				break;
-			}
-			pos += 5 + ((__u32)r[3] << 8 | r[4]);
-		}
-		if (!flags) {
-			if (pos >= p.len) {
-				st->rec_remaining = pos - p.len;
-			} else {
-				/* More records than we are willing to walk. */
-				copy_len = pos;
-				flags = F_LAST | F_CAPPED;
-			}
-		}
-	}
-	if (st->captured + copy_len >= cap) {
-		copy_len = cap - st->captured;
-		flags = F_LAST | F_CAPPED;
-	}
-	if (copy_len > MAX_CHUNKS * MAX_DATA) {
-		copy_len = MAX_CHUNKS * MAX_DATA;
-		flags = F_LAST | F_CAPPED;
-	}
-	st->captured += copy_len;
-	if (flags & F_LAST)
-		st->state = ST_DONE;
-	if (copy_len || flags)
-		emit(skb, &p, copy_len, flags | base_flags);
+	handle_flow(skb, &p, st);
+	flow_leave(st);
 	return 1;
 }
 

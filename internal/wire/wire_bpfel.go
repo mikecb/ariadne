@@ -61,6 +61,7 @@ type wireFlowState struct {
 	Hdr          [8]uint8
 	WatchLeft    uint32
 	Upgraded     uint32
+	Busy         uint32
 }
 
 type wireOwner struct {
