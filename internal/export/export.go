@@ -262,7 +262,11 @@ func Table(w io.Writer, r Report) error {
 		}
 	}
 
-	fmt.Fprintln(w, "\nCRYPTO LIBRARIES LOADED (calls inside them are not observed)")
+	if r.ProbesOn || len(r.LibraryOps) > 0 {
+		fmt.Fprintln(w, "\nCRYPTO LIBRARIES LOADED (calls inside them are under LIBRARY OPERATIONS, for probed workloads)")
+	} else {
+		fmt.Fprintln(w, "\nCRYPTO LIBRARIES LOADED (calls inside them are not observed)")
+	}
 	if len(r.Libraries) == 0 {
 		fmt.Fprintln(w, "None found.")
 	} else {

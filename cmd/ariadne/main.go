@@ -15,9 +15,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,13 +62,62 @@ Run "ariadne run -h" for flags. Capturing needs root (or CAP_BPF, CAP_PERFMON
 and CAP_NET_ADMIN) and a cgroup v2 mount.
 `
 
-// Things no current source can see, stated on every report so the inventory
-// is not mistaken for complete.
+// Things no source can see, stated on every report so the inventory is not
+// mistaken for complete.
 var coverageGaps = []string{
-	"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake (the libraries loaded are listed above)",
 	"TLS 1.3 certificate and signature algorithms (encrypted on the wire)",
 	"connections established before the capture started, and TLS that begins later in a connection than --tls-upgrade-packets looks",
 	"IKEv2 authentication methods (encrypted), WireGuard pre-shared keys, fscrypt, and plain (non-LUKS) dm-crypt ciphers",
+}
+
+// sourceGaps lists what a capture could not see, given which sources it had
+// on: has reports whether a source (as named in inventory.Meta.Sources) was
+// on throughout, and whether it was on for part of the capture only (some
+// runs or hosts of a stored capture). interval is the poll interval when it
+// is known.
+func sourceGaps(has func(source string) (all, some bool), interval string) []string {
+	poll := "poll interval"
+	if interval != "" {
+		poll = interval + " " + poll
+	}
+	var gaps []string
+	// off adds what is missed without a source, on what is missed even with it.
+	off := func(source, gap string) {
+		if all, some := has(source); some {
+			gaps = append(gaps, "in the runs or on the hosts without it: "+gap)
+		} else if !all {
+			gaps = append(gaps, gap)
+		}
+	}
+	on := func(source, gap string) {
+		if all, some := has(source); all || some {
+			gaps = append(gaps, gap)
+		}
+	}
+	kernel, kernelSome := has("kernel")
+	if kernel || kernelSome {
+		off("kernel-events", "kernel transforms that live for less than the "+poll+", and which process uses a kernel algorithm")
+	}
+	on("java", "in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8")
+	off("java", "which algorithms JVMs use outside handshakes (off by default; enable per workload with --java)")
+	on("openssl-probes", "OpenSSL, Go, Rust, BoringSSL, GnuTLS, NSS, libgcrypt, libsodium, Mbed TLS and wolfSSL operations in processes that started and exited within one "+poll+"; GnuTLS's GOST algorithms; in NSS, the curve of a signing key; in libgcrypt, the curve of a key that does not name it first; in wolfSSL, the parameter set of an ML-DSA call with a context; Rust programs and programs with BoringSSL linked in that are stripped; Rust programs that use other crypto crates; in pure-Rust crates, operations the compiler inlined, and curves in programs built with the older symbol mangling; in Go programs, the mode of an AES key, x/crypto's ChaCha20-Poly1305 outside crypto/tls, and single DES where it was inlined; RustCrypto's block ciphers other than AES and DES, and its CFB8 and PCBC modes; GnuTLS's own AES code (used where the CPU has AES instructions), and Mbed TLS's PSA interface, how often a digest or a per-record cipher setup runs (seen only in sampling windows), and in OpenSSL, TLS record keys outside those windows; key sizes; in Go programs, how long operations take, and operations the compiler inlined")
+	on("openssl-probes", "calls inside userspace crypto libraries in processes that carry no probes, and inside libraries the probes do not know")
+	// Without the probes, a library's calls are only seen in a recorded JVM.
+	calls := "calls inside userspace crypto libraries"
+	if all, some := has("java"); all || some {
+		calls += ", other than in the recorded JVMs"
+	}
+	calls += ", including all crypto that is not a TLS or SSH handshake"
+	if all, some := has("libraries"); all || some {
+		calls += " (the libraries loaded are listed above)"
+	}
+	off("openssl-probes", calls)
+	off("libraries", "which crypto libraries processes have loaded (disabled with --libraries=false)")
+	if kernel || kernelSome {
+		off("ipsec", "IPsec security associations (off by default; enable with --ipsec)")
+	}
+	off("kernel", "kernel crypto (disabled with --kernel=false)")
+	return append(gaps, coverageGaps...)
 }
 
 func main() {
@@ -388,7 +439,7 @@ func cmdRun(args []string) error {
 	symProbes := fs.Bool("symmetric-probes", true, "where probes are on, also probe the setup of symmetric ciphers and digests (OpenSSL, BoringSSL, Nettle, libgcrypt, NSS, Mbed TLS, wolfSSL, libsodium, Go programs, aws-lc-rs, ring and RustCrypto)")
 	sampleEvery := fs.Duration("probe-sample-every", 10*time.Minute, "least time between sampling windows in a process, in which digest setup and per-record cipher setup are probed; 0 for none")
 	budget := fs.Float64("probe-budget", 0.5, "remove OpenSSL probes from a process once they cost more than this percentage of one CPU")
-	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off)")
+	metricsAddr := fs.String("metrics-addr", "", "serve Prometheus metrics on this address, e.g. 127.0.0.1:9477 (default: off); they name workloads and their algorithms and are served without authentication, so bind an address only the scraper can reach")
 	kubernetes := fs.String("kubernetes", "auto", "name Kubernetes pods' workloads by namespace, controller and container: auto (when running in a pod), on, or off")
 	otlpURL := fs.String("otlp", "", "also send records as OpenTelemetry logs over OTLP/HTTP (JSON) to this URL: an \"ariadne aggregate\" or an OpenTelemetry Collector, e.g. http://aggregator:4318 (default: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT if set; OTEL_EXPORTER_OTLP_HEADERS is honoured)")
 	otlpToken := fs.String("otlp-token-file", "", "with --otlp, send the token in this file as a bearer token; it is reread for each request")
@@ -538,6 +589,10 @@ func cmdRun(args []string) error {
 	// OpenSSL probes are on by default where they are cheap. "auto" measures
 	// what a probe hit costs here before deciding; naming workloads, or
 	// "all", is an explicit request and is honoured whatever the cost.
+	// How many processes carry probes and how many JVMs a recording, as of
+	// the last poll: the managers belong to the poller, so a scrape reads
+	// these and never waits on one.
+	var probedN, recordedN atomic.Int64
 	var probes *ossl.Manager
 	if probeMode != "none" {
 		sel := selectors
@@ -582,12 +637,7 @@ func cmdRun(args []string) error {
 		hitCost := reg.Gauge("ariadne_probe_hit_cost_seconds", "Measured cost of one uprobe hit on this host.")
 		probed := reg.Gauge("ariadne_probed_processes", "Processes currently carrying library probes.")
 		hitCost.Set(probes.HitCost.Seconds())
-		reg.OnScrape(func() {
-			col.mu.Lock() // Poll runs under the same lock
-			n := probes.Probed()
-			col.mu.Unlock()
-			probed.Set(float64(n))
-		})
+		reg.OnScrape(func() { probed.Set(float64(probedN.Load())) })
 	}
 
 	// Java is only ever asked for: recording means signalling the JVM and
@@ -609,20 +659,11 @@ func cmdRun(args []string) error {
 		}})
 		// The last poll stops the recordings; this is for the ways out
 		// that do not reach it. Stopping twice does nothing.
-		defer func() {
-			col.mu.Lock()
-			java.Close(time.Now())
-			col.mu.Unlock()
-		}()
+		defer func() { java.Close(time.Now()) }()
 		col.probes = true
 		fmt.Fprintln(os.Stderr, "ariadne: Java flight recordings on for the selected workloads")
 		recorded := reg.Gauge("ariadne_recorded_jvms", "JVMs currently carrying Ariadne's flight recording.")
-		reg.OnScrape(func() {
-			col.mu.Lock()
-			n := java.Recorded()
-			col.mu.Unlock()
-			recorded.Set(float64(n))
-		})
+		reg.OnScrape(func() { recorded.Set(float64(recordedN.Load())) })
 	}
 
 	// The capture description comes last in setup, once it is known which
@@ -639,7 +680,7 @@ func cmdRun(args []string) error {
 		if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 			meta.Kernel = strings.TrimSpace(string(b))
 		}
-		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": *kernel && *kernelEvents,
+		for name, on := range map[string]bool{"kernel": *kernel, "ipsec": *kernel && *ipsec, "kernel-events": events != nil,
 			"libraries": *libs, "openssl-probes": probes != nil, "java": java != nil} {
 			if on {
 				meta.Sources = append(meta.Sources, name)
@@ -666,6 +707,10 @@ func cmdRun(args []string) error {
 		go srv.Serve(ln)
 		defer srv.Close()
 		fmt.Fprintf(os.Stderr, "ariadne: metrics on http://%s/metrics\n", ln.Addr())
+		if tcp, ok := ln.Addr().(*net.TCPAddr); ok && !tcp.IP.IsLoopback() {
+			// Nothing here asks who is reading.
+			fmt.Fprintln(os.Stderr, "ariadne: the metrics name this host's workloads and the algorithms they use, and are served to anyone who can reach that address; limit who can (a firewall, a NetworkPolicy), or use a loopback address")
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -714,17 +759,20 @@ func cmdRun(args []string) error {
 		if *libs {
 			col.libraries(scanner.Scan(now), true)
 		}
+		// Neither of these holds the collector's lock while it works: a probe
+		// poll sleeps through its sampling windows, and a Java poll waits on
+		// each JVM, which can be slow or wedged. Handshakes are recorded
+		// under that lock, and would back up in the kernel's buffer and be
+		// dropped. The lock is only taken to merge what a poll returns.
 		if probes != nil {
-			col.mu.Lock()
 			ops, notices := probes.Poll(now)
-			col.mu.Unlock()
+			probedN.Store(int64(probes.Probed()))
 			for _, n := range notices {
 				col.notice("%s", n)
 			}
 			col.libraryOps(ops)
 		}
 		if java != nil {
-			col.mu.Lock()
 			var ops []inventory.LibraryOp
 			var notices []string
 			if ctx.Err() != nil {
@@ -733,7 +781,7 @@ func cmdRun(args []string) error {
 			} else {
 				ops, notices = java.Poll(now)
 			}
-			col.mu.Unlock()
+			recordedN.Store(int64(java.Recorded()))
 			for _, n := range notices {
 				col.notice("%s", n)
 			}
@@ -759,10 +807,14 @@ func cmdRun(args []string) error {
 
 	start := time.Now()
 	fmt.Fprintf(os.Stderr, "ariadne: capturing TLS, QUIC, SSH and IKE handshakes (cgroup %s)\n", src.Cgroup)
-	if err := src.Run(ctx, col.handshake); err != nil {
-		return err
+	err = src.Run(ctx, col.handshake)
+	if err != nil {
+		stop() // the poller's last round, which also ends the Java recordings
 	}
 	<-pollDone
+	if err != nil {
+		return err
+	}
 	if col.writeErr != nil {
 		return fmt.Errorf("write capture: %w", col.writeErr)
 	}
@@ -770,24 +822,9 @@ func cmdRun(args []string) error {
 		if st, err := src.Stats(); err == nil && st.Drops > 0 {
 			col.notice("%d kernel events were dropped (ring buffer full); some handshakes are missing or partial", st.Drops)
 		}
-		gaps := coverageGaps
-		if !*kernel {
-			gaps = append([]string{"kernel crypto (disabled with --kernel=false)"}, gaps...)
-		}
-		if *kernel && !*ipsec {
-			gaps = append([]string{"IPsec security associations (off by default; enable with --ipsec)"}, gaps...)
-		}
-		if probes != nil {
-			gaps = append([]string{fmt.Sprintf("OpenSSL, Go, Rust, BoringSSL, GnuTLS, NSS, libgcrypt, libsodium, Mbed TLS and wolfSSL operations in processes that started and exited within one %s poll interval; GnuTLS's GOST algorithms; in NSS, the curve of a signing key; in libgcrypt, the curve of a key that does not name it first; in wolfSSL, the parameter set of an ML-DSA call with a context; Rust programs and programs with BoringSSL linked in that are stripped; Rust programs that use other crypto crates; in pure-Rust crates, operations the compiler inlined, and curves in programs built with the older symbol mangling; in Go programs, the mode of an AES key, x/crypto's ChaCha20-Poly1305 outside crypto/tls, and single DES where it was inlined; RustCrypto's block ciphers other than AES and DES, and its CFB8 and PCBC modes; GnuTLS's own AES code (used where the CPU has AES instructions), and Mbed TLS's PSA interface, how often a digest or a per-record cipher setup runs (seen only in sampling windows), and in OpenSSL, TLS record keys outside those windows; key sizes; in Go programs, how long operations take, and operations the compiler inlined", *interval)}, gaps...)
-		}
-		if java != nil {
-			gaps = append([]string{"in JVMs: how often an algorithm is used (the count is how often it was asked for, and an object asked for once can be used many times), key sizes and curves, anything a JVM did before its recording started or after its last collection, and JDK 8"}, gaps...)
-		} else {
-			gaps = append([]string{"which algorithms JVMs use outside handshakes (off by default; enable per workload with --java)"}, gaps...)
-		}
-		if *kernel && events == nil {
-			gaps = append([]string{fmt.Sprintf("kernel transforms that live for less than the %s poll interval, and which process uses a kernel algorithm", *interval)}, gaps...)
-		}
+		gaps := sourceGaps(func(source string) (bool, bool) {
+			return slices.Contains(col.meta.Sources, source), false
+		}, interval.String())
 		window := fmt.Sprintf("%s starting %s", time.Since(start).Round(time.Second), start.Format(time.RFC3339))
 		if err := export.Table(table, col.report(window, gaps)); err != nil {
 			return err
@@ -838,6 +875,10 @@ func loadCapture(path string, since time.Time) (*capture, error) {
 	// are rewritten as they grow: keep the largest per run, then add runs.
 	opsByRun := map[string]map[string]inventory.LibraryOp{}
 	skipped := 0
+	// Which sources the capture had on, counted over its descriptions: a
+	// store holds many runs, and a fleet store many hosts, and they need
+	// not have had the same ones.
+	metas, sources := 0, map[string]int{}
 	for _, s := range streams {
 		// Each stream is one agent's records in order: a meta record says
 		// which host and run the records after it belong to. That, and not
@@ -852,6 +893,10 @@ func loadCapture(path string, since time.Time) (*capture, error) {
 				Meta: func(m inventory.Meta) {
 					if m.Host == "" {
 						m.Host = s.Name
+					}
+					metas++
+					for _, source := range m.Sources {
+						sources[source]++
 					}
 					c.meta, run, host = m, m.Run, m.Host
 					if prev, ok := c.hosts[host]; !ok || !m.Time.Before(prev.Time) {
@@ -920,7 +965,19 @@ func loadCapture(path string, since time.Time) (*capture, error) {
 	if !first.IsZero() {
 		c.window = fmt.Sprintf("%s to %s", first.Format(time.RFC3339), last.Format(time.RFC3339))
 	}
-	c.gaps = coverageGaps
+	if sources["openssl-probes"] > 0 || sources["java"] > 0 {
+		c.col.probes = true // on, even if nothing was recorded
+	}
+	if metas == 0 {
+		// A capture that does not say what was on: an absence in it means
+		// nothing, so nothing is said to have been off.
+		c.gaps = append([]string{"calls inside userspace crypto libraries, including all crypto that is not a TLS or SSH handshake, unless listed above"}, coverageGaps...)
+	} else {
+		c.gaps = sourceGaps(func(source string) (all, some bool) {
+			n := sources[source]
+			return n == metas, n > 0 && n < metas
+		}, "")
+	}
 	if len(opsByRun) > 0 && !since.IsZero() {
 		c.gaps = append([]string{"library operation counts are totals since each agent start, not just since the requested time"}, c.gaps...)
 	}
