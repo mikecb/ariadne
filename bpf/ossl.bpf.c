@@ -188,8 +188,13 @@ struct {
 	__type(value, struct call);
 } calls SEC(".maps");
 
+/* Each CPU keeps its own counts and histogram, which the loader adds up at
+ * each poll: threads of one process doing the same operation on different
+ * cores would otherwise pass one entry's cache lines between them. The
+ * loader lowers max_entries on machines with many CPUs, so that the map's
+ * memory, which is per CPU and allocated up front, stays bounded. */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 8192);
 	__type(key, struct agg_key);
 	__type(value, struct agg_val);
@@ -213,9 +218,7 @@ struct {
 /* Probe hits per process, nested calls included: what the budget is charged.
  * Every hit of every thread of a process lands here, so each CPU counts for
  * itself and the loader adds them up: one shared counter would be passed
- * from core to core on every hit. (The aggregates below are shared: one is
- * written once per operation, not per hit, and a copy for each CPU of 8192
- * histograms would be a few megabytes per core.) */
+ * from core to core on every hit. */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 4096);

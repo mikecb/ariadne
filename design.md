@@ -217,9 +217,13 @@ fields; it would be for key sizes, which are not reported.
   process, it is not re-probed, and the report says so. The count is kept
   per CPU and added up at each poll: every hit of every thread of a process
   increments it, and one shared counter would move between cores on each.
-  The per-algorithm aggregates stay shared. One is written once per
-  outermost operation, and a per-CPU copy of each would cost its 280 bytes
-  times 8192 entries times the number of CPUs, about 290 MB on 128 cores.
+  The per-algorithm aggregates are per CPU too, so that threads doing the
+  same operation on different cores do not share an entry's cache lines.
+  A per-CPU map's memory is its entries times the number of CPUs, allocated
+  up front (280 bytes times 8192 entries is 2.3 MB a core), so the loader
+  lowers the entry count where that would pass 64 MB, above 28 CPUs: 1872
+  entries on 128. Past the count the least recently used are dropped, and
+  the report says when the count was lowered.
 - Each record carries an estimate of the probe time inside the measurement:
   one hit's worth, plus two for every nested probed call. On the development
   VM that is ~30 µs for a signature and ~270 µs for a hybrid encapsulation,

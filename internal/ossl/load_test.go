@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
 )
 
 func openFiles() int {
@@ -74,5 +76,30 @@ func TestManyProcesses(t *testing.T) {
 	}
 	if after := openFiles(); after > before {
 		t.Errorf("%d file descriptors left open", after-before)
+	}
+}
+
+// TestAggEntries checks that the aggregates map is made smaller on machines
+// with many CPUs, where its per-CPU values would otherwise take too much.
+func TestAggEntries(t *testing.T) {
+	for _, c := range []struct {
+		cpus, want int
+		capped     bool
+	}{{1, 8192, false}, {28, 8192, false}, {32, 7489, true}, {128, 1872, true}, {4096, 256, true}} {
+		spec, err := loadOssl()
+		if err != nil {
+			t.Fatal(err)
+		}
+		aggs := spec.Maps["aggs"]
+		if aggs == nil || aggs.Type != ebpf.LRUCPUHash || aggs.ValueSize != 280 {
+			t.Fatalf("aggs map: %+v", aggs)
+		}
+		got, capped := aggEntries(aggs, c.cpus)
+		if got != c.want || capped != c.capped || int(aggs.MaxEntries) != got {
+			t.Errorf("%d CPUs: %d entries (capped %v), want %d (%v)", c.cpus, got, capped, c.want, c.capped)
+		}
+		if mem := uint64(got) * uint64(c.cpus) * 280; c.capped && got > 256 && mem > aggsMemory {
+			t.Errorf("%d CPUs: %d bytes", c.cpus, mem)
+		}
 	}
 }

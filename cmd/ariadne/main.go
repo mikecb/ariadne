@@ -630,6 +630,9 @@ func cmdRun(args []string) error {
 		if !probes.LayoutsChecked {
 			col.notice("OpenSSL probe results on this architecture: the struct layouts the probes rely on have only been checked on amd64 and arm64")
 		}
+		if probes.AggEntriesCapped {
+			col.notice("library operations beyond %d at once (an operation with an algorithm, in a process): with this many CPUs the table of them is kept that small to bound its memory, and the least recently seen are dropped", probes.AggEntries)
+		}
 		if !probes.Calibrated {
 			col.notice("the cost of a probe hit could not be measured here (%v); the probe budget assumes %s per hit", probes.CalibrationErr, probes.HitCost)
 		}
