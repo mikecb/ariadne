@@ -138,6 +138,12 @@ them whatever the cost.
 Probes are attached to each process individually, so cost is confined to
 probed processes and the budget can remove them from one process without
 affecting others. At most `--probe-max-processes` (256) are probed at once.
+Each kind of target has its own entry program (OpenSSL's EVP functions, Go
+functions, functions known by name, NSS, libgcrypt, symmetric setups), which
+the loader picks from the target's cookie, and they share one return
+program: a hit runs only its library's argument handling, and the verifier,
+which on 5.x kernels has less room, checks six small programs and not one
+that holds every library's.
 On Linux 6.6 and later a process takes two multi-uprobe links, entry and
 return, each covering all thirteen functions. Earlier kernels need a perf
 event and a link per function and direction, 52 file descriptors a process,
@@ -208,7 +214,12 @@ fields; it would be for key sizes, which are not reported.
   the agent itself (27–38 µs on the development VM).
 - Each process's probe hits are counted. If hits x cost exceeds the budget
   (`--probe-budget`, default 0.5% of one CPU), probes are removed from that
-  process, it is not re-probed, and the report says so.
+  process, it is not re-probed, and the report says so. The count is kept
+  per CPU and added up at each poll: every hit of every thread of a process
+  increments it, and one shared counter would move between cores on each.
+  The per-algorithm aggregates stay shared. One is written once per
+  outermost operation, and a per-CPU copy of each would cost its 280 bytes
+  times 8192 entries times the number of CPUs, about 290 MB on 128 cores.
 - Each record carries an estimate of the probe time inside the measurement:
   one hit's worth, plus two for every nested probed call. On the development
   VM that is ~30 µs for a signature and ~270 µs for a hybrid encapsulation,
@@ -236,6 +247,13 @@ binaries that §5.1 cannot see.
   16 KB per direction. For SSH it copies the first 3 KB per direction (banner
   and KEXINIT; anything after is public key-exchange data or ciphertext and is
   discarded in userspace). A missed segment ends capture for that direction.
+  A retransmission that repeats bytes already seen and goes on past them is
+  followed from its first new byte. Two segments of one flow can reach the
+  hook on different CPUs at once (incoming segments pass it before the
+  socket is locked), so a program claims a flow's state with an atomic
+  counter before touching it; one that finds it claimed leaves its packet
+  alone, which at worst ends that direction as a missed segment, where
+  unsynchronised it could misplace a record boundary.
 - **Attribution**, by one of two methods chosen at startup:
   - *Direct* (kernel about 6.10 and later): the capture program asks which
     task is running when the first handshake bytes leave the socket.
@@ -1031,7 +1049,9 @@ ariadne verify --policy pqc-readiness --fail-on high \
 - `ariadne verify FILE` — policy evaluation (§8).
 - `ariadne aggregate` — receive many agents' records (below); `report` and
   `verify` read the fleet store it writes, or one host's directory in it.
-- Prometheus endpoint (`--metrics-addr`, off by default):
+- Prometheus endpoint (`--metrics-addr`, off by default, unauthenticated:
+  bind it where only the scraper reaches; the Kubernetes manifest limits it
+  with a NetworkPolicy):
   `ariadne_handshakes_total`, `ariadne_tls_hello_latency_seconds`,
   `ariadne_tls_client_hello_bytes`, `ariadne_kernel_crypto_users`,
   `ariadne_crypto_library_processes`, `ariadne_library_ops_total`, and
@@ -1111,7 +1131,11 @@ component per host and a fleet component listing the hosts.
 
 **`ariadne doctor`** reports whether capture works, whether kernel events
 and OpenSSL probes are available, what a probe hit costs on this host, and
-which libcrypto builds the probes recognise.
+which libcrypto builds the probes recognise. It checks each capability the
+service is granted: the four capture cannot do without, `CAP_DAC_READ_SEARCH`
+(without it other users' processes cannot be read, a warning), and, on
+kernels before 5.11 where the locked-memory limit is not already unlimited,
+`CAP_SYS_RESOURCE`.
 
 Not built: a single overridable algorithm registry (classification lives
 with each source, plus a table in the CBOM exporter).
@@ -1149,6 +1173,12 @@ with each source, plus a table in the CBOM exporter).
 - **Sampling windows** (§5.11) run inside the poll, up to a second each,
   with their own cost cap and schedule.
 - Maps are bounded (LRU); all BPF programs are detached on exit.
+- The poll of the probes and of the JVMs runs outside the collector's lock,
+  which the handshake path takes: a sampling window sleeps for up to a
+  second and a JVM can take as long as it likes to answer, and neither may
+  hold up the reader of the kernel's ring buffer. The lock is taken only to
+  merge what a poll returned, and a metrics scrape reads counts the poller
+  left behind.
 
 ## 11. Platform, build and packaging
 

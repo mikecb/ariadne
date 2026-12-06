@@ -163,9 +163,8 @@ func TestSymProbes(t *testing.T) {
 	if len(notices) != 0 {
 		t.Errorf("notices: %v", notices)
 	}
-	var sampledHits, hits uint64
-	m.objs.SampledHits.Lookup(uint32(cmd.Process.Pid), &sampledHits)
-	m.objs.Hits.Lookup(uint32(cmd.Process.Pid), &hits)
+	sampledHits, _ := hitCount(m.objs.SampledHits, cmd.Process.Pid)
+	hits, _ := hitCount(m.objs.Hits, cmd.Process.Pid)
 	t.Logf("window of %v: %d sampled probe hits, at %v each; %d other probe hits", time.Since(start), sampledHits, m.HitCost, hits)
 	if sampledHits == 0 {
 		t.Error("no window was opened")

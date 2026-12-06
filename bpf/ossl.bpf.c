@@ -28,7 +28,12 @@
 #define HIST_SLOTS 32
 #define STALE_NS (10ULL * 1000 * 1000 * 1000)
 
-/* Attach cookie, built by the loader:
+/* Each kind of target (a flavor) has its own entry program, which the loader
+ * picks by the flavor in the cookie: a hit runs, and the verifier checks,
+ * only the code for that library's calling convention. One return program
+ * serves them all.
+ *
+ * Attach cookie, built by the loader:
  *   bits  0-7   operation
  *   bits  8-15  argument kind: 0 = EVP_PKEY_CTX*, 1 = EVP_MD_CTX*
  *   bits 16-23  flavor: 1 = OpenSSL 1.1 layout, 3 and 4 = OpenSSL 3 and 4 layouts
@@ -205,9 +210,14 @@ struct {
 	__type(value, __u32);
 } groups SEC(".maps");
 
-/* Probe hits per process, nested calls included: what the budget is charged. */
+/* Probe hits per process, nested calls included: what the budget is charged.
+ * Every hit of every thread of a process lands here, so each CPU counts for
+ * itself and the loader adds them up: one shared counter would be passed
+ * from core to core on every hit. (The aggregates below are shared: one is
+ * written once per operation, not per hit, and a copy for each CPU of 8192
+ * histograms would be a few megabytes per core.) */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 4096);
 	__type(key, __u32);
 	__type(value, __u64);
@@ -216,7 +226,7 @@ struct {
 /* The same, for the probes only attached in sampling windows (flavor 20,
  * bit 15), which have their own allowance. */
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
 	__uint(max_entries, 4096);
 	__type(key, __u32);
 	__type(value, __u64);
@@ -242,24 +252,59 @@ static __always_inline __u32 is_windowed(__u64 cookie)
 	return (flavor == FLAVOR_SYM || flavor == FLAVOR_GO || flavor == FLAVOR_NAMED) && ((cookie >> 15) & 1);
 }
 
-/* Whether a window probe's hit is to be ignored: its window is not open. */
-static __always_inline int window_shut(__u32 tgid, __u64 cookie)
-{
-	return is_windowed(cookie) && !bpf_map_lookup_elem(&windows_open, &tgid);
-}
-
-static __always_inline void count_hit(__u32 tgid, __u64 cookie)
+/* Charges a hit to its process, and says whether the hit is to be ignored:
+ * it is a window probe's, and the window is not open. */
+static __always_inline int hit(__u32 tgid, __u32 windowed)
 {
 	void *m = &hits;
-	if (is_windowed(cookie))
+	if (windowed)
 		m = &sampled_hits;
 	__u64 *v = bpf_map_lookup_elem(m, &tgid);
-	if (v) {
-		__sync_fetch_and_add(v, 1);
-	} else {
-		__u64 one = 1;
-		bpf_map_update_elem(m, &tgid, &one, BPF_NOEXIST);
+	if (!v) {
+		/* Looked up again whether or not this put it there: another
+		 * CPU may have, at the same moment, and the hit still counts. */
+		__u64 zero = 0;
+		bpf_map_update_elem(m, &tgid, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(m, &tgid);
 	}
+	/* This CPU's own count, but still added atomically: a probe on
+	 * another thread can interrupt this one. */
+	if (v)
+		__sync_fetch_and_add(v, 1);
+	return windowed && !bpf_map_lookup_elem(&windows_open, &tgid);
+}
+
+/* Whether a thread is inside a call that is being followed. */
+static __always_inline int inside(const struct call *c, __u64 now)
+{
+	return c && c->depth > 0 && now - c->start_ns < STALE_NS;
+}
+
+/* A call made inside one being followed is only counted as nested. A call
+ * through a sampling window's probe is noted too: when the window closes,
+ * the loader takes the depth these added back out of the threads still
+ * inside one, whose return will not be seen. */
+static __always_inline int nest(struct call *c, __u64 now, __u32 windowed)
+{
+	if (!inside(c, now))
+		return 0;
+	c->depth += 1;
+	c->wdepth += windowed;
+	c->nested += 1;
+	return 1;
+}
+
+/* Counts a call that is recorded on entry and not timed. */
+static __always_inline void count_call(struct agg_key *k)
+{
+	struct agg_val *v = bpf_map_lookup_elem(&aggs, k);
+	if (!v) {
+		static const struct agg_val zero;
+		bpf_map_update_elem(&aggs, k, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(&aggs, k);
+	}
+	if (v)
+		__sync_fetch_and_add(&v->count, 1);
 }
 
 /* What an NSS function's arguments say about the algorithm; see flavor 18.
@@ -453,49 +498,45 @@ static __always_inline void sym_args(struct call *n, __u64 cookie, struct pt_reg
 	}
 }
 
-static __always_inline int entry(struct pt_regs *ctx)
+/* A Go function: the loader knows the algorithm from which function this
+ * is. The call is counted; there is no return probe. */
+static __always_inline int go_enter(struct pt_regs *ctx)
 {
 	__u64 cookie = bpf_get_attach_cookie(ctx);
-	__u32 op = cookie & 0xff;
-	if (op == OP_CALIBRATE)
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	if (hit(tgid, (cookie >> 15) & 1))
 		return 0;
 
+	struct agg_key k = { .tgid = tgid, .op = cookie & 0xff, .nid = (cookie >> 24) & 0xffff, .flavor = FLAVOR_GO };
+	__u32 arg = (cookie >> 40) & 0xf;
+	if (arg) {
+		__u64 v = go_arg(ctx, arg);
+		if ((cookie >> 44) & 1) {
+			__u8 b = 0;
+			if (v && bpf_probe_read_user(&b, sizeof(b), (void *)(v + ((cookie >> 48) & 0xfff))) == 0)
+				v = b | 0x100;
+			else
+				v = 0;
+		}
+		k.nid |= (__s32)((v & 0x7fff) << 16);
+	}
+	count_call(&k);
+	return 0;
+}
+
+/* A function whose name says what it does; see flavor 17. */
+static __always_inline int named_enter(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
-	count_hit(id >> 32, cookie);
-	if (window_shut(id >> 32, cookie))
+	__u32 windowed = (cookie >> 15) & 1;
+	if (hit(id >> 32, windowed))
 		return 0;
-
-	if (((cookie >> 16) & 0xff) == FLAVOR_GO) {
-		/* A Go function: the loader knows the algorithm from which
-		 * function this is. Count the call; there is no return probe. */
-		struct agg_key k = { .tgid = id >> 32, .op = op, .nid = (cookie >> 24) & 0xffff, .flavor = FLAVOR_GO };
-		__u32 arg = (cookie >> 40) & 0xf;
-		if (arg) {
-			__u64 v = go_arg(ctx, arg);
-			if ((cookie >> 44) & 1) {
-				__u8 b = 0;
-				if (v && bpf_probe_read_user(&b, sizeof(b), (void *)(v + ((cookie >> 48) & 0xfff))) == 0)
-					v = b | 0x100;
-				else
-					v = 0;
-			}
-			k.nid |= (__s32)((v & 0x7fff) << 16);
-		}
-		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
-		if (!v) {
-			static const struct agg_val zero;
-			bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
-			v = bpf_map_lookup_elem(&aggs, &k);
-		}
-		if (v)
-			__sync_fetch_and_add(&v->count, 1);
-		return 0;
-	}
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
-	if (((cookie >> 16) & 0xff) == FLAVOR_NAMED && ((cookie >> 42) & 1)) {
-		if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+	if ((cookie >> 42) & 1) {
+		if (inside(c, now)) {
 			if (!c->mark)
 				c->mark = (cookie >> 24) & 0x7fff;
 			/* One hit inside the timed call, charged as a nested
@@ -504,120 +545,155 @@ static __always_inline int entry(struct pt_regs *ctx)
 		}
 		return 0;
 	}
-	if (((cookie >> 16) & 0xff) == FLAVOR_NAMED && ((cookie >> 43) & 1)) {
-		if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
+	if ((cookie >> 43) & 1) {
+		if (inside(c, now)) {
 			c->nested += 1; /* part of the operation being timed */
 			return 0;
 		}
-		struct agg_key k = { .tgid = id >> 32, .op = op, .flavor = FLAVOR_NAMED };
+		struct agg_key k = { .tgid = id >> 32, .op = cookie & 0xff, .flavor = FLAVOR_NAMED };
 		k.nid = ((cookie >> 24) & 0xffff) | (__s32)((cookie >> 48) << 16);
-		struct agg_val *v = bpf_map_lookup_elem(&aggs, &k);
-		if (!v) {
-			static const struct agg_val zero;
-			bpf_map_update_elem(&aggs, &k, &zero, BPF_NOEXIST);
-			v = bpf_map_lookup_elem(&aggs, &k);
-		}
-		if (v)
-			__sync_fetch_and_add(&v->count, 1);
+		count_call(&k);
 		/* Entered, so that what it calls is not counted again (an
 		 * AEAD's mode and key schedule); its return only leaves. */
-		struct call u = { .start_ns = now, .depth = 1, .skip = 1, .wdepth = is_windowed(cookie) };
+		struct call u = { .start_ns = now, .depth = 1, .skip = 1, .wdepth = windowed };
 		bpf_map_update_elem(&calls, &id, &u, BPF_ANY);
 		return 0;
 	}
-	/* A call through a sampling window's probe: when the window closes,
-	 * the loader takes the depth these added back out of the threads
-	 * still inside one, whose return will not be seen. */
-	__u32 windowed = is_windowed(cookie);
-	if (c && c->depth > 0 && now - c->start_ns < STALE_NS) {
-		c->depth += 1;
-		c->wdepth += windowed;
-		c->nested += 1;
+	if (nest(c, now, windowed))
 		return 0;
-	}
 
-	struct call n = { .start_ns = now, .depth = 1, .op = op, .wdepth = windowed };
-	n.flavor = (cookie >> 16) & 0xff;
-	if (n.flavor == FLAVOR_GCRYPT) {
-		gcrypt_args(&n, cookie, ctx);
-		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
-		return 0;
-	}
-	if (n.flavor == FLAVOR_SYM) {
-		sym_args(&n, cookie, ctx, id >> 32);
-		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
-		return 0;
-	}
-	if (n.flavor == FLAVOR_NSS) {
-		nss_args(&n, cookie, ctx);
-		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
-		return 0;
-	}
-	if (n.flavor == FLAVOR_NAMED) {
-		n.nid = (cookie >> 24) & 0xffff;
-		n.mark = cookie >> 48;
-		/* Every argument is copied out first: indexing the registers
-		 * by a value from the cookie is not something the verifier
-		 * accepts. */
-		__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
-				  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
-		__u64 fields[2] = {};
-		__u32 set = 0;
-		if ((cookie >> 44) & 1) {
-			/* EC_POINT_mul(group, r, n, q, m, ctx): the generator
-			 * times a secret is a public key, another point times
-			 * one an agreement (the next target). Both at once is
-			 * neither. */
-			if (args[3] && args[4]) {
-				if (c)
-					c->depth = 0; /* stale, if anything */
-				return 0;
-			}
-			if (args[4])
-				n.nid += 1;
-			fields[0] = args[1];
-		} else {
-			/* The key's curve is its first field (AWS-LC, older
-			 * BoringSSL) or its second, after a reference count
-			 * (BoringSSL in C++). */
-			__u64 key = args[(cookie >> 8) & 7];
-			if ((cookie >> 46) & 1) {
-				set = (__u32)key;
-			} else if ((cookie >> 45) & 1) {
-				__u64 p = key;
-				__u32 ptr = (cookie >> 57) & 0x3f;
-				if (ptr && key) {
-					p = 0;
-					bpf_probe_read_user(&p, sizeof(p), (void *)(key + ptr * 8));
-				}
-				void *at = (void *)(p + ((cookie >> 48) & 0xff));
-				if (p && ((cookie >> 56) & 1)) {
-					__u8 b = 0;
-					bpf_probe_read_user(&b, sizeof(b), at);
-					set = b;
-				} else if (p) {
-					bpf_probe_read_user(&set, sizeof(set), at);
-				}
-			} else if (key) {
-				bpf_probe_read_user(fields, sizeof(fields), (void *)key);
-			}
+	struct call n = { .start_ns = now, .depth = 1, .op = cookie & 0xff, .wdepth = windowed, .flavor = FLAVOR_NAMED };
+	n.nid = (cookie >> 24) & 0xffff;
+	n.mark = cookie >> 48;
+	/* Every argument is copied out first: indexing the registers
+	 * by a value from the cookie is not something the verifier
+	 * accepts. */
+	__u64 args[8] = { 0, PT_REGS_PARM1(ctx), PT_REGS_PARM2(ctx), PT_REGS_PARM3(ctx),
+			  PT_REGS_PARM4(ctx), PT_REGS_PARM5(ctx), PT_REGS_PARM6(ctx), 0 };
+	__u64 fields[2] = {};
+	__u32 set = 0;
+	if ((cookie >> 44) & 1) {
+		/* EC_POINT_mul(group, r, n, q, m, ctx): the generator
+		 * times a secret is a public key, another point times
+		 * one an agreement (the next target). Both at once is
+		 * neither. */
+		if (args[3] && args[4]) {
+			if (c)
+				c->depth = 0; /* stale, if anything */
+			return 0;
 		}
-		if ((cookie >> 45) & 3) {
-			n.mark = (set & 0x7fff) | 0x8000;
-		} else {
+		if (args[4])
+			n.nid += 1;
+		fields[0] = args[1];
+	} else {
+		/* The key's curve is its first field (AWS-LC, older
+		 * BoringSSL) or its second, after a reference count
+		 * (BoringSSL in C++). */
+		__u64 key = args[(cookie >> 8) & 7];
+		if ((cookie >> 46) & 1) {
+			set = (__u32)key;
+		} else if ((cookie >> 45) & 1) {
+			__u64 p = key;
+			__u32 ptr = (cookie >> 57) & 0x3f;
+			if (ptr && key) {
+				p = 0;
+				bpf_probe_read_user(&p, sizeof(p), (void *)(key + ptr * 8));
+			}
+			void *at = (void *)(p + ((cookie >> 48) & 0xff));
+			if (p && ((cookie >> 56) & 1)) {
+				__u8 b = 0;
+				bpf_probe_read_user(&b, sizeof(b), at);
+				set = b;
+			} else if (p) {
+				bpf_probe_read_user(&set, sizeof(set), at);
+			}
+		} else if (key) {
+			bpf_probe_read_user(fields, sizeof(fields), (void *)key);
+		}
+	}
+	if ((cookie >> 45) & 3) {
+		n.mark = (set & 0x7fff) | 0x8000;
+	} else {
 #pragma unroll
-			for (int i = 0; i < 2; i++) {
-				struct group_key gk = { .tgid = id >> 32, .addr = fields[i] };
-				__u32 *mark = fields[i] ? bpf_map_lookup_elem(&groups, &gk) : 0;
-				if (mark) {
-					n.mark = *mark;
-					break;
-				}
+		for (int i = 0; i < 2; i++) {
+			struct group_key gk = { .tgid = id >> 32, .addr = fields[i] };
+			__u32 *mark = fields[i] ? bpf_map_lookup_elem(&groups, &gk) : 0;
+			if (mark) {
+				n.mark = *mark;
+				break;
 			}
 		}
-		bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
-		return 0;
 	}
+	bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+	return 0;
+}
+
+/* What the entry programs of NSS, libgcrypt and the symmetric setups share:
+ * the hit, the nesting, and a call to fill in from the arguments. Returns
+ * whether there is one to fill in. */
+static __always_inline int timed_enter(struct call *n, __u64 id, __u64 cookie, __u32 flavor, __u32 windowed)
+{
+	__u64 now = bpf_ktime_get_ns();
+	if (hit(id >> 32, windowed))
+		return 0;
+	if (nest(bpf_map_lookup_elem(&calls, &id), now, windowed))
+		return 0;
+	n->start_ns = now;
+	n->depth = 1;
+	n->op = cookie & 0xff;
+	n->wdepth = windowed;
+	n->flavor = flavor;
+	return 1;
+}
+
+static __always_inline int nss_enter(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call n = {};
+	if (!timed_enter(&n, id, cookie, FLAVOR_NSS, 0))
+		return 0;
+	nss_args(&n, cookie, ctx);
+	bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+	return 0;
+}
+
+static __always_inline int gcrypt_enter(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call n = {};
+	if (!timed_enter(&n, id, cookie, FLAVOR_GCRYPT, 0))
+		return 0;
+	gcrypt_args(&n, cookie, ctx);
+	bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+	return 0;
+}
+
+static __always_inline int sym_enter(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call n = {};
+	if (!timed_enter(&n, id, cookie, FLAVOR_SYM, (cookie >> 15) & 1))
+		return 0;
+	sym_args(&n, cookie, ctx, id >> 32);
+	bpf_map_update_elem(&calls, &id, &n, BPF_ANY);
+	return 0;
+}
+
+/* An OpenSSL EVP function: flavors 1, 3 and 4. Also the probe the loader
+ * measures the cost of a hit with. */
+static __always_inline int ossl_enter(struct pt_regs *ctx)
+{
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	if ((cookie & 0xff) == OP_CALIBRATE)
+		return 0;
+
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call n = {};
+	if (!timed_enter(&n, id, cookie, (cookie >> 16) & 0xff, 0))
+		return 0;
 	__u32 md_pctx_off = (cookie >> 24) & 0xff;
 	__u32 keytype_off = (cookie >> 32) & 0xff;
 
@@ -654,18 +730,19 @@ static __always_inline int ret(struct pt_regs *ctx)
 	__u64 id = bpf_get_current_pid_tgid();
 	__u64 now = bpf_ktime_get_ns();
 	__u64 cookie = bpf_get_attach_cookie(ctx);
-	count_hit(id >> 32, cookie);
+	__u32 windowed = is_windowed(cookie);
+	hit(id >> 32, windowed); /* counted even with the window shut */
 
 	struct call *c = bpf_map_lookup_elem(&calls, &id);
 	if (!c || c->depth == 0)
 		return 0;
 	/* A window probe's return is only one to follow if its entry was
 	 * seen: that is, one of the calls is through a window probe. */
-	if (is_windowed(cookie) && c->wdepth == 0)
+	if (windowed && c->wdepth == 0)
 		return 0;
 	if (c->depth > 1) {
 		c->depth -= 1;
-		if (is_windowed(cookie) && c->wdepth > 0)
+		if (windowed && c->wdepth > 0)
 			c->wdepth -= 1;
 		return 0;
 	}
@@ -708,31 +785,27 @@ static __always_inline int ret(struct pt_regs *ctx)
 	return 0;
 }
 
-SEC("uprobe")
-int ossl_entry(struct pt_regs *ctx)
-{
-	return entry(ctx);
-}
+/* Each program twice: attached to one function at a time, and, for kernels
+ * with multi-uprobe links (6.6), to every function of its kind in a process
+ * with one link, where the first needs a perf event and a link for each. */
+#define PROGRAMS(name, section, fn)                    \
+	SEC(section)                                   \
+	int name(struct pt_regs *ctx)                  \
+	{                                              \
+		return fn(ctx);                        \
+	}                                              \
+	SEC(section ".multi")                          \
+	int name##_multi(struct pt_regs *ctx)          \
+	{                                              \
+		return fn(ctx);                        \
+	}
 
-SEC("uretprobe")
-int ossl_return(struct pt_regs *ctx)
-{
-	return ret(ctx);
-}
-
-/* The same two programs for kernels with multi-uprobe links (6.6): one link
- * then covers every function in a process, where the programs above need a
- * perf event and a link for each. */
-SEC("uprobe.multi")
-int ossl_entry_multi(struct pt_regs *ctx)
-{
-	return entry(ctx);
-}
-
-SEC("uretprobe.multi")
-int ossl_return_multi(struct pt_regs *ctx)
-{
-	return ret(ctx);
-}
+PROGRAMS(ossl_entry, "uprobe", ossl_enter)
+PROGRAMS(go_entry, "uprobe", go_enter)
+PROGRAMS(named_entry, "uprobe", named_enter)
+PROGRAMS(nss_entry, "uprobe", nss_enter)
+PROGRAMS(gcrypt_entry, "uprobe", gcrypt_enter)
+PROGRAMS(sym_entry, "uprobe", sym_enter)
+PROGRAMS(ossl_return, "uretprobe", ret)
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

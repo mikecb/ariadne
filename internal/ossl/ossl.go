@@ -179,7 +179,11 @@ func raiseFileLimit() int {
 // descriptorsPerProcess is how many open files probing one process costs.
 func (m *Manager) descriptorsPerProcess() int {
 	if m.multi {
-		return 6 // entry and return links, for public-key, symmetric and sampled probes
+		// Entry and return links, for public-key, symmetric and sampled
+		// probes; a set of probes has one entry link for each kind of
+		// target in it, which is one, or two where a library's symmetric
+		// setups are probed in more than one way.
+		return 9
 	}
 	// A perf event and a link, for entry and return.
 	return 4 * (len(targets) + len(osslSym))
@@ -282,20 +286,30 @@ func Open(opts Options) (*Manager, error) {
 		m.multi = false
 		var base struct {
 			osslMaps
-			Entry  *ebpf.Program `ebpf:"ossl_entry"`
+			Ossl   *ebpf.Program `ebpf:"ossl_entry"`
+			Go     *ebpf.Program `ebpf:"go_entry"`
+			Named  *ebpf.Program `ebpf:"named_entry"`
+			NSS    *ebpf.Program `ebpf:"nss_entry"`
+			Gcrypt *ebpf.Program `ebpf:"gcrypt_entry"`
+			Sym    *ebpf.Program `ebpf:"sym_entry"`
 			Return *ebpf.Program `ebpf:"ossl_return"`
 		}
 		spec, serr := loadOssl()
 		if serr == nil {
-			delete(spec.Programs, "ossl_entry_multi")
-			delete(spec.Programs, "ossl_return_multi")
+			for name := range spec.Programs {
+				if strings.HasSuffix(name, "_multi") {
+					delete(spec.Programs, name)
+				}
+			}
 			serr = spec.LoadAndAssign(&base, nil)
 		}
 		if serr != nil {
 			// The probes tell their targets apart by attach cookie, new in 5.15.
 			return nil, kver.Explain(fmt.Errorf("load BPF programs: %w", err), "OpenSSL probes", 5, 15)
 		}
-		m.objs.osslMaps, m.objs.OsslEntry, m.objs.OsslReturn = base.osslMaps, base.Entry, base.Return
+		m.objs.osslMaps = base.osslMaps
+		m.objs.OsslEntry, m.objs.GoEntry, m.objs.NamedEntry, m.objs.NssEntry = base.Ossl, base.Go, base.Named, base.NSS
+		m.objs.GcryptEntry, m.objs.SymEntry, m.objs.OsslReturn = base.Gcrypt, base.Sym, base.Return
 	}
 	if cost, err := m.calibrate(); err == nil {
 		m.HitCost, m.Calibrated = cost, true
@@ -662,27 +676,67 @@ func (m *Manager) probe(pid int, path string, lib library) (links []link.Link, e
 	return append(links, marks...), nil
 }
 
+// entryProgram is the program for a target's entry probe: each kind of
+// target (the flavor in its cookie) has its own. See bpf/ossl.bpf.c.
+func (m *Manager) entryProgram(cookie uint64) *ebpf.Program {
+	o := &m.objs.osslPrograms
+	switch (cookie >> 16) & 0xff {
+	case flavorGo:
+		return pick(m.multi, o.GoEntryMulti, o.GoEntry)
+	case flavorNamed:
+		return pick(m.multi, o.NamedEntryMulti, o.NamedEntry)
+	case flavorNSS:
+		return pick(m.multi, o.NssEntryMulti, o.NssEntry)
+	case flavorGcrypt:
+		return pick(m.multi, o.GcryptEntryMulti, o.GcryptEntry)
+	case flavorSym:
+		return pick(m.multi, o.SymEntryMulti, o.SymEntry)
+	}
+	return pick(m.multi, o.OsslEntryMulti, o.OsslEntry)
+}
+
+func pick(multi bool, a, b *ebpf.Program) *ebpf.Program {
+	if multi {
+		return a
+	}
+	return b
+}
+
 func (m *Manager) probeSet(ex *link.Executable, pid int, symbols []string, offsets, cookies []uint64, returns bool) (links []link.Link, err error) {
 	// Return probes go first, and entry probes after: a call made between
 	// the two would otherwise be entered and never left, and every call
 	// after it on that thread taken for a nested one. A return seen without
 	// its entry is ignored.
 	if m.multi {
-		opts := &link.UprobeMultiOptions{PID: uint32(pid), Addresses: offsets, Cookies: cookies}
 		if returns {
 			// Entry and return must both attach, or nesting depth goes wrong.
-			ret, err := ex.UretprobeMulti(nil, m.objs.OsslReturnMulti, opts)
+			ret, err := ex.UretprobeMulti(nil, m.objs.OsslReturnMulti, &link.UprobeMultiOptions{PID: uint32(pid), Addresses: offsets, Cookies: cookies})
 			if err != nil {
 				return nil, fmt.Errorf("return probes: %w", err)
 			}
 			links = append(links, returnLink{ret})
 		}
-		entry, err := ex.UprobeMulti(nil, m.objs.OsslEntryMulti, opts)
-		if err != nil {
-			closeAll(links)
-			return nil, err
+		// One link for each entry program the set needs: nearly always one.
+		var progs []*ebpf.Program
+		sets := map[*ebpf.Program]*link.UprobeMultiOptions{}
+		for i, off := range offsets {
+			prog := m.entryProgram(cookies[i])
+			opts := sets[prog]
+			if opts == nil {
+				opts = &link.UprobeMultiOptions{PID: uint32(pid)}
+				sets[prog], progs = opts, append(progs, prog)
+			}
+			opts.Addresses, opts.Cookies = append(opts.Addresses, off), append(opts.Cookies, cookies[i])
 		}
-		return append(links, entry), nil
+		for _, prog := range progs {
+			entry, err := ex.UprobeMulti(nil, prog, sets[prog])
+			if err != nil {
+				closeAll(links)
+				return nil, err
+			}
+			links = append(links, entry)
+		}
+		return links, nil
 	}
 	if returns {
 		for i, off := range offsets {
@@ -697,7 +751,7 @@ func (m *Manager) probeSet(ex *link.Executable, pid int, symbols []string, offse
 	}
 	for i, off := range offsets {
 		opts := &link.UprobeOptions{PID: pid, Cookie: cookies[i], Address: off}
-		entry, err := ex.Uprobe(symbols[i], m.objs.OsslEntry, opts)
+		entry, err := ex.Uprobe(symbols[i], m.entryProgram(cookies[i]), opts)
 		if err != nil {
 			closeAll(links)
 			return nil, fmt.Errorf("%s: %w", symbols[i], err)
@@ -886,6 +940,20 @@ func flavorOf(f *elf.File, found func(name string, value uint64)) int {
 	return 0
 }
 
+// hitCount is a process's probe hits so far. The kernel side counts them on
+// whichever CPU a probe fired on; the total is what the budget is charged.
+func hitCount(hits *ebpf.Map, pid int) (uint64, error) {
+	var perCPU []uint64
+	if err := hits.Lookup(uint32(pid), &perCPU); err != nil {
+		return 0, err
+	}
+	var n uint64
+	for _, v := range perCPU {
+		n += v
+	}
+	return n, nil
+}
+
 // enforceBudget removes probes from any process whose probe hits, at the
 // measured cost per hit, exceed the allowed share of a CPU.
 func (m *Manager) enforceBudget(now time.Time) (notices []string) {
@@ -893,8 +961,8 @@ func (m *Manager) enforceBudget(now time.Time) (notices []string) {
 	first := m.lastPoll.IsZero()
 	m.lastPoll = now
 	for pid, p := range m.procs {
-		var n uint64
-		if err := m.objs.Hits.Lookup(uint32(pid), &n); err != nil {
+		n, err := hitCount(m.objs.Hits, pid)
+		if err != nil {
 			continue
 		}
 		prev, seen := m.lastHits[pid]
