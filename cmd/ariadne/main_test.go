@@ -342,3 +342,86 @@ func TestAggregate(t *testing.T) {
 		t.Errorf("node-b meta %+v", m)
 	}
 }
+
+// TestSourceGaps checks that a report's list of what could not be seen
+// follows the sources the capture had on.
+func TestSourceGaps(t *testing.T) {
+	const calls, probeLimits = "calls inside userspace crypto libraries, ", "exited within one"
+	write := func(t *testing.T, metas ...inventory.Meta) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "capture.jsonl")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		out := export.NewJSONL(f)
+		for _, m := range metas {
+			if err := out.Meta(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return path
+	}
+	gaps := func(t *testing.T, path string) string {
+		t.Helper()
+		c, err := loadCapture(path, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(c.gaps, "\n")
+	}
+	now := time.Now()
+	meta := func(run string, sources ...string) inventory.Meta {
+		return inventory.Meta{Time: now, Run: run, Host: "web-1", Sources: sources}
+	}
+
+	t.Run("wire only", func(t *testing.T) {
+		g := gaps(t, write(t, meta("a", "wire")))
+		for _, want := range []string{calls, "kernel crypto (disabled", "--libraries=false", "enable per workload with --java"} {
+			if !strings.Contains(g, want) {
+				t.Errorf("gaps lack %q:\n%s", want, g)
+			}
+		}
+		for _, not := range []string{probeLimits, "in JVMs:", "--ipsec", "the libraries loaded are listed above"} {
+			if strings.Contains(g, not) {
+				t.Errorf("gaps have %q:\n%s", not, g)
+			}
+		}
+	})
+	t.Run("probes and java", func(t *testing.T) {
+		g := gaps(t, write(t, meta("a", "java", "kernel", "libraries", "openssl-probes", "wire")))
+		for _, want := range []string{probeLimits, "in JVMs:", "processes that carry no probes", "--ipsec", "less than the poll interval"} {
+			if !strings.Contains(g, want) {
+				t.Errorf("gaps lack %q:\n%s", want, g)
+			}
+		}
+		for _, not := range []string{calls, "enable per workload with --java", "kernel crypto (disabled", "without it"} {
+			if strings.Contains(g, not) {
+				t.Errorf("gaps have %q:\n%s", not, g)
+			}
+		}
+	})
+	t.Run("java without probes", func(t *testing.T) {
+		g := gaps(t, write(t, meta("a", "java", "libraries", "wire")))
+		if want := "calls inside userspace crypto libraries, other than in the recorded JVMs, including"; !strings.Contains(g, want) {
+			t.Errorf("gaps lack %q:\n%s", want, g)
+		}
+		if !strings.Contains(g, "the libraries loaded are listed above") {
+			t.Errorf("gaps do not point at the library list:\n%s", g)
+		}
+	})
+	t.Run("runs that differ", func(t *testing.T) {
+		g := gaps(t, write(t, meta("a", "kernel", "wire"), meta("b", "kernel", "openssl-probes", "wire")))
+		for _, want := range []string{probeLimits, "in the runs or on the hosts without it: " + calls} {
+			if !strings.Contains(g, want) {
+				t.Errorf("gaps lack %q:\n%s", want, g)
+			}
+		}
+	})
+	t.Run("no description", func(t *testing.T) {
+		if g := gaps(t, write(t)); !strings.Contains(g, calls) || strings.Contains(g, probeLimits) {
+			t.Errorf("gaps of a capture that does not say its sources:\n%s", g)
+		}
+	})
+}

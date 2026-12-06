@@ -102,7 +102,9 @@ bin/ariadne report capture.jsonl                  # summarise a capture
 ```
 
 Remote addresses are hashed by default (`--peers full|hashed|none`).
-`--metrics-addr 127.0.0.1:9477` serves Prometheus metrics.
+`--metrics-addr 127.0.0.1:9477` serves Prometheus metrics. They name the
+host's workloads and the algorithms each uses, and are served to whoever
+can connect, so keep the address to one only the scraper can reach.
 
 ### OpenSSL probes
 
@@ -484,7 +486,9 @@ root for this.
 Requirements: Linux with BTF and cgroup v2. Capture needs `CAP_BPF`,
 `CAP_NET_ADMIN` and `CAP_PERFMON`; attributing connections to other users'
 processes needs `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH`; OpenSSL probes
-also need `CAP_SYS_ADMIN`. Root has all of them.
+also need `CAP_SYS_ADMIN`. Before Linux 5.11, loading the programs also
+needs `CAP_SYS_RESOURCE` unless the locked-memory limit is already
+unlimited. Root has all of them, and `ariadne doctor` says which are missing.
 
 ## Platforms
 
@@ -607,6 +611,11 @@ privileged. Nodes need cgroup v2, and must not themselves be containers:
 on a kind node, which has its own PID namespace, the kernel's process IDs
 name nothing the agent can see, so handshakes have no process and no pod.
 `ariadne doctor` and the agent's start-up warn of this.
+
+The agents serve their metrics on the pod's address, port 9477. The
+manifest's NetworkPolicy lets only pods in the `monitoring` namespace
+connect: change it to wherever your scraper runs, or drop `--metrics-addr`
+if nothing scrapes. It needs a network plugin that enforces policies.
 
 Workloads in pods are named by namespace, controller and container:
 `k8s:shop/deployment/web/nginx`. Every replica of a Deployment shares that

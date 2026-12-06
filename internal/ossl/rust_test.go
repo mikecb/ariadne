@@ -334,8 +334,7 @@ func runProbed(t *testing.T, bin string, args ...string) []inventory.LibraryOp {
 	expect("done")
 	ops, _ := m.Poll(time.Now().Add(time.Second))
 
-	var hits uint64
-	m.objs.Hits.Lookup(uint32(cmd.Process.Pid), &hits)
+	hits, _ := hitCount(m.objs.Hits, cmd.Process.Pid)
 	t.Logf("%d probe hits", hits)
 	return ops
 }

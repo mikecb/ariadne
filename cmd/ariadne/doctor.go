@@ -5,9 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mikecb/ariadne/internal/attribution"
@@ -36,24 +36,16 @@ func cmdDoctor(args []string) bool {
 	line("info", "system", fmt.Sprintf("ariadne %s, Linux %s, %s", version, kernel, runtime.GOARCH))
 
 	// Capabilities: being root is not enough if they have been dropped.
-	need := map[string]int{"CAP_NET_ADMIN": 12, "CAP_SYS_PTRACE": 19, "CAP_PERFMON": 38, "CAP_BPF": 39}
 	var eff uint64
 	for _, l := range strings.Split(readText("/proc/self/status"), "\n") {
 		if v, found := strings.CutPrefix(l, "CapEff:"); found {
 			eff, _ = strconv.ParseUint(strings.TrimSpace(v), 16, 64)
 		}
 	}
-	var missing []string
-	for name, bit := range need {
-		if eff&(1<<bit) == 0 {
-			missing = append(missing, name)
-		}
-	}
-	sort.Strings(missing)
-	if len(missing) == 0 {
-		line("ok", "privileges", "has CAP_BPF, CAP_PERFMON, CAP_NET_ADMIN, CAP_SYS_PTRACE")
-	} else {
-		line("FAIL", "privileges", "missing "+strings.Join(missing, ", ")+"; run as root or grant them")
+	var memlock syscall.Rlimit
+	unlimited := syscall.Getrlimit(rlimitMemlock, &memlock) == nil && memlock.Cur == rlimInfinity
+	for _, c := range capabilityChecks(eff, kernel, unlimited) {
+		line(c.status, "privileges", c.detail)
 	}
 
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err == nil {
@@ -169,6 +161,61 @@ func cmdDoctor(args []string) bool {
 		line("ok", "state directory", state+" is writable")
 	}
 	return ok
+}
+
+// The capabilities by number, as in linux/capability.h.
+const (
+	capDacReadSearch = 2
+	capNetAdmin      = 12
+	capSysPtrace     = 19
+	capSysResource   = 24
+	capPerfmon       = 38
+	capBPF           = 39
+
+	rlimitMemlock = 8 // RLIMIT_MEMLOCK, which package syscall does not name
+	rlimInfinity  = ^uint64(0)
+)
+
+type capCheck struct{ status, detail string }
+
+// capabilityChecks says what the effective capability set eff allows:
+// whether the capture can run at all, and what else will be missing. These
+// are the capabilities the systemd unit and the Kubernetes manifest grant,
+// other than CAP_SYS_ADMIN, which is checked by attaching a probe.
+func capabilityChecks(eff uint64, kernel string, memlockUnlimited bool) (out []capCheck) {
+	has := func(bit int) bool { return eff&(1<<bit) != 0 }
+	var have, missing []string
+	for _, c := range []struct {
+		name string
+		bit  int
+	}{{"CAP_BPF", capBPF}, {"CAP_PERFMON", capPerfmon}, {"CAP_NET_ADMIN", capNetAdmin}, {"CAP_SYS_PTRACE", capSysPtrace}} {
+		if has(c.bit) {
+			have = append(have, c.name)
+		} else {
+			missing = append(missing, c.name)
+		}
+	}
+	if len(missing) == 0 {
+		out = append(out, capCheck{"ok", "has " + strings.Join(have, ", ")})
+	} else {
+		out = append(out, capCheck{"FAIL", "missing " + strings.Join(missing, ", ") + "; run as root or grant them"})
+	}
+	if has(capDacReadSearch) {
+		out = append(out, capCheck{"ok", "has CAP_DAC_READ_SEARCH (other users' processes can be read)"})
+	} else {
+		out = append(out, capCheck{"warn", "missing CAP_DAC_READ_SEARCH; processes of other users cannot be read under /proc, so their connections will lack an executable and a workload, and their libraries will not be listed or probed"})
+	}
+	// Before 5.11 the kernel charges BPF maps to the locked-memory limit,
+	// and lifting that limit takes CAP_SYS_RESOURCE.
+	var major, minor int
+	if n, _ := fmt.Sscanf(kernel, "%d.%d", &major, &minor); n == 2 && (major < 5 || major == 5 && minor < 11) && !memlockUnlimited {
+		if has(capSysResource) {
+			out = append(out, capCheck{"ok", "has CAP_SYS_RESOURCE (this kernel counts BPF maps against the locked-memory limit, which can be lifted)"})
+		} else {
+			out = append(out, capCheck{"warn", "missing CAP_SYS_RESOURCE; Linux before 5.11 counts BPF maps against the locked-memory limit, which is not unlimited here and cannot be lifted, so programs may fail to load (grant it, or raise the limit: ulimit -l unlimited, or LimitMEMLOCK=infinity)"})
+		}
+	}
+	return out
 }
 
 func readText(path string) string {

@@ -356,7 +356,7 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 			break // the rest in the next poll
 		}
 		o := &open{pid: pid, p: p}
-		m.objs.SampledHits.Lookup(uint32(pid), &o.start)
+		o.start, _ = hitCount(m.objs.SampledHits, pid)
 		var err error
 		for _, w := range p.windows {
 			var ex *link.Executable
@@ -384,8 +384,8 @@ func (m *Manager) sample(now time.Time) (notices []string) {
 		return notices
 	}
 	cost := func(o *open) time.Duration {
-		var n uint64
-		if m.objs.SampledHits.Lookup(uint32(o.pid), &n) != nil || n < o.start {
+		n, err := hitCount(m.objs.SampledHits, o.pid)
+		if err != nil || n < o.start {
 			return 0
 		}
 		return time.Duration(n-o.start) * m.HitCost

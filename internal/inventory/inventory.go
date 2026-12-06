@@ -274,7 +274,7 @@ type Meta struct {
 	Host   string `json:"host"`
 	Kernel string `json:"kernel,omitempty"`
 	// Sources lists what was switched on, so a reader knows what an absence
-	// means: wire, kernel, ipsec, libraries, openssl-probes, kernel-events.
+	// means: wire, kernel, ipsec, libraries, openssl-probes, java, kernel-events.
 	Sources []string `json:"sources,omitempty"`
 }
 

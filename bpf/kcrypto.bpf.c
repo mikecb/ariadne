@@ -47,12 +47,15 @@ struct {
 static __always_inline void count(void *map, void *key)
 {
 	__u64 *v = bpf_map_lookup_elem(map, key);
-	if (v) {
-		__sync_fetch_and_add(v, 1);
-	} else {
-		__u64 one = 1;
-		bpf_map_update_elem(map, key, &one, BPF_NOEXIST);
+	if (!v) {
+		/* Looked up again whether or not this put it there: another
+		 * CPU may have, at the same moment, and the call still counts. */
+		__u64 zero = 0;
+		bpf_map_update_elem(map, key, &zero, BPF_NOEXIST);
+		v = bpf_map_lookup_elem(map, key);
 	}
+	if (v)
+		__sync_fetch_and_add(v, 1);
 }
 
 /* crypto_alloc_<kind>(const char *alg_name, ...) */

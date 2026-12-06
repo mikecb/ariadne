@@ -95,6 +95,10 @@ spec:
             # not only this one's.
             - --cgroup=/host/cgroup
             - --state-dir=/var/lib/ariadne
+            # Prometheus metrics, on the pod's address. They name every
+            # workload on the node and the algorithms it uses, and nothing
+            # in the agent restricts who may read them: the NetworkPolicy
+            # below does. Remove this line and the port if nothing scrapes.
             - --metrics-addr=:9477
             - --otlp=http://ariadne-aggregator.ariadne.svc:4318
             - --otlp-token-file=/var/run/secrets/ariadne/token
@@ -159,6 +163,32 @@ spec:
           hostPath:
             path: /var/lib/ariadne
             type: DirectoryOrCreate
+---
+# Who may reach the agents. They serve only /metrics, an inventory of the
+# node's workloads and their cryptography that any pod in the cluster could
+# otherwise read, so it is limited to the namespace the scraper runs in:
+# change "monitoring" to yours. Nothing else connects to an agent, so no
+# other ingress is allowed. This takes a network plugin that enforces
+# NetworkPolicy (most do; flannel on its own does not), and as a rule does
+# not stop connections from the pod's own node.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ariadne-metrics
+  namespace: ariadne
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ariadne
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: metrics
 ---
 # The aggregator: receives every agent's records and keeps them, one store
 # per node. One replica, since the store is one volume.

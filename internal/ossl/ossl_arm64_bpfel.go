@@ -55,16 +55,26 @@ type osslGroupKey struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	osslMapAggs             = "aggs"
-	osslMapCalls            = "calls"
-	osslMapGroups           = "groups"
-	osslMapHits             = "hits"
-	osslMapSampledHits      = "sampled_hits"
-	osslMapWindowsOpen      = "windows_open"
-	osslProgOsslEntry       = "ossl_entry"
-	osslProgOsslEntryMulti  = "ossl_entry_multi"
-	osslProgOsslReturn      = "ossl_return"
-	osslProgOsslReturnMulti = "ossl_return_multi"
+	osslMapAggs              = "aggs"
+	osslMapCalls             = "calls"
+	osslMapGroups            = "groups"
+	osslMapHits              = "hits"
+	osslMapSampledHits       = "sampled_hits"
+	osslMapWindowsOpen       = "windows_open"
+	osslProgGcryptEntry      = "gcrypt_entry"
+	osslProgGcryptEntryMulti = "gcrypt_entry_multi"
+	osslProgGoEntry          = "go_entry"
+	osslProgGoEntryMulti     = "go_entry_multi"
+	osslProgNamedEntry       = "named_entry"
+	osslProgNamedEntryMulti  = "named_entry_multi"
+	osslProgNssEntry         = "nss_entry"
+	osslProgNssEntryMulti    = "nss_entry_multi"
+	osslProgOsslEntry        = "ossl_entry"
+	osslProgOsslEntryMulti   = "ossl_entry_multi"
+	osslProgOsslReturn       = "ossl_return"
+	osslProgOsslReturnMulti  = "ossl_return_multi"
+	osslProgSymEntry         = "sym_entry"
+	osslProgSymEntryMulti    = "sym_entry_multi"
 )
 
 // loadOssl returns the embedded CollectionSpec for ossl.
@@ -109,10 +119,20 @@ type osslSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type osslProgramSpecs struct {
-	OsslEntry       *ebpf.ProgramSpec `ebpf:"ossl_entry"`
-	OsslEntryMulti  *ebpf.ProgramSpec `ebpf:"ossl_entry_multi"`
-	OsslReturn      *ebpf.ProgramSpec `ebpf:"ossl_return"`
-	OsslReturnMulti *ebpf.ProgramSpec `ebpf:"ossl_return_multi"`
+	GcryptEntry      *ebpf.ProgramSpec `ebpf:"gcrypt_entry"`
+	GcryptEntryMulti *ebpf.ProgramSpec `ebpf:"gcrypt_entry_multi"`
+	GoEntry          *ebpf.ProgramSpec `ebpf:"go_entry"`
+	GoEntryMulti     *ebpf.ProgramSpec `ebpf:"go_entry_multi"`
+	NamedEntry       *ebpf.ProgramSpec `ebpf:"named_entry"`
+	NamedEntryMulti  *ebpf.ProgramSpec `ebpf:"named_entry_multi"`
+	NssEntry         *ebpf.ProgramSpec `ebpf:"nss_entry"`
+	NssEntryMulti    *ebpf.ProgramSpec `ebpf:"nss_entry_multi"`
+	OsslEntry        *ebpf.ProgramSpec `ebpf:"ossl_entry"`
+	OsslEntryMulti   *ebpf.ProgramSpec `ebpf:"ossl_entry_multi"`
+	OsslReturn       *ebpf.ProgramSpec `ebpf:"ossl_return"`
+	OsslReturnMulti  *ebpf.ProgramSpec `ebpf:"ossl_return_multi"`
+	SymEntry         *ebpf.ProgramSpec `ebpf:"sym_entry"`
+	SymEntryMulti    *ebpf.ProgramSpec `ebpf:"sym_entry_multi"`
 }
 
 // osslMapSpecs contains maps before they are loaded into the kernel.
@@ -182,18 +202,38 @@ type osslVariables struct {
 //
 // It can be passed to loadOsslObjects or ebpf.CollectionSpec.LoadAndAssign.
 type osslPrograms struct {
-	OsslEntry       *ebpf.Program `ebpf:"ossl_entry"`
-	OsslEntryMulti  *ebpf.Program `ebpf:"ossl_entry_multi"`
-	OsslReturn      *ebpf.Program `ebpf:"ossl_return"`
-	OsslReturnMulti *ebpf.Program `ebpf:"ossl_return_multi"`
+	GcryptEntry      *ebpf.Program `ebpf:"gcrypt_entry"`
+	GcryptEntryMulti *ebpf.Program `ebpf:"gcrypt_entry_multi"`
+	GoEntry          *ebpf.Program `ebpf:"go_entry"`
+	GoEntryMulti     *ebpf.Program `ebpf:"go_entry_multi"`
+	NamedEntry       *ebpf.Program `ebpf:"named_entry"`
+	NamedEntryMulti  *ebpf.Program `ebpf:"named_entry_multi"`
+	NssEntry         *ebpf.Program `ebpf:"nss_entry"`
+	NssEntryMulti    *ebpf.Program `ebpf:"nss_entry_multi"`
+	OsslEntry        *ebpf.Program `ebpf:"ossl_entry"`
+	OsslEntryMulti   *ebpf.Program `ebpf:"ossl_entry_multi"`
+	OsslReturn       *ebpf.Program `ebpf:"ossl_return"`
+	OsslReturnMulti  *ebpf.Program `ebpf:"ossl_return_multi"`
+	SymEntry         *ebpf.Program `ebpf:"sym_entry"`
+	SymEntryMulti    *ebpf.Program `ebpf:"sym_entry_multi"`
 }
 
 func (p *osslPrograms) Close() error {
 	return _OsslClose(
+		p.GcryptEntry,
+		p.GcryptEntryMulti,
+		p.GoEntry,
+		p.GoEntryMulti,
+		p.NamedEntry,
+		p.NamedEntryMulti,
+		p.NssEntry,
+		p.NssEntryMulti,
 		p.OsslEntry,
 		p.OsslEntryMulti,
 		p.OsslReturn,
 		p.OsslReturnMulti,
+		p.SymEntry,
+		p.SymEntryMulti,
 	)
 }
 
