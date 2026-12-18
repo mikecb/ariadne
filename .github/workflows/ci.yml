@@ -72,6 +72,27 @@ jobs:
           "ARIADNE_GO_VERSIONS=go1.20.14 go1.22.12 go1.24.13"
           go test -count=1 ./internal/wire/ ./internal/kcrypto/ ./internal/ossl/ ./internal/jvm/
 
+  bpf-objects:
+    # The compiled BPF programs are committed, so that building needs no
+    # clang. This rebuilds them and fails if they differ from what is
+    # committed: the object that runs in the kernel is the one bpf/*.c
+    # describes. They are built with Ubuntu 24.04's clang 18; if this fails
+    # with no change to bpf/, the runner's clang has moved and the objects
+    # need regenerating with it.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
+      - run: clang --version
+      - run: go generate ./internal/...
+      - name: Committed objects match the source
+        run: git diff --exit-code -- internal
+
   distro-openssl:
     # The OpenSSL probes read private struct fields, so they are run against
     # the OpenSSL each distribution ships, inside its container image.
