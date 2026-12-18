@@ -32,7 +32,7 @@ func (t *tap) bytes() []byte {
 
 // handshake runs a real SSH handshake with x/crypto/ssh and returns what each
 // side sent, plus the algorithms the library says it negotiated.
-func handshake(t *testing.T, kex []string) (c2s, s2c []byte) {
+func handshake(t testing.TB, kex []string) (c2s, s2c []byte) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
