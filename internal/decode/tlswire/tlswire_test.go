@@ -30,7 +30,7 @@ func (t *tap) Write(p []byte) (int, error) {
 	return t.Conn.Write(p)
 }
 
-func selfSigned(t *testing.T) tls.Certificate {
+func selfSigned(t testing.TB) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,7 +49,7 @@ func selfSigned(t *testing.T) tls.Certificate {
 }
 
 // handshake runs a real Go TLS handshake and returns the bytes each side sent.
-func handshake(t *testing.T, client, server *tls.Config) (c2s, s2c []byte) {
+func handshake(t testing.TB, client, server *tls.Config) (c2s, s2c []byte) {
 	t.Helper()
 	// Real loopback TCP: net.Pipe is unbuffered and deadlocks when both sides
 	// write at once, which happens after a HelloRetryRequest.

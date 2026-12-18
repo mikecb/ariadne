@@ -175,3 +175,18 @@ jobs:
           for _ in $(seq 60); do kubectl get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2; done
           kubectl get nodes -o wide
       - run: scripts/test-kubernetes.sh
+
+  fuzz:
+    # The decoders read bytes the other end of a connection chose, as root. A
+    # short search of each target on every change; scripts/fuzz.sh 10m
+    # searches longer.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - run: scripts/fuzz.sh 30s

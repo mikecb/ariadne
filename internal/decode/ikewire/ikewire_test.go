@@ -84,7 +84,7 @@ func TestRejectsAndTruncation(t *testing.T) {
 }
 
 // recorded returns the messages in testdata/strongswan.txt by name.
-func recorded(t *testing.T) map[string][]byte {
+func recorded(t testing.TB) map[string][]byte {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/strongswan.txt")
 	if err != nil {

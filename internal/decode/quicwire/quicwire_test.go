@@ -21,7 +21,7 @@ import (
 	"github.com/mikecb/ariadne/internal/decode/tlswire"
 )
 
-func cert(t *testing.T) tls.Certificate {
+func cert(t testing.TB) tls.Certificate {
 	t.Helper()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "quic.test"},
@@ -40,7 +40,7 @@ type relay struct {
 	toClient [][]byte
 }
 
-func (r *relay) run(t *testing.T, server net.Addr) net.Addr {
+func (r *relay) run(t testing.TB, server net.Addr) net.Addr {
 	front, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func (r *relay) run(t *testing.T, server net.Addr) net.Addr {
 }
 
 // handshake runs a real QUIC handshake through a recording relay.
-func handshake(t *testing.T, curves []tls.CurveID) (toServer, toClient [][]byte) {
+func handshake(t testing.TB, curves []tls.CurveID) (toServer, toClient [][]byte) {
 	t.Helper()
 	scfg := &quic.Config{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert(t)}, NextProtos: []string{"test"}, MinVersion: tls.VersionTLS13}}
 	srv, err := quic.Listen("udp", "127.0.0.1:0", scfg)
