@@ -511,7 +511,39 @@ they do not recognise, such as a future OpenSSL 5, or a shared BoringSSL or
 AWS-LC, is not probed, and the report says so.
 `scripts/test-distro-openssl.sh` reruns this.
 
+## Releases
+
+Each [release](https://github.com/mikecb/ariadne/releases) has the agent as
+a static binary, a `.deb` and an `.rpm`, for amd64 and arm64, and a
+container image at `ghcr.io/mikecb/ariadne:<version>`. All of them carry
+signed build provenance, and the image a signed bill of materials. This
+agent runs as root, so check what you downloaded before installing it: that
+it was built in this repository, by the release workflow, from that tag.
+
+```
+gh attestation verify ariadne_0.1.0_amd64.deb \
+  --repo mikecb/ariadne \
+  --signer-workflow mikecb/ariadne/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0
+
+gh attestation verify oci://ghcr.io/mikecb/ariadne:0.1.0 \
+  --repo mikecb/ariadne \
+  --signer-workflow mikecb/ariadne/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0
+```
+
+The second command prints the image's digest. Put that digest in the
+manifest (`ghcr.io/mikecb/ariadne@sha256:...`), not the tag, so the nodes
+run the image that was checked.
+
+To release, push a tag `vX.Y.Z` on main. The release workflow publishes only
+if the tag is on main, every job in `ci.yml` passes on it, and the
+provenance of every file and of the image verifies. A pull request that
+changes the workflow runs the builds as a dry run.
+
 ## Running as a service
+
+Install a package from a release, or build one:
 
 ```
 make deb                                  # dist/ariadne_<version>_{amd64,arm64}.deb
@@ -594,10 +626,12 @@ replication.
 ## Running on Kubernetes
 
 `deploy/kubernetes/ariadne.yaml` runs the agent as a DaemonSet, one per
-node. Build the image and make it available to the nodes, then apply it:
+node. The manifest names the image `ariadne:dev`. Change that to a released
+image by digest (see [Releases](#releases)), or build your own and make it
+available to the nodes, then apply it:
 
 ```
-docker build -t ariadne:dev .             # then push it to a registry the nodes can pull from
+docker build -t ariadne:dev .             # or use ghcr.io/mikecb/ariadne@sha256:...
 kubectl apply -f deploy/kubernetes/ariadne.yaml
 kubectl -n ariadne exec deploy/ariadne-aggregator -- ariadne report /var/lib/ariadne
 kubectl -n ariadne logs ds/ariadne        # one JSON object per observation
