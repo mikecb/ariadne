@@ -223,3 +223,21 @@ jobs:
         with:
           go-version-file: go.mod
       - run: scripts/fuzz.sh 30s
+
+  passed:
+    # The one check for branch protection to require. It passes only when every
+    # other job in this workflow has, so a new job needs adding to `needs` here
+    # and nothing changing in the repository's settings.
+    name: CI passed
+    needs: [test, bpf-objects, distro-openssl, kernel, interop, package, kubernetes, fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
